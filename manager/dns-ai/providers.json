@@ -285,6 +285,64 @@
           "reachability": "unreachable"
         }
       ]
+    },
+    {
+      "id": "geohide",
+      "name": "GeoHide",
+      "enabled": true,
+      "endpoints": [
+        {
+          "url": "https://dns.geohide.ru/dns-query",
+          "protocol": "doh",
+          "status": "experimental",
+          "reachability": "reachable"
+        },
+        {
+          "url": "https://geohide.ru/dns-query",
+          "protocol": "doh",
+          "status": "experimental",
+          "reachability": "reachable"
+        }
+      ]
+    },
+    {
+      "id": "geohide-us",
+      "name": "GeoHide US",
+      "enabled": true,
+      "endpoints": [
+        {
+          "url": "https://us.geohide.ru/dns-query",
+          "protocol": "doh",
+          "status": "experimental",
+          "reachability": "reachable"
+        }
+      ]
+    },
+    {
+      "id": "bezmezhau",
+      "name": "Bez mezhau",
+      "enabled": true,
+      "endpoints": [
+        {
+          "url": "https://dns.bezmezhau.com/dns-query",
+          "protocol": "doh",
+          "status": "experimental",
+          "reachability": "reachable"
+        }
+      ]
+    },
+    {
+      "id": "xbox",
+      "name": "Xbox DNS",
+      "enabled": true,
+      "endpoints": [
+        {
+          "url": "https://xbox-dns.ru/dns-query",
+          "protocol": "doh",
+          "status": "experimental",
+          "reachability": "reachable"
+        }
+      ]
     }
   ]
 }
