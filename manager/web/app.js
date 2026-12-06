@@ -93,7 +93,7 @@ function editProfile(){
 }
 async function dnsPage(){
  const p=await api('dns-profile');let live;
- try{live=await api('runtime?limit=1&summary=1')}catch(e){live={error:e.message}}
+ try{live=await api('upstreams')}catch(e){live={error:e.message}}
  if(page!=='dns')return;
  dnsDraft=p;
  $('#content').innerHTML=`<section class="panel"><div class="panel-head"><div><h2>${p.mode==='gateway'?'Cloudflare Gateway':'Обычный DNS'}</h2>
@@ -223,4 +223,6 @@ function setNav(open){document.body.classList.toggle('nav-open',open);$('#menu')
 $('#menu').addEventListener('click',()=>setNav(true));$('#close-nav').addEventListener('click',()=>setNav(false));$('#nav-backdrop').addEventListener('click',()=>setNav(false));document.addEventListener('keydown',e=>{if(e.key==='Escape')setNav(false)});
 try{document.documentElement.dataset.theme=localStorage.getItem('smartdns-theme')||'dark'}catch{}
 $('#theme').addEventListener('click',()=>{const t=document.documentElement.dataset.theme==='dark'?'light':'dark';document.documentElement.dataset.theme=t;try{localStorage.setItem('smartdns-theme',t)}catch{}});$('#refresh').addEventListener('click',()=>load());
-window.addEventListener('hashchange',load);load();setInterval(async()=>{if(working||$('#modal').open)return;try{const requested=page, latest=await api('status?summary=1');if(requested!==page||!status)return;status={...status,...latest,state:{...status.state,...latest.state}};$('#connection').className='badge '+(status.dns_ok?'ok':'error');$('#connection').textContent=status.dns_ok?'● DNS работает':'● DNS требует проверки'}catch{$('#connection').textContent='Нет связи с менеджером'}},30000);
+window.addEventListener('hashchange',load);load();
+let statusPolling=false;
+setInterval(async()=>{if(document.hidden||statusPolling||working||$('#modal').open)return;statusPolling=true;try{const requested=page, latest=await api('status?summary=1');if(requested!==page||!status)return;status={...status,...latest,state:{...status.state,...latest.state}};$('#connection').className='badge '+(status.dns_ok?'ok':'error');$('#connection').textContent=status.dns_ok?'● DNS работает':'● DNS требует проверки'}catch{$('#connection').textContent='Нет связи с менеджером'}finally{statusPolling=false}},30000);

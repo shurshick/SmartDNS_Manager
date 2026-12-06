@@ -204,6 +204,9 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   trace=request(base,'/api/explain','POST',{'domain':'ПРИМЕР.РФ','type':'A'});assert trace['path']=='hosts' and trace['answers']==['1.1.1.1'],trace
   runtime=request(base,'/api/runtime?limit=10');assert runtime['manager_resources']['available'] and runtime['dns_resources']['available'],runtime
   assert runtime['logging'] is False and runtime['retained']==0 and runtime['total']>0,runtime
+  servers=request(base,'/api/upstreams')
+  assert set(servers)=={'upstreams'} and servers['upstreams'],servers
+  assert [(s['server'],s['pool']) for s in servers['upstreams']]==[(s['server'],s['pool']) for s in runtime['upstreams']]
   request(base,'/api/journal','POST',{'enabled':True})
   query(('127.0.0.1',dns_port),'manual.test')
   journal=request(base,'/api/runtime?limit=10')
@@ -261,6 +264,7 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   cfg=request(base,'/api/config');cfg['disabled_imported_groups']=[gid];request(base,'/api/config','PUT',cfg)
   preview=request(base,'/api/action','POST',{'action':'preview'});request(base,'/api/action','POST',{'action':'apply','hash':preview['hash']})
   trace=request(base,'/api/explain','POST',{'domain':'dual.test','type':'A'});assert trace['path']!='hosts',trace
+  assert isinstance(trace['attempts'],list),trace
   broken=copy.deepcopy(snapshot);broken['hosts']=base64.b64encode(b'1.1.1.1 unsealed.test\n').decode();request(base,'/api/action','POST',{'action':'restore-upload','snapshot':broken},expected=400)
   request(base,'/api/action','POST',{'action':'restore-upload','snapshot':snapshot})
   assert request(base,'/api/runtime?summary=1')['logging'] is True

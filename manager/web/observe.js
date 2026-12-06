@@ -1,5 +1,5 @@
 'use strict';
-let runtimeState=null,runtimeBusy=false,logPaused=false,logSearch='',logPath='',logOffset=0,chartMinutes=60;
+let logRecording=false,journalRequest=0,runtimeBusy=false,logPaused=false,logSearch='',logPath='',logOffset=0,chartMinutes=60;
 function observeError(message){notice(message,true);if($('#modal').open){let box=$('#modal-error');if(!box){box=document.createElement('div');box.id='modal-error';box.className='note warning';box.setAttribute('role','alert');$('#modal-body').prepend(box)}box.textContent=message}}
 const pathNames={hosts:'Локальный HOSTS',cache:'Кэш',upstream:'Основной DNS',fallback:'Резервный DNS',gateway:'Cloudflare Gateway',gateway_fallback:'Обход Gateway',ntp:'NTP bootstrap',group:'DNS группы'};
 const pathTone={hosts:'green',cache:'cyan',upstream:'blue',fallback:'amber',gateway:'violet',gateway_fallback:'amber',ntp:'slate',group:'violet'};
@@ -44,7 +44,7 @@ document.addEventListener('change',async e=>{
  }
 });
 function ownerName(id){return id==='manual'?'Ручное правило':id==='active_hosts'?'Активный HOSTS (источник не записан в снимке)':cfg.sources.find(s=>s.id===id)?.name||id||'—'}
-async function runtimeRead(limit=50){const journal=page==='logs';runtimeState=await api(`runtime?limit=${limit}&offset=${journal?logOffset:0}&q=${encodeURIComponent(journal?logSearch:'')}&path=${encodeURIComponent(journal?logPath:'')}&summary=${page==='home'?1:0}`);return runtimeState}
+async function runtimeRead(limit=50){const journal=page==='logs';return api(`runtime?limit=${limit}&offset=${journal?logOffset:0}&q=${encodeURIComponent(journal?logSearch:'')}&path=${encodeURIComponent(journal?logPath:'')}&summary=${page==='home'?1:0}`);}
 const dnsTransportNames={doh3:'DoH3',doh:'DoH',doq:'DoQ',dot:'DoT'};
 const serverTestResults=new Map();
 function rowTest(server){
@@ -80,7 +80,7 @@ function fitActivityCharts(data){
 }
 window.addEventListener('resize',()=>document.documentElement.style.setProperty('--topbar-height',Math.ceil(document.querySelector('.topbar').getBoundingClientRect().height)+'px'));
 function activityChart(data,minutes=chartMinutes){
- return `<div class="chart-legend"><span class="cyan">● Все запросы</span><span class="violet">● Кэш</span><span class="green">● HOSTS</span><span class="error-text">● Ошибки</span></div><div class="chart-canvas" data-minutes="${minutes}"><svg class="activity-chart" viewBox="0 0 800 230" role="img" aria-label="Реальные DNS-запросы по минутам">${activityGeometry(data,minutes,800,230)}</svg></div><p class="chart-caption muted">${data.total?'Показаны запросы, дошедшие до нашего движка.':'Запросов пока нет. График заполнится по мере работы DNS.'} Системный кэш роутера здесь не учитывается.</p>`
+ return `<div class="chart-legend"><span class="cyan">● Все запросы</span><span class="violet">● Кэш</span><span class="green">● HOSTS</span><span class="error-text">● Ошибки</span></div><div class="chart-canvas" data-minutes="${minutes}"><svg class="activity-chart" viewBox="0 0 800 230" role="img" aria-label="Реальные DNS-запросы по минутам"></svg></div><p class="chart-caption muted">${data.total?'Показаны запросы, дошедшие до нашего движка.':'Запросов пока нет. График заполнится по мере работы DNS.'} Системный кэш роутера здесь не учитывается.</p>`
 }
 function statCards(data){const count=data.paths||{},minute=Math.floor(new Date(data.now).getTime()/60000),current=(data.buckets||[]).find(b=>b.minute===minute)?.total||0;
  const cards=[['В текущую минуту',num(current),'Запросов к DNS-движку','activity','cyan'],['Всего запросов',num(data.total),'С запуска DNS-процесса','globe','blue'],['Ответов из кэша',data.total?msNumber(100*(count.cache||0)/data.total)+'%':'—',num(count.cache)+' ответов · '+num(data.cache_entries)+' записей','database','violet'],['Средний ответ',data.total?ms(data.mean_ms):'—','HOSTS, кэш и внешние DNS','activity','green'],['Ошибки DNS',num(data.errors),'SERVFAIL, REFUSED и ошибки обмена','shield','rose'],['Локальные правила',num(status.domains),num(status.wildcards)+' масок · '+num(count.hosts)+' ответов HOSTS','layers','amber']];
@@ -98,7 +98,7 @@ async function refreshUpstreamStatus(){
  const container=$('#dns-server-status');
  if(!container)return;
  let data;
- try{data=await api('runtime?limit=1&summary=1')}catch(e){data={error:e.message}}
+ try{data=await api('upstreams')}catch(e){data={error:e.message}}
  if(page!=='dns'||!container.isConnected)return;
  const template=document.createElement('template');
  template.innerHTML=upstreamStatus(data);
@@ -150,8 +150,20 @@ async function dashboard(){
  chartData.set(chart,{data,minutes:chartMinutes});
  drawActivityChart(chart);
 }
-async function journalPage(){
- const data=await runtimeRead();if(page!=='logs')return;
+let journalLoading=false;
+async function journalPage(refresh=false){
+ if(refresh&&(journalLoading||!$('#journal-live')))return;
+ const request=++journalRequest;
+ if(!refresh)journalLoading=true;
+ let data;
+ try{data=await runtimeRead()}catch(err){
+  if(page==='logs'&&request===journalRequest)throw err;
+  return;
+ }finally{if(request===journalRequest)journalLoading=false}
+ if(page!=='logs'||request!==journalRequest)return;
+ if(refresh&&(logPaused||document.activeElement?.closest('#journal-filters')))return;
+ logRecording=data.logging;
+ if(refresh){updateJournal(data);return}
  $('#content').innerHTML=`<section class="panel"><div class="panel-head"><div><h2>Журнал DNS-запросов</h2><p class="muted">Последние ${data.capacity} записей · в памяти · очищаются при перезапуске DNS</p></div><div class="actions">${ob(logPaused?'Продолжить просмотр':'Приостановить просмотр','pause-log')}${ob(data.logging?'Отключить запись':'Включить запись','toggle-log')}${ob('Очистить журнал','clear-log','','danger')}</div></div><form id="journal-filters" class="filters"><input name="q" aria-label="Поиск в журнале" placeholder="Домен или адрес отправителя…" value="${esc(logSearch)}"><select name="path" aria-label="Способ обработки"><option value="">Все способы обработки</option>${Object.entries(pathNames).map(([k,v])=>`<option value="${k}" ${logPath===k?'selected':''}>${v}</option>`).join('')}</select><button>Найти</button></form><div id="journal-live"></div><p class="note">В схеме через штатный DNS роутера адрес отправителя может принадлежать самому роутеру. Это журнал запросов, дошедших до SmartDNS, а не полный список действий устройств.</p></section>`;
  updateJournal(data)
 }
@@ -528,7 +540,7 @@ document.addEventListener('click',async e=>{const b=e.target.closest('[data-obse
  }
  if(a==='delete-group'){if(!confirm('Удалить группу? Её правила останутся без группы. Просмотрите изменения перед применением.'))return;cfg.groups=cfg.groups.filter(g=>g.id!==b.dataset.id);for(const [d,id]of Object.entries(cfg.rule_groups||{}))if(id===b.dataset.id)delete cfg.rule_groups[d];await save();return groupsPage()}
  if(a==='pause-log'){logPaused=!logPaused;return await journalPage()}
- if(a==='toggle-log'){await api('journal',{method:'POST',body:JSON.stringify({enabled:!runtimeState.logging})});return await journalPage()}
+ if(a==='toggle-log'){await api('journal',{method:'POST',body:JSON.stringify({enabled:!logRecording})});return await journalPage()}
  if(a==='clear-log'){if(!confirm('Очистить сохранённый журнал? Общие счётчики сохранятся.'))return;await api('journal',{method:'POST',body:JSON.stringify({clear:true})});logOffset=0;return await journalPage()}
  if(a==='flush-cache'){if(!confirm('Очистить кэш нашего DNS-движка? Кэш системного DNS и браузера не меняется.'))return;await api('cache',{method:'POST',body:'{}'});notice('Кэш DNS-движка очищен.');if(page==='home')return await dashboard()}
  if(a==='start-dns'||a==='stop-dns'){if(a==='stop-dns'&&!confirm('Остановить DNS? Панель останется доступна, но разрешение имён через службу прекратится.'))return;await act('engine',{command:a==='start-dns'?'start':'stop'});return await load()}
@@ -573,7 +585,7 @@ document.addEventListener('submit',async e=>{const f=e.target;if(!['explain-form
  }
  if(f.getAttribute('id')==='group-assignment'){const prior=JSON.parse(JSON.stringify(cfg));cfg.rule_groups=cfg.rule_groups||{};if(v.group)cfg.rule_groups[f.dataset.domain]=v.group;else delete cfg.rule_groups[f.dataset.domain];try{await save()}catch(err){cfg=prior;throw err}$('#modal').close();notice('Назначение сохранено. Просмотрите и примените изменения HOSTS.');if(page==='groups')groupsPage()}
  }catch(err){observeError(err.message)}});
-setInterval(async()=>{if(typeof page==='undefined'||runtimeBusy||working||$('#modal').open||document.hidden)return;if(!['home','logs','diagnostics','dns','groups'].includes(page))return;if(page==='logs'&&logPaused)return;if(page==='logs'&&document.activeElement?.closest('#journal-filters'))return;runtimeBusy=true;try{if(page==='home')await dashboard();else if(page==='diagnostics')await refreshDiagnosticStatistics();else if(page==='dns')await refreshUpstreamStatus();else if(page==='groups')await refreshAiGroups();else updateJournal(await runtimeRead())}catch(err){if(page==='logs'&&$('#journal-live'))$('#journal-live').innerHTML=`<p class="error-text">${esc(err.message)}</p>`}finally{runtimeBusy=false}},5000);
+setInterval(async()=>{if(typeof page==='undefined'||runtimeBusy||working||$('#modal').open||document.hidden)return;if(!['home','logs','diagnostics','dns','groups'].includes(page))return;if(page==='logs'&&logPaused)return;if(page==='logs'&&document.activeElement?.closest('#journal-filters'))return;runtimeBusy=true;try{if(page==='home')await dashboard();else if(page==='diagnostics')await refreshDiagnosticStatistics();else if(page==='dns')await refreshUpstreamStatus();else if(page==='groups')await refreshAiGroups();else await journalPage(true)}catch(err){if(page==='logs'&&$('#journal-live'))$('#journal-live').innerHTML=`<p class="error-text">${esc(err.message)}</p>`}finally{runtimeBusy=false}},5000);
 
 function updateHeader(){
  document.body.dataset.page=page;if(page!=='home'){delete document.body.dataset.dashboard;chartObserver.disconnect()}

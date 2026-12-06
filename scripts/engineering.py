@@ -215,6 +215,7 @@ def main():
         print(f"Report directory: {output.relative_to(ROOT)}", flush=True)
         checks = Checks(output)
         syntax(checks)
+        checks.run("dns-catalog", [PYTHON, "scripts/test-dns-catalog.py"])
         built = checks.run("release-build", [PYTHON, "scripts/build-core.py", "--dependency-root",
                                              args.dependency_root.resolve(), "--arch",
                                              "all" if args.profile == "full" else "amd64"])

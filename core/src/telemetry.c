@@ -46,6 +46,7 @@ void json_timestamp(struct json_object *o, const char *key, time_t value) {
 }
 void telemetry_init(struct telemetry *t) {
     memset(t,0,sizeof(*t)); t->started=time(NULL);
+    atomic_init(&t->logging,false);
 }
 void telemetry_clear(struct telemetry *t) {
     for (size_t i=0;i<512;i++) {
@@ -107,6 +108,27 @@ struct json_object *telemetry_event(const uint8_t *query,size_t query_size,
     }
     return event;
 }
+static void count_query(struct telemetry *t,const char *path,const char *type,bool failed,double milliseconds) {
+    bool local=!strcmp(path,"hosts"),cached=!strcmp(path,"cache");
+    t->total++;
+    t->duration+=milliseconds;
+    t->errors+=failed; t->local+=local; t->cached+=cached; t->remote+=!local&&!cached;
+    t->type_a+=!strcmp(type,"A"); t->type_aaaa+=!strcmp(type,"AAAA");
+    t->type_other+=strcmp(type,"A")!=0 && strcmp(type,"AAAA")!=0;
+    for (size_t i=0;i<sizeof(path_names)/sizeof(*path_names);i++)
+        if (!strcmp(path,path_names[i])) { t->paths[i]++; break; }
+    for (size_t i=0;i<18;i++) if (!strcmp(type,type_names[i])) { t->types[i]++; break; }
+    time_t minute=time(NULL)/60;
+    struct telemetry_bucket *b=&t->buckets[(size_t)minute%1440];
+    if (b->minute!=minute) { memset(b,0,sizeof(*b)); b->minute=minute; }
+    b->total++; b->errors+=failed; b->local+=local; b->cache+=cached; b->remote+=!local&&!cached;
+}
+void telemetry_count_reply(struct telemetry *t,const struct dns_question *q,const char *path,
+                           unsigned rcode,double milliseconds) {
+    if (dns_service_marker(q->name)) return;
+    t->sequence++;
+    count_query(t,path,type_name(q->type),rcode==1 || rcode==2 || rcode==5,milliseconds);
+}
 void telemetry_record(struct telemetry *t,struct json_object *event) {
     if (!event) return;
     bool diagnostic=json_object_get_boolean(json_object_object_get(event,"diagnostic"));
@@ -114,24 +136,12 @@ void telemetry_record(struct telemetry *t,struct json_object *event) {
     bool marker=domain && dns_service_marker(domain);
     if (marker) return;
     json_number(event,"id",++t->sequence);
-    if (!diagnostic && !marker) {
+    if (!diagnostic) {
         const char *path=json_object_get_string(json_object_object_get(event,"path"));
         const char *code=json_object_get_string(json_object_object_get(event,"rcode"));
         const char *type=json_object_get_string(json_object_object_get(event,"type"));
-        t->total++;
-        t->duration+=json_object_get_double(json_object_object_get(event,"milliseconds"));
         bool failed=!strcmp(code,"SERVFAIL") || !strcmp(code,"REFUSED") || !strcmp(code,"FORMERR");
-        bool local=!strcmp(path,"hosts"),cached=!strcmp(path,"cache");
-        t->errors+=failed; t->local+=local; t->cached+=cached; t->remote+=!local&&!cached;
-        t->type_a+=!strcmp(type,"A"); t->type_aaaa+=!strcmp(type,"AAAA");
-        t->type_other+=strcmp(type,"A")!=0 && strcmp(type,"AAAA")!=0;
-        for (size_t i=0;i<sizeof(path_names)/sizeof(*path_names);i++)
-            if (!strcmp(path,path_names[i])) t->paths[i]++;
-        for (size_t i=0;i<18;i++) if (!strcmp(type,type_names[i])) t->types[i]++;
-        time_t minute=time(NULL)/60;
-        struct telemetry_bucket *b=&t->buckets[(size_t)minute%1440];
-        if (b->minute!=minute) { memset(b,0,sizeof(*b)); b->minute=minute; }
-        b->total++; b->errors+=failed; b->local+=local; b->cache+=cached; b->remote+=!local&&!cached;
+        count_query(t,path,type,failed,json_object_get_double(json_object_object_get(event,"milliseconds")));
     }
     if (t->logging) {
         if (t->events[t->next]) json_object_put(t->events[t->next]);

@@ -461,13 +461,14 @@ static int group_exchange(struct configuration *c, struct upstream *servers, siz
         if (position+1<count && deadline>dns_now_ms()+2000) attempt_deadline=dns_now_ms()+2000;
         result=upstream_exchange(&servers[i],&boot,*c->cafile ? c->cafile : NULL,
                                      query,size,answer,length,attempt_deadline);
-        struct json_object *attempt=json_object_new_object();
-        json_string(attempt,"server",servers[i].url);
-        json_string(attempt,"state",result ? "error" : "success");
-        json_string(attempt,"error",exchange_error(result,answer));
-        json_number(attempt,"milliseconds",servers[i].health.latency_ms);
-        if (c->attempts) json_object_array_add(c->attempts,attempt);
-        else json_object_put(attempt);
+        if (c->attempts) {
+            struct json_object *attempt=json_object_new_object();
+            json_string(attempt,"server",servers[i].url);
+            json_string(attempt,"state",result ? "error" : "success");
+            json_string(attempt,"error",exchange_error(result,answer));
+            json_number(attempt,"milliseconds",servers[i].health.latency_ms);
+            json_object_array_add(c->attempts,attempt);
+        }
         struct upstream *status=servers==c->upstreams ? &shared->upstreams[i] :
                                 servers==c->fallbacks ? &shared->fallbacks[i] : &shared->gateway;
         if (shared!=c) {
@@ -583,11 +584,11 @@ static int route_exchange(struct configuration *c, const char *endpoint, uint8_t
 }
 static int resolve(struct configuration *c, struct host_table *hosts,
                    uint8_t *query, size_t size, uint8_t *answer, size_t capacity, size_t *length,
-                   uint64_t group_deadline,uint64_t *resume_at) {
+                   uint64_t group_deadline,uint64_t *resume_at,bool trace) {
     const char *rule, *excluded;
     c->request_deadline=dns_now_ms()+8000;
     if (c->attempts) json_object_put(c->attempts);
-    c->attempts=json_object_new_array();
+    c->attempts=trace ? json_object_new_array() : NULL;
     struct configuration *shared=shared_config(c);
     c->last_path=c->gateway_mode ? "gateway" : "upstream";
     c->last_rule=c->last_source=c->last_group=c->last_upstream="";
@@ -843,6 +844,26 @@ static void append_server_health(struct json_object *servers,const char *url,con
                 health->timed_out ? "Тайм-аут DNS" : health->failed ? "Ошибка обмена DNS" : "");
     json_object_array_add(servers,server);
 }
+static void add_upstreams(struct json_object *result,struct configuration *c) {
+    struct json_object *servers=json_object_new_array();
+    json_object_object_add(result,"upstreams",servers);
+    pthread_mutex_lock(&health_lock);
+    for (unsigned pool=0;pool<3;pool++) {
+        if (pool<2 && c->gateway_mode && !c->gateway_fallback) continue;
+        struct upstream *list=pool==2 ? &c->gateway : pool ? c->fallbacks : c->upstreams;
+        size_t count=pool==2 ? (c->gateway_mode ? 1 : 0) : pool ? c->fallback_count : c->upstream_count;
+        for (size_t i=0;i<count;i++) {
+            append_server_health(servers,list[i].url,pool==1 ? "reserve" : "primary",&list[i].health);
+            if (pool<2 && c->prefer_fast && i==c->choices[pool].index && !list[i].health.failed) {
+                struct json_object *row=json_object_array_get_idx(servers,json_object_array_length(servers)-1);
+                json_string(row,"preferred_reason",c->choices[pool].reason ? c->choices[pool].reason : "order");
+            }
+        }
+    }
+    for (size_t i=0;i<c->group_server_count;i++)
+        append_server_health(servers,c->group_servers[i].url,"group",&c->group_servers[i].status);
+    pthread_mutex_unlock(&health_lock);
+}
 static void handle_control(int listener,struct configuration *c,struct configuration *inspector,struct host_table *hosts) {
     int fd=accept(listener,NULL,NULL);
     if (fd<0) return;
@@ -904,24 +925,10 @@ static void handle_control(int listener,struct configuration *c,struct configura
         pthread_mutex_lock(&cache_lock);
         json_number(result,"cache_entries",c->cache.used);
         pthread_mutex_unlock(&cache_lock);
-        struct json_object *servers=json_object_new_array();
-        json_object_object_add(result,"upstreams",servers);
-        pthread_mutex_lock(&health_lock);
-        for (unsigned pool=0;pool<3;pool++) {
-            if (pool<2 && c->gateway_mode && !c->gateway_fallback) continue;
-            struct upstream *list=pool==2 ? &c->gateway : pool ? c->fallbacks : c->upstreams;
-            size_t count=pool==2 ? (c->gateway_mode ? 1 : 0) : pool ? c->fallback_count : c->upstream_count;
-            for (size_t i=0;i<count;i++) {
-                append_server_health(servers,list[i].url,pool==1 ? "reserve" : "primary",&list[i].health);
-                if (pool<2 && c->prefer_fast && i==c->choices[pool].index && !list[i].health.failed) {
-                    struct json_object *row=json_object_array_get_idx(servers,json_object_array_length(servers)-1);
-                    json_string(row,"preferred_reason",c->choices[pool].reason ? c->choices[pool].reason : "order");
-                }
-            }
-        }
-        for (size_t i=0;i<c->group_server_count;i++)
-            append_server_health(servers,c->group_servers[i].url,"group",&c->group_servers[i].status);
-        pthread_mutex_unlock(&health_lock);
+        add_upstreams(result,c);
+    } else if (!strcmp(method,"GET") && !strcmp(target,"/upstreams")) {
+        result=json_object_new_object();
+        add_upstreams(result,c);
     } else if (!strcmp(method,"GET") && !strcmp(target,"/ai-profiles")) {
         result=json_object_new_object();
         pthread_rwlock_rdlock(&hosts_lock);
@@ -985,7 +992,7 @@ static void handle_control(int listener,struct configuration *c,struct configura
             struct timespec start,end;
             clock_gettime(CLOCK_MONOTONIC,&start);
             if (resolve(inspector,hosts,query,query_size,answer,DNS_MAX_PACKET,&answer_size,
-                        dns_now_ms()+GROUP_CLIENT_TIMEOUT_MS,NULL)) {
+                        dns_now_ms()+GROUP_CLIENT_TIMEOUT_MS,NULL,true)) {
                 memcpy(answer,query,query_size);
                 dns_put16(answer+2,0x8182); answer_size=query_size;
             }
@@ -1094,20 +1101,22 @@ static bool fast_udp(struct configuration *config,struct host_table *hosts,int f
     size_t length=0;
     struct json_object *event=NULL;
     char peer_text[64]="";
-    getnameinfo((const struct sockaddr *)peer,peer_size,peer_text,sizeof(peer_text),NULL,0,NI_NUMERICHOST);
+    bool logging=atomic_load(&config->telemetry->logging);
+    if (logging)
+        getnameinfo((const struct sockaddr *)peer,peer_size,peer_text,sizeof(peer_text),NULL,0,NI_NUMERICHOST);
     bool marker=dns_service_marker(q.name);
     pthread_rwlock_rdlock(&hosts_lock);
     int local=0;
     if (!config->gateway_mode || config->gateway_local || marker)
         local=hosts_answer(hosts,query,size,answer,DNS_MAX_PACKET,&length,&rule,&exclusion);
-    if (local==1) {
+    if (local==1 && logging) {
         event=telemetry_event(query,size,answer,length,"hosts",rule,hosts_metadata(hosts,rule,'o'),
                               hosts_metadata(hosts,rule,'g'),"",peer_text,false,0);
     }
     if (local!=1) {
         pthread_mutex_lock(&cache_lock);
         int cached=cache_get(&config->cache,query,size,answer,&length,time(NULL));
-        if (cached) {
+        if (cached && logging) {
             const char *origin,*upstream;
             cache_get_trace(&config->cache,query,size,&origin,&upstream);
             const char *group = NULL;
@@ -1128,7 +1137,8 @@ static bool fast_udp(struct configuration *config,struct host_table *hosts,int f
         json_object_object_add(event,"gateway_local",json_object_new_boolean(config->gateway_local));
     }
     pthread_mutex_lock(&telemetry_lock);
-    telemetry_record(config->telemetry,event);
+    if (logging) telemetry_record(config->telemetry,event);
+    else telemetry_count_reply(config->telemetry,&q,local==1 ? "hosts" : "cache",dns_u16(answer+2)&15,0);
     if (event) json_object_put(event);
     pthread_mutex_unlock(&telemetry_lock);
     dns_put16(answer+2,dns_u16(answer+2)|0x0080);
@@ -1330,8 +1340,9 @@ tcp_next:
         if (!job.query) continue;
         size_t response_size=0;
         if (!job.started) job.started=dns_now_ms();
+        bool logging=atomic_load(&root->telemetry->logging);
         int result=resolve(config,pool->hosts,job.query,job.size,answer,DNS_MAX_PACKET,&response_size,
-                           job.started+GROUP_CLIENT_TIMEOUT_MS,&job.resume_at);
+                           job.started+GROUP_CLIENT_TIMEOUT_MS,&job.resume_at,logging);
         if (result==GROUP_DEFERRED && job.resume_at && enqueue(pool,job)) continue;
         if (result) {
             struct dns_question q;
@@ -1346,16 +1357,26 @@ tcp_next:
             }
         }
         dns_put16(answer+2,dns_u16(answer+2)|0x0080);
-        char peer[64]="";
-        getnameinfo((struct sockaddr *)&job.peer,job.peer_size,peer,sizeof(peer),NULL,0,NI_NUMERICHOST);
-        struct json_object *event=telemetry_event(job.query,job.size,answer,response_size,
-            config->last_path,config->last_rule,config->last_source,config->last_group,
-            config->last_upstream,peer,false,(double)(dns_now_ms()-job.started));
-        decorate_event(event,config);
-        pthread_mutex_lock(&telemetry_lock);
-        telemetry_record(root->telemetry,event);
-        if (event) json_object_put(event);
-        pthread_mutex_unlock(&telemetry_lock);
+        double elapsed=(double)(dns_now_ms()-job.started);
+        if (logging) {
+            char peer[64]="";
+            getnameinfo((struct sockaddr *)&job.peer,job.peer_size,peer,sizeof(peer),NULL,0,NI_NUMERICHOST);
+            struct json_object *event=telemetry_event(job.query,job.size,answer,response_size,
+                config->last_path,config->last_rule,config->last_source,config->last_group,
+                config->last_upstream,peer,false,elapsed);
+            decorate_event(event,config);
+            pthread_mutex_lock(&telemetry_lock);
+            telemetry_record(root->telemetry,event);
+            if (event) json_object_put(event);
+            pthread_mutex_unlock(&telemetry_lock);
+        } else {
+            struct dns_question q;
+            if (!dns_question(job.query,job.size,&q)) {
+                pthread_mutex_lock(&telemetry_lock);
+                telemetry_count_reply(root->telemetry,&q,config->last_path,dns_u16(answer+2)&15,elapsed);
+                pthread_mutex_unlock(&telemetry_lock);
+            }
+        }
         if (job.tcp) {
             uint8_t header[2]; dns_put16(header,(uint16_t)response_size);
             int failed=socket_io(job.fd,header,2,true)||socket_io(job.fd,answer,response_size,true);

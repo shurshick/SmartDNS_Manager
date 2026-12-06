@@ -22,6 +22,7 @@
 #define AI_RETRY_SECONDS 15
 #define AI_SEARCH_SECONDS 45
 #define AI_ALTERNATIVE_SECONDS 1800
+#define AI_RECENT_SUCCESS_SECONDS 7200
 extern const unsigned char smartdns_ai_catalog[];
 extern const size_t smartdns_ai_catalog_size;
 
@@ -696,10 +697,7 @@ int m_dns_catalog_probe_main(int argc, char **argv) {
   int result = !answer || transport_init(NULL) ||
       upstream_exchange(&server, &bootstrap, NULL, question, query_length, answer, &answer_length,
                         dns_now_ms() + 4500);
-  if (!result) {
-    unsigned code = dns_u16(answer + 2) & 15;
-    if (code != 0 && code != 3) result = 1;
-  }
+  if (!result && !m_recovery_answer(answer, answer_length)) result = 1;
   upstream_free(&server);
   transport_cleanup();
   free(answer);
@@ -776,6 +774,12 @@ static uint64_t save_probe(J *history, const char *url, const struct ai_probe *p
          (uint64_t)(500 * failures / (successes + failures));
 }
 
+static bool recent_success(J *probe, time_t now) {
+  int64_t at = m_int(probe, "at");
+  return m_int(probe, "successes") > 0 && !m_int(probe, "consecutive") &&
+         at > 0 && at <= now && now - at <= AI_RECENT_SUCCESS_SECONDS;
+}
+
 static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
                const struct bootstrap_servers *boot, uint8_t *wire,
                const struct dns_question *sample) {
@@ -788,10 +792,13 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
     if (!strcmp(current.url, list[i].url)) { current = list[i]; break; }
   if (!m_ai_route(current.url, profile)) current = (struct ai_candidate){"", "", ""};
   struct ai_candidate selected = current;
-  J *history = m_copy(m_get(previous, "history"));
-  if (!json_object_is_type(history, json_type_object)) {
-    if (history) json_object_put(history);
-    history = json_object_new_object();
+  J *prior_history = m_get(previous, "history");
+  J *history = json_object_new_object();
+  /* save_probe replaces entire rows; unchanged probe details can be shared. */
+  if (json_object_is_type(prior_history, json_type_object)) {
+    json_object_object_foreach(prior_history, url, record) {
+      m_add(history, url, json_object_get(record));
+    }
   }
   struct ai_probe probe;
   time_t now = time(NULL);
@@ -811,7 +818,10 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
   if (next_alternative > now + AI_ALTERNATIVE_SECONDS) next_alternative = 0;
   if (strcmp(phase, "retry") && count && (!current_ok || next_alternative <= now)) {
     unsigned budget = current_ok ? 1 : *current.url ? 4 : 8;
-    unsigned passes = *current.id ? 2 : 1;
+    /* On failure, refresh recent alternatives first. Within each tier prefer
+       the same provider. A healthy route rotates its one background probe. */
+    bool replacing = !current_ok && *current.url;
+    unsigned passes = replacing ? 4 : 1;
     if (current_ok) next_alternative = now + AI_ALTERNATIVE_SECONDS;
     for (unsigned pass = 0; pass < passes && budget; pass++) {
       uint64_t best = UINT64_MAX;
@@ -820,8 +830,12 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
         struct ai_candidate candidate = list[index];
         bool same_provider = *current.id && !strcmp(current.id, candidate.id);
         int64_t until = m_int(m_get(history, candidate.url), "until");
-        if ((passes == 2 && same_provider != (pass == 0)) ||
-            !strcmp(candidate.url, current.url) ||
+        if (replacing) {
+          bool known = recent_success(m_get(prior_history, candidate.url), now);
+          unsigned priority = (known ? 0U : 2U) + (same_provider ? 0U : 1U);
+          if (pass != priority) continue;
+        }
+        if (!strcmp(candidate.url, current.url) ||
             (until > now && until <= now + 1920) || !m_ai_route(candidate.url, profile))
           continue;
         budget--;
@@ -982,8 +996,7 @@ J *m_ai_status(struct manager *m) {
     if (json_object_is_type(history, json_type_object)) {
       time_t now = time(NULL);
       json_object_object_foreach(history, url, probe) {
-        if (!strcmp(url, m_str(saved, "url")) || m_int(probe, "consecutive") ||
-            !m_int(probe, "successes") || now-m_int(probe, "at") > 7200)
+        if (!strcmp(url, m_str(saved, "url")) || !recent_success(probe, now))
           continue;
         J *alt = json_object_new_object();
         m_text(alt, "url", url);
@@ -1036,7 +1049,7 @@ void m_ai_tick(struct manager *m) {
     m->ai_snapshot_inode = inode;
   }
   struct dns_ai_profiles profiles = applied;
-  if ((desired.legacy || desired.grok) && normal_mode(m)) {
+  if (((desired.legacy & ~applied.legacy) || (desired.grok & ~applied.grok)) && normal_mode(m)) {
     profiles.legacy |= desired.legacy;
     profiles.grok |= desired.grok;
   }
@@ -1055,15 +1068,16 @@ void m_ai_tick(struct manager *m) {
     char key[12];
     snprintf(key, sizeof(key), "%u", i);
     J *row = m_get(state, key);
-    if (dns_ai_profiles_have(applied, i) && m_ai_route(m_str(row, "url"), i) &&
-        strcmp(m_str(active, key), m_str(row, "url")))
+    bool route_matches = !strcmp(m_str(active, key), m_str(row, "url"));
+    if (dns_ai_profiles_have(applied, i) && !route_matches && m_ai_route(m_str(row, "url"), i))
       reload = true;
     int64_t next = m_int(row, "next");
     if (next > now + AI_HEALTH_SECONDS) next = 0;
     J *sample = m_get(m_get(active, "errors"), key);
-    if (strcmp(m_str(active, key), m_str(row, "url"))) sample = NULL;
+    if (!route_matches) sample = NULL;
     uint64_t observed = (uint64_t)m_int(sample, "at_ms");
-    if (next > now && observed > m->ai_checked_ms[i] &&
+    if (observed <= m->ai_checked_ms[i]) sample = NULL;
+    if (next > now && sample &&
         clock_ms - m->ai_checked_ms[i] >= AI_RETRY_SECONDS * 1000U)
       next = now;
     if (next <= now && next < earliest) {

@@ -785,6 +785,11 @@ void m_route(struct manager *m, const char *method, const char *target,
         data = json_object_new_boolean(value);
       }
     }
+  } else if (!strcmp(method, "GET") && !strcmp(path, "/api/upstreams")) {
+    if (!m_ipc_raw(m, "GET", "/upstreams", NULL, &r->body)) {
+      r->type = "application/json; charset=utf-8";
+      return;
+    }
   } else if (!strcmp(method, "GET") && !strcmp(path, "/api/runtime")) {
     struct buffer address = {0}, snapshot = {0};
     m_printf(&address, "/snapshot%s", query ? query : "?limit=10");

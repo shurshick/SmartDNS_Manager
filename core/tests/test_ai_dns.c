@@ -33,7 +33,8 @@ static uint64_t fake_now(void) { return 60000; }
 static const char fast[] = "https://fast.example.net/dns-query";
 static const char full[] = "https://full.example.net/dns-query";
 static const char reserve[] = "https://reserve.example.net/dns-query";
-static unsigned ipv6_checks, scans, reloads;
+static unsigned ipv6_checks, scans, reloads, profile_reads;
+static bool expect_sample;
 static bool full_down, reserve_down, ipv6_only, ipv6_block, service_down;
 static uint64_t signal_ms;
 static unsigned sample_rcode;
@@ -132,7 +133,7 @@ static int fake_exec(const char *path, char *const args[], struct buffer *out, u
     assert(!strcmp(path, "/proc/self/exe") && !strcmp(args[1], "ai-dns-scan") &&
            !strcmp(args[4], grok_phase ? "79" : "7") && limit == AI_SCAN_SECONDS);
     scans++;
-    if (signal_ms) assert(args[5] && !strcmp(args[5], sample_name) && !strcmp(args[6], "65"));
+    if (expect_sample) assert(args[5] && !strcmp(args[5], sample_name) && !strcmp(args[6], "65"));
     else assert(!args[5]);
     J *row = json_object_new_object();
     m_text(row, "url", grok_phase ? grok_url : full);
@@ -169,6 +170,7 @@ static J *fake_ipc(struct manager *m, const char *method, const char *path, J *b
 
 static J *fake_profile(struct manager *m) {
     (void)m;
+    profile_reads++;
     return m_json_parse("{\"mode\":\"normal\"}");
 }
 
@@ -296,6 +298,44 @@ int main(void) {
     json_object_put(row);
     mixed_region = false;
     json_object_put(catalog);
+    catalog = m_json_parse("{\"schema\":2,\"providers\":["
+        "{\"id\":\"full\",\"name\":\"Full\",\"endpoints\":["
+        "{\"protocol\":\"doh\",\"url\":\"https://full.example.net/dns-query\"},"
+        "{\"protocol\":\"dot\",\"url\":\"tls://peer.example.net\"}]},"
+        "{\"id\":\"reserve\",\"name\":\"Reserve\",\"endpoints\":["
+        "{\"protocol\":\"doh\",\"url\":\"https://reserve.example.net/dns-query\"}]}]}");
+    J *seed = json_object_new_object();
+    m_text(seed, "url", full);
+    row = scan(&m, 1, seed, catalog, &boot, wire, NULL);
+    assert(m_get(m_get(row, "history"), "tls://peer.example.net"));
+    assert(!m_get(m_get(row, "history"), reserve));
+    m_num(row, "next_alternative", 0);
+    check = scan(&m, 1, row, catalog, &boot, wire, NULL);
+    assert(!strcmp(m_str(check, "url"), full) && m_get(m_get(check, "history"), reserve));
+    assert(!m_get(m_get(row, "history"), reserve));
+    assert(m_int(m_get(m_get(row, "history"), full), "successes") == 1);
+    J *history = m_get(check, "history");
+    json_object_object_del(history, "tls://peer.example.net");
+    full_down = true;
+    alternative = scan(&m, 1, check, catalog, &boot, wire, &sample);
+    assert(!strcmp(m_str(alternative, "url"), reserve));
+    assert(!m_get(m_get(alternative, "history"), "tls://peer.example.net"));
+    json_object_put(alternative);
+    /* A recent success still needs to pass the current probe. */
+    reserve_down = true;
+    alternative = scan(&m, 1, check, catalog, &boot, wire, &sample);
+    assert(!strcmp(m_str(alternative, "url"), full) && !strcmp(m_str(alternative, "phase"), "unavailable"));
+    json_object_put(alternative);
+    reserve_down = false;
+    m_num(m_get(history, reserve), "at", time(NULL) - AI_RECENT_SUCCESS_SECONDS - 1);
+    alternative = scan(&m, 1, check, catalog, &boot, wire, &sample);
+    assert(!strcmp(m_str(alternative, "url"), "tls://peer.example.net"));
+    json_object_put(alternative);
+    full_down = false;
+    json_object_put(check);
+    json_object_put(row);
+    json_object_put(seed);
+    json_object_put(catalog);
     assert(dns_ai_profile("0") == 0 && dns_ai_profile("39") == 39);
     assert(dns_ai_profile("40") == 40 && dns_ai_profile("64") == 64 && dns_ai_profile("79") == 79 &&
            dns_ai_profile("80") == DNS_AI_PROFILE_COUNT && dns_ai_profile("32") == DNS_AI_PROFILE_COUNT &&
@@ -382,14 +422,25 @@ int main(void) {
     assert(m_ai_apply_ready(&m, profiles));
     m_ai_tick(&m);
     assert(!m_ai_apply_ready(&m, profiles) && scans == 1 && reloads == 1);
+    unsigned reads_before = profile_reads;
     m_ai_tick(&m);
-    assert(scans == 1 && reloads == 1);
+    assert(scans == 1 && reloads == 1 && profile_reads == reads_before);
     m.ai_checked_ms[7] = 0;
     signal_ms = fake_now();
+    expect_sample = true;
     m_ai_tick(&m);
     assert(scans == 2 && reloads == 1);
+    expect_sample = false;
+    J *scheduled = read_small(&m, AI_STATE);
+    m_num(m_get(scheduled, "7"), "next", 0);
+    char state_path[4096];
+    m_path(&m, state_path, AI_STATE);
+    assert(!m_json_save(state_path, scheduled));
+    json_object_put(scheduled);
     m_ai_tick(&m);
-    assert(scans == 2 && reloads == 1);
+    assert(scans == 3 && reloads == 1);
+    m_ai_tick(&m);
+    assert(scans == 3 && reloads == 1);
     J *status = m_ai_status(&m);
     assert(!strcmp(m_str(m_get(status, "ai"), "phase"), "ready"));
     json_object_put(status);
@@ -403,7 +454,7 @@ int main(void) {
     dns_ai_profiles_add(&profiles, 79);
     assert(m_ai_apply_ready(&m, profiles));
     m_ai_tick(&m);
-    assert(scans == 3 && reloads == 2 && !m_ai_apply_ready(&m, profiles));
+    assert(scans == 4 && reloads == 2 && !m_ai_apply_ready(&m, profiles));
     J *stored = read_small(&m, AI_STATE);
     assert(!strcmp(m_str(m_get(stored, "7"), "url"), full) &&
            !strcmp(m_str(m_get(stored, "79"), "url"), grok_url));
