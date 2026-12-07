@@ -92,8 +92,7 @@ func TestNativeGrokProfiles(t *testing.T) {
 		}
 		return path
 	}
-	hosts := write("active.hosts", "# smartdns-disable-local\n"+
-		"# smartdns-group chatgpt.com chat\n# smartdns-group-ai chat 1\n"+
+	hosts := write("active.hosts", "# smartdns-group chatgpt.com chat\n# smartdns-group-ai chat 1\n"+
 		"# smartdns-group grok.com grok\n# smartdns-group-ai grok 40\n"+
 		"# smartdns-group *.grok.com mixed\n# smartdns-group-ai mixed 79\n")
 	write("active.hosts.dns-ai.json", `{"1":{"url":"https://previous.example.net/dns-query"},`+
@@ -172,6 +171,10 @@ func TestNativeGatewayPolicyAndNTP(t *testing.T) {
 			q := new(dns.Msg)
 			if q.Unpack(wire) != nil || len(q.Question) != 1 {
 				w.WriteHeader(400)
+				return
+			}
+			if fallback && q.Question[0].Name == "failure.routed.test." {
+				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
 			answer := new(dns.Msg).SetReply(q)
@@ -297,7 +300,10 @@ func TestNativeGatewayPolicyAndNTP(t *testing.T) {
 	// the new table and cannot accidentally accept the previous cached answer.
 	failed.Store(false)
 	groupRules := "# smartdns-group local.test rules\n" +
+		"# smartdns-exclude *.example.com\n" +
+		"1.0.0.1 *.smartdns.example.com\n" +
 		"# smartdns-group *.routed.test rules\n" +
+		"# smartdns-group imported.routed.test auto:001\n" +
 		"# smartdns-group plain.routed.test ordinary\n" +
 		"# smartdns-group-dns rules %s/dns-query\n" +
 		"# smartdns-group-dns shared %s/dns-query\n"
@@ -334,15 +340,27 @@ func TestNativeGatewayPolicyAndNTP(t *testing.T) {
 		}
 		return snapshot.Upstreams
 	}
-	writeHosts(true, first, fallback.URL)
-	writeConfig(false, true)
-	control, stop = launchNative(t, binary, config)
-	query("local.test.", dns.RcodeSuccess, "203.0.113.50")
-	query("one.routed.test.", dns.RcodeSuccess, "203.0.113.50")
-	if servers := snapshotServers(); len(servers) != 1 || servers[0].Pool != "primary" {
-		t.Fatalf("unexpected Gateway server list: %+v", servers)
+	writeHosts(false, first, fallback.URL)
+	for _, local := range []bool{true, false} {
+		writeConfig(false, local)
+		control, stop = launchNative(t, binary, config)
+		query("check-1."+first+".snapshot.smartdns.example.com.", dns.RcodeSuccess, "1.0.0.1")
+		query("check-1."+second+".snapshot.smartdns.example.com.", dns.RcodeNameError, "")
+		if local {
+			query("local.test.", dns.RcodeSuccess, "1.1.1.1")
+		} else {
+			query("local.test.", dns.RcodeSuccess, "4.4.4.4")
+		}
+		query("one.routed.test.", dns.RcodeSuccess, "4.4.4.4")
+		query("imported.routed.test.", dns.RcodeSuccess, "4.4.4.4")
+		query("plain.routed.test.", dns.RcodeSuccess, "203.0.113.50")
+		query("blocked.test.", dns.RcodeNameError, "")
+		query("failure.routed.test.", dns.RcodeServerFailure, "")
+		if servers := snapshotServers(); len(servers) != 2 || servers[0].Pool != "primary" || servers[1].Pool != "group" {
+			t.Fatalf("unexpected Gateway server list: %+v", servers)
+		}
+		stop()
 	}
-	stop()
 	normal := fmt.Sprintf("listen %s\nhosts %s\nupstream %s/dns-query\nfallback %s/reserve\n"+
 		"bootstrap %s\nca_file %s\n", address, hosts, fallback.URL, fallback.URL, bootstrapSocket.LocalAddr(), ca)
 	if err := os.WriteFile(config, []byte(normal), 0600); err != nil {
@@ -354,9 +372,9 @@ func TestNativeGatewayPolicyAndNTP(t *testing.T) {
 	}
 	control, stop = launchNative(t, binary, config)
 	query("local.test.", dns.RcodeSuccess, "1.1.1.1")
-	query("one.routed.test.", dns.RcodeSuccess, "4.4.4.4")
-	if servers := snapshotServers(); len(servers) != 2 || servers[1].Pool != "reserve" {
-		t.Fatalf("group DNS should be inactive with HOSTS enabled: %+v", servers)
+	query("before-reload.routed.test.", dns.RcodeSuccess, "203.0.113.50")
+	if servers := snapshotServers(); len(servers) != 3 || servers[2].Pool != "group" {
+		t.Fatalf("group DNS missing with HOSTS enabled: %+v", servers)
 	}
 	writeHosts(true, second, gateway.URL)
 	response, err = control.Post("http://localhost/reload", "application/json", nil)

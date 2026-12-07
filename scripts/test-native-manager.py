@@ -210,7 +210,10 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   request(base,'/api/journal','POST',{'enabled':True})
   query(('127.0.0.1',dns_port),'manual.test')
   journal=request(base,'/api/runtime?limit=10')
-  assert journal['logging'] is True and journal['retained']>0,journal
+  assert journal['logging'] is True and journal['retained']>0 and journal['capacity']==1024,journal
+  query(('127.0.0.1',dns_port),'dual.test',28)
+  found=request(base,'/api/runtime?limit=50&q=2606%3A4700%3A4700%3A%3A1111&path=hosts')
+  assert found['limit']==50 and any(row['domain']=='dual.test' for row in found['rows']),found
   routing=copy.deepcopy(request(base,'/api/config'))
   routing['groups'].append({'id':'dedicated','name':'Dedicated','enabled':True,'dns':'https://127.0.0.1:8/dns-query'})
   routing['rule_groups']['manual.test']='dedicated'
@@ -241,6 +244,11 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
    changes=request(base,'/api/group-changes')
    assert changes['known'] and not changes['changed'] and changes['hosts_enabled'] is hosts_enabled,changes
    trace=request(base,'/api/explain','POST',{'domain':'manual.test','type':'A'})
+   imported=request(base,'/api/explain','POST',{'domain':'dual.test','type':'A'})
+   if hosts_enabled:
+    assert imported['path']=='hosts' and imported['group']==gid,imported
+   else:
+    assert imported['path']=='group' and imported['group']=='zone',imported
    if hosts_enabled:
     assert trace['path']=='hosts' and trace['answers']==['8.8.8.8'],trace
    else:
@@ -251,10 +259,22 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
     ('site.deep.test','subzone'),('site.invalid','zone'),('site.nottest',None),
    ):
     trace=request(base,'/api/explain','POST',{'domain':domain,'type':'A'})
-    if not hosts_enabled and group:
+    if group:
      assert trace['path']=='group' and trace['group']==group,trace
     else:
      assert trace['path']!='group',trace
+  # Disabling a dedicated DNS route (even a whole zone) must preserve HOSTS.
+  disabled_routes=copy.deepcopy(routing)
+  for group in disabled_routes['groups']:
+   if group['id'] in ('dedicated','zone'): group['enabled']=False
+  request(base,'/api/config','PUT',disabled_routes)
+  request(base,'/api/action','POST',{'action':'apply-rules'})
+  for domain,ip in (('manual.test','8.8.8.8'),('dual.test','1.1.1.1')):
+   assert query(('127.0.0.1',dns_port),domain)[-4:]==socket.inet_aton(ip)
+  trace=request(base,'/api/explain','POST',{'domain':'site.invalid','type':'A'})
+  assert trace['path']!='group',trace
+  request(base,'/api/config','PUT',routing)
+  request(base,'/api/action','POST',{'action':'apply-rules'})
   backups=request(base,'/api/backups');assert backups
   snapshot=request(base,'/api/action','POST',{'action':'backup'})
   assert snapshot['config']['query_log_enabled'] is True,snapshot['config']['query_log_enabled']

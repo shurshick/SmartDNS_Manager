@@ -273,7 +273,7 @@ static struct group_health *find_group_server(struct group_health *list,size_t c
     return NULL;
 }
 static void load_ai_routes(const char *hosts_path, struct host_table *hosts) {
-    if (!hosts->local_disabled || !(hosts->ai_profiles.legacy || hosts->ai_profiles.grok)) return;
+    if (!(hosts->ai_profiles.legacy || hosts->ai_profiles.grok)) return;
     char path[4128];
     int n = snprintf(path, sizeof(path), "%s.dns-ai.json", hosts_path);
     if (n < 0 || (size_t)n >= sizeof(path)) return;
@@ -294,7 +294,7 @@ static void load_ai_routes(const char *hosts_path, struct host_table *hosts) {
 static int update_group_servers(struct configuration *c,const struct host_table *hosts) {
     struct group_health *next=NULL;
     size_t count=0;
-    if (hosts->local_disabled && !c->gateway_mode) {
+    if (hosts->has_group_routes) {
         for (size_t i=0;i<hosts->meta_count && count<64;i++) {
             const struct host_meta *meta=&hosts->meta[i];
             const char *url = meta->kind == 'u' ? meta->value :
@@ -600,16 +600,11 @@ static int resolve(struct configuration *c, struct host_table *hosts,
     bool group_route = false;
     unsigned ai_profile = 0;
     pthread_rwlock_rdlock(&hosts_lock);
-    const char *exclusion=hosts->local_disabled ? NULL : hosts_exclusion(hosts,parsed.name);
-    if (exclusion) {
-        snprintf(c->exclusion_copy,sizeof(c->exclusion_copy),"%s",exclusion);
-        const char *group=hosts_metadata(hosts,exclusion,'g');
-        snprintf(c->group_copy,sizeof(c->group_copy),"%s",group ? group : "");
-        c->last_group=c->group_copy;
-    }
     bool marker = dns_service_marker(parsed.name);
     if (!c->gateway_mode || c->gateway_local || marker) {
         int local=hosts_answer(hosts,query,size,answer,capacity,length,&rule,&excluded);
+        if (excluded)
+            snprintf(c->exclusion_copy,sizeof(c->exclusion_copy),"%s",excluded);
         if (local) {
             if (local<0) { pthread_rwlock_unlock(&hosts_lock); return -1; }
             c->last_path="hosts";
@@ -635,7 +630,7 @@ static int resolve(struct configuration *c, struct host_table *hosts,
             return -1;
         }
     }
-    if (hosts->local_disabled && !c->gateway_mode && !marker) {
+    if (!marker) {
         const char *group = NULL;
         const char *url = hosts_route(hosts, parsed.name, &group);
         if (url) {
@@ -932,8 +927,7 @@ static void handle_control(int listener,struct configuration *c,struct configura
     } else if (!strcmp(method,"GET") && !strcmp(target,"/ai-profiles")) {
         result=json_object_new_object();
         pthread_rwlock_rdlock(&hosts_lock);
-        struct dns_ai_profiles profiles = {0};
-        if (hosts->local_disabled && !c->gateway_mode) profiles = hosts->ai_profiles;
+        struct dns_ai_profiles profiles = hosts->ai_profiles;
         json_number(result,"profiles",profiles.legacy);
         json_number(result,"profiles_grok",profiles.grok);
         struct json_object *errors = json_object_new_object();
@@ -1124,6 +1118,7 @@ static bool fast_udp(struct configuration *config,struct host_table *hosts,int f
                 hosts_route(hosts, q.name, &group);
             event=telemetry_event(query,size,answer,length,"cache","","",group,upstream,peer_text,false,0);
             if (event) json_string(event,"origin",origin);
+            if (event && exclusion) json_string(event,"exclusion",exclusion);
         }
         pthread_mutex_unlock(&cache_lock);
         if (!cached) {
@@ -1423,7 +1418,7 @@ int main(int argc,char **argv) {
         fprintf(stderr,"HOSTS: %s\n",error);
         config_free(config); free(config); transport_cleanup(); return 1;
     }
-    if (!config->gateway_mode) load_ai_routes(config->hosts,&hosts);
+    load_ai_routes(config->hosts,&hosts);
     if (update_group_servers(config,&hosts)<0) {
         fputs("cannot allocate group DNS status\n",stderr);
         hosts_free(&hosts); config_free(config); free(config); transport_cleanup(); return 1;
@@ -1485,7 +1480,7 @@ int main(int argc,char **argv) {
             struct host_table replacement={0};
             if (hosts_load(config->hosts,&replacement,error,sizeof(error))) fprintf(stderr,"reload rejected: %s\n",error);
             else {
-                if (!config->gateway_mode) load_ai_routes(config->hosts,&replacement);
+                load_ai_routes(config->hosts,&replacement);
                 int groups_changed=update_group_servers(config,&replacement);
                 if (groups_changed<0) {
                     fputs("reload rejected: cannot allocate group DNS status\n",stderr);

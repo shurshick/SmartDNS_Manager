@@ -5,6 +5,8 @@
 #include <json-c/json.h>
 #include <stdatomic.h>
 #include <time.h>
+enum { DNS_JOURNAL_CAPACITY = 1024 };
+
 struct telemetry_bucket {
     time_t minute;
     uint64_t total, local, cache, remote, errors;
@@ -17,7 +19,7 @@ struct ai_failures {
 void ai_note_reply(struct ai_failures **, const struct dns_question *, int, uint64_t);
 bool ai_recent_failures(const struct ai_failures *, uint64_t);
 struct telemetry {
-    struct json_object *events[512];
+    struct json_object *events[DNS_JOURNAL_CAPACITY];
     struct telemetry_bucket buckets[1440];
     uint64_t sequence, total, errors, local, cached, remote;
     uint64_t type_a, type_aaaa, type_other;

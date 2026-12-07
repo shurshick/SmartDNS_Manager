@@ -11,7 +11,6 @@ static int fake_https(struct manager *, const char *, const char *, uint64_t,
                       struct buffer *, int *, bool *);
 static int fake_exec(const char *, char *const[], struct buffer *, unsigned);
 static J *fake_ipc(struct manager *, const char *, const char *, J *);
-static J *fake_profile(struct manager *);
 static int fake_list(struct manager *, const char *, J *, bool, struct buffer *, J **, int *);
 static uint64_t fake_now(void) { return 60000; }
 #define dns_now_ms fake_now
@@ -19,7 +18,6 @@ static uint64_t fake_now(void) { return 60000; }
 #define m_https_probe fake_https
 #define m_exec fake_exec
 #define m_ipc fake_ipc
-#define m_profile fake_profile
 #define m_fetch_dns_list fake_list
 #include "../../manager/src/ai_dns.c"
 #undef dns_now_ms
@@ -27,17 +25,19 @@ static uint64_t fake_now(void) { return 60000; }
 #undef m_https_probe
 #undef m_exec
 #undef m_ipc
-#undef m_profile
 #undef m_fetch_dns_list
 
 static const char fast[] = "https://fast.example.net/dns-query";
 static const char full[] = "https://full.example.net/dns-query";
 static const char reserve[] = "https://reserve.example.net/dns-query";
-static unsigned ipv6_checks, scans, reloads, profile_reads;
+static unsigned ipv6_checks, scans, reloads;
 static bool expect_sample;
 static bool full_down, reserve_down, ipv6_only, ipv6_block, service_down;
 static uint64_t signal_ms;
 static unsigned sample_rcode;
+enum aaaa_fixture { PUBLIC_V6, NO_V6_SOA, BARE, OPT_ONLY, ZERO_V6, REFUSAL, TIMEOUT };
+static enum aaaa_fixture full_web, full_api;
+static unsigned dns_checks;
 static bool mixed_region;
 static enum evidence grok_evidence=AI_CONFIRMED;
 static const char sample_name[] = "ws.chatgpt.com";
@@ -54,6 +54,7 @@ static int fake_dns(struct upstream *server, const struct bootstrap_servers *boo
     (void)boot; (void)ca; (void)deadline;
     struct dns_question question;
     assert(server->public_only && !dns_question(query, size, &question));
+    dns_checks++;
     bool v6 = question.type == 28;
     if (v6) ipv6_checks++;
     bool first = !strcmp(server->url, fast), preferred = !strcmp(server->url, full);
@@ -61,12 +62,47 @@ static int fake_dns(struct upstream *server, const struct bootstrap_servers *boo
         (preferred && full_down) || (!first && !preferred && reserve_down) || (ipv6_only && !v6))
         return -1;
     memcpy(wire, query, size);
+    server->health.timed_out = false;
+    if (preferred && !strcmp(question.name, sample_name) && sample_rcode == 16) {
+        server->health.timed_out = true;
+        return -1;
+    }
     if (preferred && !strcmp(question.name, sample_name) && sample_rcode) {
         dns_put16(wire + 2, (uint16_t)(0x8180 | sample_rcode));
         *length = size;
         return 0;
     }
     dns_put16(wire + 2, 0x8180);
+    enum aaaa_fixture fixture = PUBLIC_V6;
+    if (preferred && v6) {
+        if (!strcmp(question.name, "gemini.google.com")) fixture = full_web;
+        if (!strcmp(question.name, "generativelanguage.googleapis.com")) fixture = full_api;
+    }
+    if (fixture == TIMEOUT) { server->health.timed_out = true; return -1; }
+    if (fixture == REFUSAL) {
+        dns_put16(wire + 2, 0x8185); *length = size;
+        return UPSTREAM_DNS_ERROR;
+    }
+    if (fixture == BARE || fixture == OPT_ONLY || fixture == NO_V6_SOA) {
+        *length = size;
+        if (fixture == NO_V6_SOA) {
+            dns_put16(wire + 8, 1);
+            dns_put16(wire + size, 0xc00c);
+            dns_put16(wire + size + 2, 6);
+            dns_put16(wire + size + 4, 1);
+            dns_put32(wire + size + 6, 60);
+            dns_put16(wire + size + 10, 22);
+            memset(wire + size + 12, 0, 22);
+            *length += 34;
+        } else if (fixture == OPT_ONLY) {
+            dns_put16(wire + 10, 1);
+            memset(wire + size, 0, 11);
+            dns_put16(wire + size + 1, 41);
+            dns_put16(wire + size + 3, 1232);
+            *length += 11;
+        }
+        return 0;
+    }
     dns_put16(wire + 6, 1);
     dns_put16(wire + size, 0xc00c);
     dns_put16(wire + size + 2, question.type);
@@ -75,6 +111,7 @@ static int fake_dns(struct upstream *server, const struct bootstrap_servers *boo
     dns_put16(wire + size + 10, v6 ? 16 : 4);
     const char *address = preferred ? (v6 ? "2606:4700:4700::1001" : "1.0.0.1") :
                                       (v6 ? "2606:4700:4700::1111" : "1.1.1.1");
+    if (fixture == ZERO_V6) address = "::";
     assert(inet_pton(v6 ? AF_INET6 : AF_INET, address,
                       wire + size + 12) == 1);
     *length = size + 12 + (v6 ? 16 : 4);
@@ -168,12 +205,6 @@ static J *fake_ipc(struct manager *m, const char *method, const char *path, J *b
     return reply;
 }
 
-static J *fake_profile(struct manager *m) {
-    (void)m;
-    profile_reads++;
-    return m_json_parse("{\"mode\":\"normal\"}");
-}
-
 static int fake_list(struct manager *m, const char *url, J *previous, bool force,
                      struct buffer *body, J **metadata, int *code) {
     (void)m;
@@ -190,6 +221,130 @@ static int fake_list(struct manager *m, const char *url, J *previous, bool force
     *code = 200;
     const char *data = fetched == 1 ? catalog_fixture : "{\"schema\":2,\"providers\":[]}";
     return m_buffer(body, data, strlen(data));
+}
+
+static void check_gemini_alias(uint8_t *wire) {
+    size_t pos = dns_make_question(wire, "gemini.google.com", 28, 1);
+    struct dns_question q;
+    assert(!dns_question(wire, pos, &q));
+    dns_put16(wire + 2, 0x8180);
+    dns_put16(wire + 6, 2);
+    /* Put the target address before the CNAME to exercise unordered answers. */
+    size_t target = pos;
+    memcpy(wire + pos, "\x05" "other\x03" "net", 11);
+    pos += 11;
+    dns_put16(wire + pos, 28); dns_put16(wire + pos + 2, 1);
+    dns_put32(wire + pos + 4, 60); dns_put16(wire + pos + 8, 16);
+    assert(inet_pton(AF_INET6, "2606:4700:4700::1111", wire + pos + 10) == 1);
+    pos += 26;
+    dns_put16(wire + pos, 0xc00c); dns_put16(wire + pos + 2, 5);
+    dns_put16(wire + pos + 4, 1); dns_put32(wire + pos + 6, 60);
+    dns_put16(wire + pos + 10, 2); dns_put16(wire + pos + 12, (uint16_t)(0xc000 | target));
+    assert(!dns_validate(wire, pos + 14) && gemini_aaaa(wire, pos + 14, &q) == AAAA_GOOD);
+    dns_put16(wire + pos + 12, 0xc00c);
+    assert(gemini_aaaa(wire, pos + 14, &q) == AAAA_POOR); /* self-referential alias */
+    dns_put16(wire + 6, 1);
+    assert(gemini_aaaa(wire, pos, &q) == AAAA_POOR); /* unrelated AAAA alone */
+}
+
+static void check_gemini_selection(struct manager *m, struct bootstrap_servers *boot, uint8_t *wire,
+                                   J *catalog, struct dns_question *sample) {
+    struct ai_probe probe;
+    for (int site = 0; site <= 1; site++) {
+        enum aaaa_fixture *fixture = site ? &full_web : &full_api;
+        for (*fixture = PUBLIC_V6; *fixture <= TIMEOUT; (*fixture)++) {
+            unsigned before = dns_checks;
+            assert(candidate_score(m, full, DNS_AI_GEMINI, boot, wire, &probe, NULL, false));
+            assert(dns_checks == before + 4); /* A + AAAA, site and API */
+            enum aaaa_quality expected = *fixture == TIMEOUT ? AAAA_UNKNOWN :
+                *fixture <= NO_V6_SOA ? AAAA_GOOD : AAAA_POOR;
+            assert(gemini_quality(&probe) == expected);
+        }
+        *fixture = PUBLIC_V6;
+    }
+    full_api = BARE;
+    J *first = scan(m, DNS_AI_GEMINI, NULL, catalog, boot, wire, NULL);
+    assert(!strcmp(m_str(first, "url"), reserve)); /* faster full also passed HTTPS */
+    json_object_put(first);
+    reserve_down = true;
+    first = scan(m, DNS_AI_GEMINI, NULL, catalog, boot, wire, NULL);
+    assert(!strcmp(m_str(first, "url"), full)); /* IPv4 still works */
+    json_object_put(first);
+    reserve_down = false;
+    J *seed = json_object_new_object();
+    m_text(seed, "url", full);
+    first = scan(m, DNS_AI_GEMINI, seed, catalog, boot, wire, NULL);
+    assert(!strcmp(m_str(first, "url"), full));
+    m_num(first, "next_alternative", 0);
+    J *next = scan(m, DNS_AI_GEMINI, first, catalog, boot, wire, NULL);
+    assert(!strcmp(m_str(next, "url"), reserve));
+    json_object_put(next);
+    full_api = TIMEOUT;
+    next = scan(m, DNS_AI_GEMINI, first, catalog, boot, wire, NULL);
+    assert(!strcmp(m_str(next, "url"), full) && !strcmp(m_str(next, "phase"), "ready"));
+    json_object_put(next);
+    full_api = NO_V6_SOA;
+    sample_rcode = 16;
+    J *retry = scan(m, DNS_AI_GEMINI, seed, catalog, boot, wire, sample);
+    assert(!strcmp(m_str(retry, "url"), full) && !strcmp(m_str(retry, "phase"), "retry"));
+    next = scan(m, DNS_AI_GEMINI, retry, catalog, boot, wire, sample);
+    assert(!strcmp(m_str(next, "url"), reserve));
+    json_object_put(next);
+    sample_rcode = 0;
+    next = scan(m, DNS_AI_GEMINI, retry, catalog, boot, wire, NULL);
+    assert(!strcmp(m_str(next, "url"), full) && !strcmp(m_str(next, "phase"), "ready"));
+    json_object_put(next);
+    json_object_put(retry);
+    json_object_put(first);
+    json_object_put(seed);
+    full_api = PUBLIC_V6;
+}
+
+static void check_catalog_progress(struct manager *m, struct bootstrap_servers *boot, uint8_t *wire) {
+    J *catalog = json_object_new_object(), *providers = json_object_new_array();
+    m_num(catalog, "schema", 2);
+    m_add(catalog, "providers", providers);
+    const char *ids[] = {"same", "others", "working"};
+    const unsigned counts[] = {5, 4, 1};
+    for (unsigned p = 0; p < 3; p++) {
+        J *provider = json_object_new_object(), *ends = json_object_new_array();
+        m_text(provider, "id", ids[p]);
+        m_text(provider, "name", ids[p]);
+        m_add(provider, "endpoints", ends);
+        json_object_array_add(providers, provider);
+        for (unsigned i = 0; i < counts[p]; i++) {
+            char url[80];
+            snprintf(url, sizeof(url), "https://r%u-%u.example.net/dns-query", p, i);
+            J *endpoint = json_object_new_object();
+            m_text(endpoint, "protocol", "doh");
+            m_text(endpoint, "url", p == 2 ? full : (p == 0 && i == 0) ? fast : url);
+            json_object_array_add(ends, endpoint);
+        }
+    }
+    assert(catalog_valid(catalog));
+    J *row = json_object_new_object();
+    m_text(row, "url", fast);
+    m_num(row, "failures", 2);
+    reserve_down = true;
+    /* Four failed probes per cycle. Even after backoff expires the same
+     * provider must not displace the last (working) catalog endpoint. */
+    const int expected_cursor[] = {5, 9, 0};
+    for (unsigned cycle = 0; cycle < 3; cycle++) {
+        J *next = scan(m, DNS_AI_GEMINI, row, catalog, boot, wire, NULL);
+        json_object_put(row);
+        row = next;
+        assert(m_int(row, "cursor") == expected_cursor[cycle]);
+        assert(!strcmp(m_str(row, "url"), cycle == 2 ? full : fast));
+        J *history = m_get(row, "history");
+        json_object_object_foreach(history, key, record) {
+            (void)key;
+            m_num(record, "until", m_int(record, "until") - 65);
+        }
+    }
+    assert(!strcmp(m_str(row, "phase"), "ready"));
+    reserve_down = false;
+    json_object_put(row);
+    json_object_put(catalog);
 }
 
 int main(void) {
@@ -211,6 +366,7 @@ int main(void) {
     struct bootstrap_servers boot = {0};
     uint8_t *wire = malloc(DNS_MAX_PACKET);
     assert(wire);
+    check_catalog_progress(&m, &boot, wire);
     J *catalog = m_json_parse("{\"schema\":1,\"providers\":["
         "{\"id\":\"fast\",\"name\":\"Fast\",\"url\":\"https://fast.example.net/dns-query\"},"
         "{\"id\":\"full\",\"name\":\"Full\",\"url\":\"https://full.example.net/dns-query\"},"
@@ -239,6 +395,8 @@ int main(void) {
            http_evidence(AI_WEB, 403, "", true) == AI_UNKNOWN &&
            http_evidence(AI_GOOGLE_API, 400, "location is not supported", false) == AI_BLOCKED);
 
+    check_gemini_alias(wire);
+    check_gemini_selection(&m, &boot, wire, catalog, &sample);
     J *row = scan(&m, 7, NULL, catalog, &boot, wire, NULL);
     assert(!strcmp(m_str(row, "url"), full) && !strcmp(m_str(row, "phase"), "ready") && ipv6_checks);
     service_down = true;
@@ -415,16 +573,15 @@ int main(void) {
         json_object_put(result);
     }
     assert(fetched == 4);
-    m.config = m_json_parse("{\"hosts_enabled\":false,\"groups\":["
+    m.config = m_json_parse("{\"hosts_enabled\":true,\"groups\":["
         "{\"id\":\"ai\",\"enabled\":true,\"ai_dns\":true}],"
         "\"rule_groups\":{\"chatgpt.com\":\"ai\",\"*.claude.ai\":\"ai\",\"gemini.google.com\":\"ai\"}}");
     struct dns_ai_profiles profiles = {.legacy = UINT64_C(1) << 7};
     assert(m_ai_apply_ready(&m, profiles));
     m_ai_tick(&m);
     assert(!m_ai_apply_ready(&m, profiles) && scans == 1 && reloads == 1);
-    unsigned reads_before = profile_reads;
     m_ai_tick(&m);
-    assert(scans == 1 && reloads == 1 && profile_reads == reads_before);
+    assert(scans == 1 && reloads == 1);
     m.ai_checked_ms[7] = 0;
     signal_ms = fake_now();
     expect_sample = true;

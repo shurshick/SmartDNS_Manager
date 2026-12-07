@@ -626,7 +626,9 @@ int m_preview(struct manager *m, struct preview *p) {
     *group_enabled = json_object_new_object();
   for (size_t i = 0; i < json_object_array_length(groups); i++) {
     J *g = json_object_array_get_idx(groups, i);
-    m_flag(group_enabled, m_str(g, "id"), m_bool(g, "enabled"));
+    /* Only HOSTS groups can disable local rows. DNS groups control routing. */
+    if (!m_bool(g, "ai_dns") && !*m_str(g, "dns"))
+      m_flag(group_enabled, m_str(g, "id"), m_bool(g, "enabled"));
   }
   {
     json_object_object_foreach(p->assignments, assigned_domain,
@@ -747,29 +749,27 @@ int m_preview(struct manager *m, struct preview *p) {
     goto buffer_error;
   J *hosts_enabled = m_get(m->config, "hosts_enabled");
   bool local_disabled = hosts_enabled && !json_object_get_boolean(hosts_enabled);
-  if (local_disabled) {
-    if (m_printf(&p->hosts, "# smartdns-disable-local\n")) goto buffer_error;
-    J *ai_profiles = m_ai_group_profiles(m->config);
-    for (size_t i = 0; i < json_object_array_length(groups); i++) {
-      J *group = json_object_array_get_idx(groups, i);
-      const char *url = m_str(group, "dns");
-      if (!m_bool(group, "enabled"))
-        continue;
-      const char *id = m_str(group, "id");
-      int failed = 0;
-      if (m_bool(group, "ai_dns")) {
-        unsigned profile = (unsigned)m_int(ai_profiles, id);
-        dns_ai_profiles_add(&p->ai_profiles, profile);
-        failed = m_printf(&p->hosts, "# smartdns-group-ai %s %u\n", id, profile);
-      } else if (*url)
-        failed = m_printf(&p->hosts, "# smartdns-group-dns %s %s\n", id, url);
-      if (failed) {
-        json_object_put(ai_profiles);
-        goto buffer_error;
-      }
+  if (local_disabled && m_printf(&p->hosts, "# smartdns-disable-local\n")) goto buffer_error;
+  J *ai_profiles = m_ai_group_profiles(m->config);
+  for (size_t i = 0; i < json_object_array_length(groups); i++) {
+    J *group = json_object_array_get_idx(groups, i);
+    const char *url = m_str(group, "dns");
+    if (!m_bool(group, "enabled"))
+      continue;
+    const char *id = m_str(group, "id");
+    int failed = 0;
+    if (m_bool(group, "ai_dns")) {
+      unsigned profile = (unsigned)m_int(ai_profiles, id);
+      dns_ai_profiles_add(&p->ai_profiles, profile);
+      failed = m_printf(&p->hosts, "# smartdns-group-ai %s %u\n", id, profile);
+    } else if (*url)
+      failed = m_printf(&p->hosts, "# smartdns-group-dns %s %s\n", id, url);
+    if (failed) {
+      json_object_put(ai_profiles);
+      goto buffer_error;
     }
-    if (ai_profiles) json_object_put(ai_profiles);
   }
+  if (ai_profiles) json_object_put(ai_profiles);
   json_object_array_sort(p->exclusions, value_compare);
   for (size_t i = 0; i < json_object_array_length(p->exclusions); i++)
     if (m_printf(

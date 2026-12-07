@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 bool ai_recent_failures(const struct ai_failures *f, uint64_t now) {
     return f && f->times[0] && f->times[2] - f->times[0] <= 60000 &&
@@ -49,7 +50,7 @@ void telemetry_init(struct telemetry *t) {
     atomic_init(&t->logging,false);
 }
 void telemetry_clear(struct telemetry *t) {
-    for (size_t i=0;i<512;i++) {
+    for (size_t i=0;i<DNS_JOURNAL_CAPACITY;i++) {
         if (t->events[i]) json_object_put(t->events[i]);
         t->events[i]=NULL;
     }
@@ -146,10 +147,30 @@ void telemetry_record(struct telemetry *t,struct json_object *event) {
     if (t->logging) {
         if (t->events[t->next]) json_object_put(t->events[t->next]);
         t->events[t->next]=json_object_get(event);
-        t->next=(t->next+1)%512;
-        if (t->used<512) t->used++;
+        t->next=(t->next+1)%DNS_JOURNAL_CAPACITY;
+        if (t->used<DNS_JOURNAL_CAPACITY) t->used++;
     }
 }
+
+static bool contains_search(const char *text,const char *search,size_t length) {
+    for (; text && *text; text++)
+        if (!strncasecmp(text,search,length)) return true;
+    return false;
+}
+
+static bool matches_search(struct json_object *event,const char *domain,
+                           const char *search,size_t length) {
+    const char *peer=json_object_get_string(json_object_object_get(event,"peer"));
+    if (contains_search(domain,search,length) || contains_search(peer,search,length)) return true;
+    struct json_object *answers=json_object_object_get(event,"answers");
+    if (!json_object_is_type(answers,json_type_array)) return false;
+    for (size_t i=0;i<json_object_array_length(answers);i++) {
+        const char *answer=json_object_get_string(json_object_array_get_idx(answers,i));
+        if (contains_search(answer,search,length)) return true;
+    }
+    return false;
+}
+
 struct json_object *telemetry_snapshot(struct telemetry *t,int limit,int offset,
                                       const char *search,const char *path) {
     struct json_object *out=json_object_new_object(), *rows=json_object_new_array();
@@ -161,7 +182,7 @@ struct json_object *telemetry_snapshot(struct telemetry *t,int limit,int offset,
     json_timestamp(out,"started",t->started);
     json_number(out,"uptime_seconds",time(NULL)-t->started);
     json_number(out,"total",t->total); json_number(out,"errors",t->errors);
-    json_number(out,"capacity",512); json_number(out,"retained",t->used);
+    json_number(out,"capacity",DNS_JOURNAL_CAPACITY); json_number(out,"retained",t->used);
     json_number(out,"offset",offset); json_number(out,"limit",limit);
     json_object_object_add(out,"logging",json_object_new_boolean(t->logging));
     json_object_object_add(out,"mean_ms",json_object_new_double(t->total ? t->duration/t->total : 0));
@@ -169,17 +190,18 @@ struct json_object *telemetry_snapshot(struct telemetry *t,int limit,int offset,
         json_number(paths,path_names[i],t->paths[i]);
     for (size_t i=0;i<18;i++) if (t->types[i]) json_number(types,type_names[i],t->types[i]);
     int count=0;
+    size_t search_length=strlen(search);
     for (size_t i=0;limit>0 && i<t->used;i++) {
-        struct json_object *event=t->events[(t->next+511-i)%512];
+        size_t index=(t->next+DNS_JOURNAL_CAPACITY-1-i)%DNS_JOURNAL_CAPACITY;
+        struct json_object *event=t->events[index];
         const char *domain=json_object_get_string(json_object_object_get(event,"domain"));
-        const char *peer=json_object_get_string(json_object_object_get(event,"peer"));
         const char *event_path=json_object_get_string(json_object_object_get(event,"path"));
         if (!json_object_get_boolean(json_object_object_get(event,"diagnostic"))) {
             int64_t n=json_object_get_int64(json_object_object_get(top,domain));
             json_number(top,domain,n+1);
         }
-        if ((*search && !strstr(domain,search) && !strstr(peer,search)) ||
-            (*path && strcmp(path,event_path))) continue;
+        if ((*path && strcmp(path,event_path)) ||
+            (search_length && !matches_search(event,domain,search,search_length))) continue;
         if (count>=offset && json_object_array_length(rows)<(size_t)limit) {
             struct json_object *copy=NULL;
             if (!json_object_deep_copy(event,&copy,NULL)) json_object_array_add(rows,copy);

@@ -45,18 +45,49 @@ static int counters_match(void) {
     telemetry_clear(&logged);
     return ok;
 }
+static bool search_match(struct telemetry *t, const char *text, const char *path,
+                         int offset, int count, const char *domain) {
+    struct json_object *snapshot = telemetry_snapshot(t,1,offset,text,path);
+    struct json_object *rows = json_object_object_get(snapshot,"rows");
+    struct json_object *row = json_object_array_get_idx(rows,0);
+    const char *found = json_object_get_string(json_object_object_get(row,"domain"));
+    bool ok = json_object_get_int(json_object_object_get(snapshot,"filtered")) == count &&
+        json_object_get_int(json_object_object_get(snapshot,"capacity")) == 1024 &&
+        json_object_get_int(json_object_object_get(snapshot,"retained")) == 1024 &&
+        (domain ? found && !strcmp(domain,found) : !row);
+    json_object_put(snapshot);
+    return ok;
+}
 int main(void) {
     if (!counters_match()) return 4;
     struct telemetry t;
     telemetry_init(&t);
     t.logging = true;
-    for (unsigned i = 0; i < 512; i++) {
+    for (unsigned i = 0; i <= DNS_JOURNAL_CAPACITY; i++) {
         struct json_object *event = json_object_new_object();
         char domain[64]; snprintf(domain, sizeof(domain), "domain-%u.test", i);
         json_string(event,"domain",domain); json_string(event,"peer","192.168.1.1");
         json_string(event,"path","cache"); json_string(event,"rcode","NOERROR");
         json_string(event,"type","A");
+        struct json_object *answers = json_object_new_array();
+        json_object_object_add(event,"answers",answers);
+        json_object_array_add(answers,json_object_new_string("192.0.2.25"));
+        if (i == 1 || i == DNS_JOURNAL_CAPACITY) {
+            json_object_array_add(answers,json_object_new_string("CNAME cdn-alias.test"));
+            json_object_array_add(answers,json_object_new_string("2001:db8::a"));
+        }
         telemetry_record(&t,event); json_object_put(event);
+    }
+    if (!search_match(&t,"domain-0.test","",0,0,NULL) ||
+        !search_match(&t,"DOMAIN-1.TEST","",0,1,"domain-1.test") ||
+        !search_match(&t,"ALIAS.TEST","cache",1,2,"domain-1.test") ||
+        !search_match(&t,"DB8::A","",1,2,"domain-1.test") ||
+        !search_match(&t,"192.0.2.25","",1023,1024,"domain-1.test") ||
+        !search_match(&t,"192.168.1.1","",1023,1024,"domain-1.test") ||
+        !search_match(&t,"alias.test","hosts",0,0,NULL)) {
+        fprintf(stderr,"Journal capacity, eviction or search results are incorrect\n");
+        telemetry_clear(&t);
+        return 5;
     }
     long baseline = -1;
     for (unsigned i = 0; i < 5100; i++) {
@@ -70,6 +101,7 @@ int main(void) {
     }
     long final = resident_kib();
     telemetry_clear(&t);
+    if (t.used || t.next || t.total != DNS_JOURNAL_CAPACITY+1) return 6;
     long allowance = 1024;
 #if defined(__SANITIZE_ADDRESS__) || defined(SDM_CLANG_ASAN)
     /* ASan's allocation metadata/shadow pages are outside the release heap. */

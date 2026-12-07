@@ -359,12 +359,65 @@ static enum evidence http_evidence(enum check_kind kind, int status,
 }
 
 struct ai_candidate { const char *id, *name, *url; };
+enum aaaa_quality { AAAA_UNKNOWN, AAAA_POOR, AAAA_GOOD };
 struct ai_probe {
   uint64_t latency, first_exchange_ms, connect_ms;
   unsigned reused;
   unsigned dns_ok, errors, timeouts, tls_ok;
   enum evidence services[DNS_AI_SERVICE_COUNT];
+  enum aaaa_quality gemini_api, gemini_web;
 };
+
+/* upstream_exchange already matched the question and validated record lengths
+ * (including SOA RDATA). Follow CNAMEs even when answers are out of order. */
+static enum aaaa_quality gemini_aaaa(const uint8_t *wire, size_t length,
+                                     const struct dns_question *q) {
+  if (dns_u16(wire + 2) & 0x020f) return AAAA_POOR;
+  unsigned answers = dns_u16(wire + 6), authority = dns_u16(wire + 8);
+  unsigned total = answers + authority + dns_u16(wire + 10);
+  char target[DNS_MAX_NAME];
+  strcpy(target, q->name);
+  for (unsigned hop = 0; hop <= answers && hop <= 16; hop++) {
+    char alias[DNS_MAX_NAME] = "";
+    bool address = false, soa = false;
+    size_t pos = q->end;
+    for (unsigned i = 0; i < total; i++) {
+      char owner[DNS_MAX_NAME];
+      if (dns_name(wire, length, &pos, owner) || pos + 10 > length) return AAAA_POOR;
+      unsigned type = dns_u16(wire + pos), cls = dns_u16(wire + pos + 2);
+      unsigned size = dns_u16(wire + pos + 8);
+      if (type == 41 && wire[pos + 4]) return AAAA_POOR; /* extended RCODE */
+      pos += 10;
+      if (pos + size > length) return AAAA_POOR;
+      if (i < answers && cls == 1 && !strcmp(owner, target)) {
+        if (type == 28) {
+          char ip[INET6_ADDRSTRLEN];
+          if (size != 16 || (wire[pos] & 0xe0) != 0x20 ||
+              !inet_ntop(AF_INET6, wire + pos, ip, sizeof(ip)) || !m_public(ip)) return AAAA_POOR;
+          address = true;
+        } else if (type == 5) {
+          size_t end = pos;
+          if (*alias || dns_name(wire, length, &end, alias) || end != pos + size || !*alias)
+            return AAAA_POOR;
+        }
+      } else if (i >= answers && i < answers + authority && type == 6 && cls == 1) {
+        size_t n = strlen(target), zone = strlen(owner);
+        if (!zone || (zone <= n && (zone == n || target[n-zone-1] == '.') &&
+                      !strcmp(target+n-zone, owner))) soa = true;
+      }
+      pos += size;
+    }
+    if (!*alias) return address || soa ? AAAA_GOOD : AAAA_POOR;
+    if (address) return AAAA_POOR;
+    strcpy(target, alias);
+  }
+  return AAAA_POOR;
+}
+
+static enum aaaa_quality gemini_quality(const struct ai_probe *probe) {
+  if (!probe->gemini_web || !probe->gemini_api) return AAAA_UNKNOWN;
+  return probe->gemini_web == AAAA_GOOD && probe->gemini_api == AAAA_GOOD ? AAAA_GOOD : AAAA_POOR;
+}
 
 static unsigned candidate_budget(unsigned profile) {
   unsigned budget = 0;
@@ -377,7 +430,7 @@ static unsigned candidate_budget(unsigned profile) {
 static enum evidence probe_service(struct manager *m, const char *domain, const char *path,
                       enum check_kind kind, struct upstream *server,
                       const struct bootstrap_servers *boot, uint8_t *wire,
-                      uint64_t end, struct ai_probe *probe) {
+                      uint64_t end, struct ai_probe *probe, enum aaaa_quality *aaaa) {
   char url[384];
   snprintf(url, sizeof(url), "https://%s%s", domain, path);
   enum evidence outcomes[2] = {AI_FAILED, AI_FAILED};
@@ -392,6 +445,7 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
     uint64_t deadline = family ? end : current + (end - current) / 2;
     struct dns_question q;
     int exchange = upstream_exchange(server, boot, NULL, question, size, wire, &length, deadline);
+    if (aaaa && family && exchange == UPSTREAM_DNS_ERROR) *aaaa = AAAA_POOR;
     if (!probe->dns_ok && !probe->errors) probe->first_exchange_ms = dns_now_ms() - current;
     if (exchange || dns_question(wire, length, &q)) {
       probe->errors++;
@@ -402,6 +456,7 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
     probe->reused += server->health.reused;
     probe->connect_ms += server->health.connect_ms;
     probe->latency += server->health.latency_ms;
+    if (aaaa && family) *aaaa = gemini_aaaa(wire, length, &q);
     unsigned rcode = dns_u16(wire + 2) & 15;
     if (rcode) {
       if (rcode == 2 || rcode == 5) probe->errors++;
@@ -463,13 +518,15 @@ static bool candidate_score(struct manager *m, const char *url, unsigned profile
     if (!(services & (1U << i))) continue;
     uint64_t deadline = dns_now_ms() + ai_services[i].probe_ms;
     if (deadline > end) deadline = end;
+    bool gemini = ai_services[i].check == AI_GOOGLE_API;
     enum evidence proof = probe_service(m, ai_services[i].probe_host, ai_services[i].probe_path,
-                                       ai_services[i].check, &server, boot, wire, deadline, probe);
+                                       ai_services[i].check, &server, boot, wire, deadline, probe,
+                                       gemini ? &probe->gemini_api : NULL);
     if (proof == AI_CONFIRMED) {
       deadline = dns_now_ms() + ai_services[i].probe_ms;
       if (deadline > end) deadline = end;
       enum evidence web = probe_service(m, ai_services[i].web_host, "/", AI_WEB, &server, boot, wire,
-                                        deadline, probe);
+                                        deadline, probe, gemini ? &probe->gemini_web : NULL);
       if (web != AI_CONFIRMED && !(ai_services[i].check != AI_GOOGLE_API && web == AI_UNKNOWN)) proof = web;
     }
     probe->services[i] = proof;
@@ -479,8 +536,10 @@ static bool candidate_score(struct manager *m, const char *url, unsigned profile
   if (valid && sample) {
     uint8_t q[512];
     size_t n = dns_make_question(q, sample->name, sample->type, 0), length = 0;
-    valid = n && !upstream_exchange(&server, boot, NULL, q, n, wire, &length,
-                                    dns_now_ms() + AI_PROBE_MS) && length >= 12;
+    uint64_t deadline = dns_now_ms() + AI_PROBE_MS;
+    int exchange = n ? upstream_exchange(&server, boot, NULL, q, n, wire, &length, deadline) : -1;
+    if (exchange < 0 && (server.health.timed_out || dns_now_ms() >= deadline)) probe->timeouts++;
+    valid = !exchange && length >= 12;
     if (valid) {
       unsigned rcode = dns_u16(wire + 2) & 15;
       valid = rcode == 0 || (current && rcode == 3);
@@ -751,6 +810,10 @@ static uint64_t save_probe(J *history, const char *url, const struct ai_probe *p
   m_num(row, "dns_replies", probe->dns_ok);
   m_num(row, "errors", probe->errors);
   m_num(row, "timeouts", probe->timeouts);
+  if (dns_ai_services(profile) & DNS_AI_GEMINI) {
+    static const char *const quality[] = {"unknown", "poor", "good"};
+    m_text(row, "gemini_aaaa", quality[gemini_quality(probe)]);
+  }
   m_flag(row, "encrypted_dns_ok", probe->dns_ok != 0);
   m_flag(row, "service_tls_ok", probe->tls_ok != 0);
   J *proof = json_object_new_object();
@@ -804,35 +867,47 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
   time_t now = time(NULL);
   const char *phase = "unavailable", *reason = "no_confirmed_endpoint";
   int64_t failures = m_int(previous, "failures");
-  bool current_ok = false;
+  bool current_ok = false, seek_better_aaaa = false;
+  bool gemini = (dns_ai_services(profile) & DNS_AI_GEMINI) != 0;
   /* Leave time for the last candidate and for returning the new cursor to the parent. */
   uint64_t last_start = dns_now_ms() + AI_SCAN_SECONDS * 1000U -
                         candidate_budget(profile) - AI_PROBE_MS - 5000U;
   if (*current.url) {
     current_ok = candidate_score(m, current.url, profile, boot, wire, &probe, sample, true);
+    /* A healthy IPv4 route stays usable. Only use the scheduled alternative
+     * probe to improve it after two observed incompatible AAAA checks. */
+    seek_better_aaaa = current_ok && gemini_quality(&probe) == AAAA_POOR && !probe.timeouts &&
+        !strcmp(m_str(m_get(prior_history, current.url), "gemini_aaaa"), "poor");
     save_probe(history, current.url, &probe, profile, current_ok, now);
     if (current_ok) { phase = "ready"; reason = "reconfirmed"; }
-    else if (!failures && !sample) { phase = "retry"; reason = "checking_failure"; }
+    else if (!failures && (!sample || (gemini && probe.timeouts))) {
+      phase = "retry"; reason = "checking_failure";
+    }
   }
   int64_t next_alternative = m_int(previous, "next_alternative");
   if (next_alternative > now + AI_ALTERNATIVE_SECONDS) next_alternative = 0;
   if (strcmp(phase, "retry") && count && (!current_ok || next_alternative <= now)) {
     unsigned budget = current_ok ? 1 : *current.url ? 4 : 8;
-    /* On failure, refresh recent alternatives first. Within each tier prefer
-       the same provider. A healthy route rotates its one background probe. */
-    bool replacing = !current_ok && *current.url;
-    unsigned passes = replacing ? 4 : 1;
+    /* Prioritize recent successes and the current provider on the first
+     * failover attempt. If that search failed, resume in catalog order:
+     * expired backoffs must not pull the cursor back to a preferred tier. */
+    bool prioritize = !current_ok && *current.url &&
+                      strcmp(m_str(previous, "phase"), "unavailable") != 0;
+    unsigned passes = prioritize ? (gemini ? 6 : 4) : 1;
     if (current_ok) next_alternative = now + AI_ALTERNATIVE_SECONDS;
     for (unsigned pass = 0; pass < passes && budget; pass++) {
       uint64_t best = UINT64_MAX;
+      bool best_aaaa = false;
       for (size_t i = 0; i < count && budget && dns_now_ms() < last_start; i++) {
         size_t index = (cursor + i) % count;
         struct ai_candidate candidate = list[index];
         bool same_provider = *current.id && !strcmp(current.id, candidate.id);
         int64_t until = m_int(m_get(history, candidate.url), "until");
-        if (replacing) {
-          bool known = recent_success(m_get(prior_history, candidate.url), now);
+        if (prioritize) {
+          J *prior = m_get(prior_history, candidate.url);
+          bool known = recent_success(prior, now);
           unsigned priority = (known ? 0U : 2U) + (same_provider ? 0U : 1U);
+          if (gemini && (!known || strcmp(m_str(prior, "gemini_aaaa"), "good"))) priority += 2U;
           if (pass != priority) continue;
         }
         if (!strcmp(candidate.url, current.url) ||
@@ -842,10 +917,14 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
         next_cursor = (index + 1) % count;
         bool ok = candidate_score(m, candidate.url, profile, boot, wire, &probe, sample, false);
         uint64_t score = save_probe(history, candidate.url, &probe, profile, ok, now);
-        if (!current_ok && ok && score < best) {
+        bool compatible = gemini_quality(&probe) == AAAA_GOOD;
+        if (ok && (!current_ok || (seek_better_aaaa && compatible)) &&
+            (best == UINT64_MAX || (compatible && !best_aaaa) ||
+             (compatible == best_aaaa && score < best))) {
           phase = "ready";
           reason = same_provider ? "another_transport" : *current.url ? "another_provider" : "first_choice";
           best = score;
+          best_aaaa = compatible;
           selected = candidate;
           if (*current.url) break;
         }
@@ -939,15 +1018,8 @@ int m_ai_scan_main(int argc, char **argv) {
   return result;
 }
 
-static bool normal_mode(struct manager *m) {
-  J *profile = m_profile(m);
-  bool normal = profile && strcmp(m_str(profile, "mode"), "gateway");
-  if (profile) json_object_put(profile);
-  return normal;
-}
 
 int m_ai_apply_ready(struct manager *m, struct dns_ai_profiles profiles) {
-  if (!normal_mode(m)) return 0;
   if (dns_ai_profiles_have(profiles, 0))
     return m_error(m, "Добавьте в группу DNS-AI домены ChatGPT, Claude, Gemini или Grok");
   J *state = read_small(m, AI_STATE);
@@ -966,15 +1038,13 @@ J *m_ai_status(struct manager *m) {
   J *result = json_object_new_object(), *groups = m_get(m->config, "groups");
   J *group_profiles = m_ai_group_profiles(m->config);
   J *state = NULL, *active = NULL;
-  bool loaded = false, paused = false;
+  bool loaded = false;
   for (size_t i = 0; i < json_object_array_length(groups); i++) {
     J *group = json_object_array_get_idx(groups, i);
     if (!m_bool(group, "ai_dns")) continue;
     if (!loaded) {
       state = read_small(m, AI_STATE);
-      paused = !m_get(m->config, "hosts_enabled") ||
-               m_bool(m->config, "hosts_enabled") || !normal_mode(m);
-      if (!paused) active = m_ipc(m, "GET", "/ai-profiles", NULL);
+      active = m_ipc(m, "GET", "/ai-profiles", NULL);
       loaded = true;
     }
     const char *id = m_str(group, "id");
@@ -1005,7 +1075,7 @@ J *m_ai_status(struct manager *m) {
       }
     }
     m_add(row, "alternatives", alternatives);
-    if (paused || !m_bool(group, "enabled"))
+    if (!m_bool(group, "enabled"))
       m_text(row, "phase", "paused");
     else if (!profile)
       m_text(row, "phase", "unsupported");
@@ -1023,15 +1093,13 @@ void m_ai_tick(struct manager *m) {
   pthread_mutex_lock(&m->lock);
   struct dns_ai_profiles desired = {0};
   J *groups = m_get(m->config, "groups");
-  if (m_get(m->config, "hosts_enabled") && !m_bool(m->config, "hosts_enabled")) {
-    J *group_profiles = m_ai_group_profiles(m->config);
-    for (size_t i = 0; i < json_object_array_length(groups); i++) {
-      J *g = json_object_array_get_idx(groups, i);
-      if (m_bool(g, "ai_dns") && m_bool(g, "enabled"))
-        dns_ai_profiles_add(&desired, (unsigned)m_int(group_profiles, m_str(g, "id")));
-    }
-    if (group_profiles) json_object_put(group_profiles);
+  J *group_profiles = m_ai_group_profiles(m->config);
+  for (size_t i = 0; i < json_object_array_length(groups); i++) {
+    J *g = json_object_array_get_idx(groups, i);
+    if (m_bool(g, "ai_dns") && m_bool(g, "enabled"))
+      dns_ai_profiles_add(&desired, (unsigned)m_int(group_profiles, m_str(g, "id")));
   }
+  if (group_profiles) json_object_put(group_profiles);
   char snapshot[4096];
   struct stat st;
   m_path(m, snapshot, "active.hosts");
@@ -1049,10 +1117,8 @@ void m_ai_tick(struct manager *m) {
     m->ai_snapshot_inode = inode;
   }
   struct dns_ai_profiles profiles = applied;
-  if (((desired.legacy & ~applied.legacy) || (desired.grok & ~applied.grok)) && normal_mode(m)) {
-    profiles.legacy |= desired.legacy;
-    profiles.grok |= desired.grok;
-  }
+  profiles.legacy |= desired.legacy;
+  profiles.grok |= desired.grok;
   J *state = ((profiles.legacy & ~UINT64_C(1)) || profiles.grok) ? read_small(m, AI_STATE) : NULL;
   if (!json_object_is_type(state, json_type_object)) {
     if (state) json_object_put(state);

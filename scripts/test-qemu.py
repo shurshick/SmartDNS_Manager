@@ -41,7 +41,7 @@ def main():
                             html=index.read().decode()
                         if '<b>'+status['version']+'</b>' not in html:raise RuntimeError(f'{arch} HTML version differs from running manager')
                         with urllib.request.urlopen(f'http://127.0.0.1:{web_port}/api/runtime',timeout=4) as r:telemetry=json.load(r)
-                        if not isinstance(telemetry.get('rows'),list) or telemetry.get('capacity')!=512:raise RuntimeError(f'{arch} runtime IPC failed')
+                        if not isinstance(telemetry.get('rows'),list) or telemetry.get('capacity')!=1024:raise RuntimeError(f'{arch} runtime IPC failed')
                         request=urllib.request.Request(f'http://127.0.0.1:{web_port}/api/explain',data=json.dumps({'domain':'example.com','type':'A'}).encode(),headers={'Content-Type':'application/json'},method='POST')
                         with urllib.request.urlopen(request,timeout=4) as r:trace=json.load(r)
                         if trace.get('path')!='hosts' or trace.get('answers')!=['1.1.1.1'] or not trace.get('diagnostic'):raise RuntimeError(f'{arch} explanation incorrect')

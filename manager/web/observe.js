@@ -164,7 +164,7 @@ async function journalPage(refresh=false){
  if(refresh&&(logPaused||document.activeElement?.closest('#journal-filters')))return;
  logRecording=data.logging;
  if(refresh){updateJournal(data);return}
- $('#content').innerHTML=`<section class="panel"><div class="panel-head"><div><h2>Журнал DNS-запросов</h2><p class="muted">Последние ${data.capacity} записей · в памяти · очищаются при перезапуске DNS</p></div><div class="actions">${ob(logPaused?'Продолжить просмотр':'Приостановить просмотр','pause-log')}${ob(data.logging?'Отключить запись':'Включить запись','toggle-log')}${ob('Очистить журнал','clear-log','','danger')}</div></div><form id="journal-filters" class="filters"><input name="q" aria-label="Поиск в журнале" placeholder="Домен или адрес отправителя…" value="${esc(logSearch)}"><select name="path" aria-label="Способ обработки"><option value="">Все способы обработки</option>${Object.entries(pathNames).map(([k,v])=>`<option value="${k}" ${logPath===k?'selected':''}>${v}</option>`).join('')}</select><button>Найти</button></form><div id="journal-live"></div><p class="note">В схеме через штатный DNS роутера адрес отправителя может принадлежать самому роутеру. Это журнал запросов, дошедших до SmartDNS, а не полный список действий устройств.</p></section>`;
+ $('#content').innerHTML=`<section class="panel"><div class="panel-head"><div><h2>Журнал DNS-запросов</h2><p class="muted">Последние ${data.capacity} записей · в памяти · очищаются при перезапуске DNS</p></div><div class="actions">${ob(logPaused?'Продолжить просмотр':'Приостановить просмотр','pause-log')}${ob(data.logging?'Отключить запись':'Включить запись','toggle-log')}${ob('Очистить журнал','clear-log','','danger')}</div></div><form id="journal-filters" class="filters"><input name="q" aria-label="Поиск в журнале" placeholder="Домен, отправитель, IP или CNAME…" value="${esc(logSearch)}"><select name="path" aria-label="Способ обработки"><option value="">Все способы обработки</option>${Object.entries(pathNames).map(([k,v])=>`<option value="${k}" ${logPath===k?'selected':''}>${v}</option>`).join('')}</select><button>Найти</button></form><div id="journal-live"></div><p class="note">В схеме через штатный DNS роутера адрес отправителя может принадлежать самому роутеру. Это журнал запросов, дошедших до SmartDNS, а не полный список действий устройств.</p></section>`;
  updateJournal(data)
 }
 function updateJournal(data){const el=$('#journal-live');if(!el)return;el.innerHTML=`<div class="log-status"><span class="badge ${data.logging?'ok':'warn'}">${data.logging?'● Запись включена':'○ Запись отключена'}</span><span class="muted">${logPaused?'Просмотр приостановлен':'Обновление каждые 5 секунд'} · сохранено ${data.retained} · найдено ${data.filtered}</span></div>${table(['Время','Домен / тип / отправитель','Обработка','Ответ / код','Задержка','Действия'],queryRows(data.rows||[]))}<div class="pager"><span class="muted">${data.filtered?Math.min(logOffset+1,data.filtered):0}–${Math.min(logOffset+50,data.filtered)} из ${data.filtered}</span><div class="actions">${ob('←','log-prev','',logOffset?'':'disabled')}${ob('→','log-next','',logOffset+50<data.filtered?'':'disabled')}</div></div>`}
@@ -260,9 +260,9 @@ function groupState(group,changes){
  if(!changes.known || changes.changed?.[group.id] || changes.hosts_enabled!==(cfg.hosts_enabled!==false))return 'Ожидает применения';
  if(!group.enabled)return 'Отключена';
  if(status.dns_running===false)return 'DNS-служба остановлена';
- if(status.dns_profile==='gateway')return 'Используется Cloudflare Gateway';
- if(changes.hosts_enabled)return group.ai_dns||group.dns?'Приостановлена: включён HOSTS':'Локальные записи HOSTS';
- return group.ai_dns?'Проверяем маршрут DNS-AI':group.dns?'Настроен отдельный DNS':'Общий DNS';
+ if(group.ai_dns)return 'Проверяем маршрут DNS-AI';
+ if(group.dns)return 'Настроен отдельный DNS';
+ return status.dns_profile==='gateway'?'Общий DNS · Cloudflare Gateway':'Общий DNS';
 }
 async function groupsPage(){
  const groups=cfg.groups||[],assignments=cfg.rule_groups||{},changes=await api('group-changes');
@@ -348,7 +348,7 @@ function hostsModeForm(){
  return `<section class="panel"><h2>Обработка доменов</h2>
   <form id="hosts-mode-form">
    ${toggle('hosts_enabled','Применять локальные записи HOSTS',cfg.hosts_enabled!==false)}
-   <p class="muted">При включённых HOSTS для остальных доменов используется общий DNS. При выключенных HOSTS отдельный DNS группы работает в обычном профиле. Cloudflare Gateway сохраняет свою политику.</p>
+   <p class="muted">Сначала применяются включённые HOSTS, затем отдельный DNS группы. Остальные домены используют общий профиль. В режиме Cloudflare Gateway запросы к DNS группы проходят вне фильтрации Gateway.</p>
    <button class="primary">Сохранить режим</button>
   </form>
  </section>`;
@@ -489,7 +489,7 @@ async function openExplanation(domain='',type='A'){
  const selected=types.some(([value])=>value===type)?type:'A';
  modal('Как обрабатывается домен',`<form id="explain-form"><div class="field-grid">${field('domain','Точный домен',domain,'text','required placeholder="chatgpt.com"')}${select('type','Тип запроса',types,selected)}</div><button class="primary">Выполнить запрос и объяснить</button></form><div id="explain-result"><p class="muted">Проверка выполняет настоящий запрос внутри DNS-движка. Она не меняет правила и не входит в счётчики трафика.</p></div>`)
 }
-function explainResult(r){const local=r.path==='hosts',cached=r.path==='cache';return `<div class="explanation"><div class="panel-head"><h2 class="mono">${esc(r.domain)}</h2>${pathBadge(r.path)}</div><div class="status-list">${[['Тип / результат',r.type+' · '+r.rcode],['Ответ',(r.answers||[]).join(', ')||'Записей этого типа нет'],['Время обработки',ms(r.milliseconds)],['Сработавшее локальное правило',r.rule||'Нет'],['Источник',r.source?ownerName(r.source):'—'],['Группа',r.group?groupName(r.group):'—'],['Исключение',r.exclusion||'Нет'],['DNS-сервер',r.upstream||(local?'Внешний сервер не запрашивался':r.path==='ntp'?'Обычный DNS на bootstrap IP':'—')],['Ответ в кэше первоначально от',cached?(pathNames[r.origin]||r.origin):'—']].map(([k,v])=>`<div class="status-row"><span>${k}</span><span>${esc(v)}</span></div>`).join('')}</div>${r.error?`<div class="note warning">${esc(r.error)}</div>`:''}${r.profile==='gateway'&&!local?`<div class="note">Активен Cloudflare Gateway. ${r.gateway_local===false?'Локальные подмены отключены. ':''}NXDOMAIN может быть результатом политики Gateway; это не отказ сервера.</div>`:''}${r.exclusion?'<p class="note">Исключение имеет приоритет над локальным HOSTS. Запрос обслуживается активным DNS-профилем.</p>':''}${r.attempts?.length?`<h3>Попытки обращения к DNS</h3>${table(['Сервер','Результат','Время'],r.attempts.map(a=>`<tr><td class="mono">${esc(a.server)}${a.error?`<div class="error-text">${esc(a.error)}</div>`:''}</td><td>${a.state==='success'?'Получен ответ':a.state==='cancelled'?'Отменена после выбора ответа':'Ошибка обмена'}${a.error?`<div class="error-text">${esc(a.error)}</div>`:''}</td><td>${a.state==='cancelled'?'—':ms(a.milliseconds)}</td></tr>`).join(''))}`:''}<div class="actions">${ob('Открыть правило','rule',`data-domain="${esc(r.rule||r.domain)}"`)}${r.rule?ob('Назначить группу','assign-group',`data-domain="${esc(r.rule)}"`):''}</div></div>`}
+function explainResult(r){const local=r.path==='hosts',cached=r.path==='cache';return `<div class="explanation"><div class="panel-head"><h2 class="mono">${esc(r.domain)}</h2>${pathBadge(r.path)}</div><div class="status-list">${[['Тип / результат',r.type+' · '+r.rcode],['Ответ',(r.answers||[]).join(', ')||'Записей этого типа нет'],['Время обработки',ms(r.milliseconds)],['Сработавшее локальное правило',r.rule||'Нет'],['Источник',r.source?ownerName(r.source):'—'],['Группа',r.group?groupName(r.group):'—'],['Исключение',r.exclusion||'Нет'],['DNS-сервер',r.upstream||(local?'Внешний сервер не запрашивался':r.path==='ntp'?'Обычный DNS на bootstrap IP':'—')],['Ответ в кэше первоначально от',cached?(pathNames[r.origin]||r.origin):'—']].map(([k,v])=>`<div class="status-row"><span>${k}</span><span>${esc(v)}</span></div>`).join('')}</div>${r.error?`<div class="note warning">${esc(r.error)}</div>`:''}${r.profile==='gateway'&&[r.path,r.origin].includes('gateway')?`<div class="note">Активен Cloudflare Gateway. ${r.gateway_local===false?'Локальные подмены отключены. ':''}NXDOMAIN может быть результатом политики Gateway; это не отказ сервера.</div>`:''}${r.exclusion?'<p class="note">Исключение имеет приоритет над локальным HOSTS. Дальше действуют DNS-группы и общий профиль.</p>':''}${r.attempts?.length?`<h3>Попытки обращения к DNS</h3>${table(['Сервер','Результат','Время'],r.attempts.map(a=>`<tr><td class="mono">${esc(a.server)}${a.error?`<div class="error-text">${esc(a.error)}</div>`:''}</td><td>${a.state==='success'?'Получен ответ':a.state==='cancelled'?'Отменена после выбора ответа':'Ошибка обмена'}${a.error?`<div class="error-text">${esc(a.error)}</div>`:''}</td><td>${a.state==='cancelled'?'—':ms(a.milliseconds)}</td></tr>`).join(''))}`:''}<div class="actions">${ob('Открыть правило','rule',`data-domain="${esc(r.rule||r.domain)}"`)}${r.rule?ob('Назначить группу','assign-group',`data-domain="${esc(r.rule)}"`):''}</div></div>`}
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-observe]');if(!b)return;if(b.classList.contains('disabled'))return;const a=b.dataset.observe;try{
  if(a==='dns-catalog-open'){
   const host=$('#catalog-host');if(!host)return;
@@ -560,10 +560,10 @@ document.addEventListener('submit',async e=>{const f=e.target;if(!['explain-form
  if(f.getAttribute('id')==='journal-filters'){logSearch=v.q;logPath=v.path;logOffset=0;return await journalPage()}
  if(f.id==='hosts-mode-form'){
   const previous=cfg.hosts_enabled;
-  if(previous&&!v.hosts_enabled&&!confirm('Переключить все группы на DNS? После применения локальные подмены HOSTS отключатся.')){f.elements.hosts_enabled.checked=true;return}
+  if(previous&&!v.hosts_enabled&&!confirm('Отключить локальные записи HOSTS после применения изменений?')){f.elements.hosts_enabled.checked=true;return}
   cfg.hosts_enabled=!!v.hosts_enabled;
   try{await save()}catch(error){cfg.hosts_enabled=previous;throw error}
-  notice('Режим сохранён. Примените изменения, чтобы переключить DNS.');
+  notice('Режим HOSTS сохранён. Примените изменения.');
   return await groupsPage();
  }
  if(f.getAttribute('id')==='group-form'){

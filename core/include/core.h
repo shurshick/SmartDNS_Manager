@@ -8,6 +8,7 @@
 #define DNS_MAX_PACKET 65535
 #define DNS_MAX_NAME 254
 #define DNS_AI_SERVICE_COUNT 4U
+#define DNS_AI_GEMINI (1U << 2)
 #define DNS_AI_GROK (1U << 3)
 #define DNS_AI_SERVICE_MASK ((1U << DNS_AI_SERVICE_COUNT) - 1U)
 #define DNS_AI_LEGACY_PROFILE_COUNT 40U
@@ -74,7 +75,7 @@ struct host_table {
     struct host_meta *meta;
     size_t meta_count;
     char *text;
-    bool local_disabled;
+    bool local_disabled, has_group_routes;
     struct dns_ai_profiles ai_profiles;
     char *ai_routes[DNS_AI_PROFILE_COUNT];
 };

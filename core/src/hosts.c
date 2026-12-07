@@ -101,6 +101,7 @@ int hosts_load(const char *path, struct host_table *out, char *error, size_t cap
             char *value = kind == 'e' ? "" : strtok_r(NULL, " \t\r", &state);
             if (!name || !value || !valid_name(name) ||
                 (kind == 'u' && strlen(value) >= 2048)) goto invalid;
+            if (kind == 'a' || kind == 'u') t.has_group_routes = true;
             if (kind == 'a') {
                 unsigned profile = dns_ai_profile(value);
                 if (profile >= DNS_AI_PROFILE_COUNT) goto invalid;
@@ -179,7 +180,8 @@ static const struct host_meta *match_metadata(const struct host_table *t, const 
     for (;;) {
         struct host_meta key={(char *)candidate,NULL,kind};
         const struct host_meta *found=bsearch(&key,t->meta,t->meta_count,sizeof(*t->meta),meta_compare);
-        if (found) return found;
+        /* Imported HOSTS sections label local answers but do not select a DNS route. */
+        if (found && !(kind == 'g' && !strncmp(found->value, "auto:", 5))) return found;
         const char *dot=strchr(candidate==name ? candidate : candidate+2,'.');
         if (!dot) return NULL;
         memmove(pattern+1,dot,strlen(dot)+1); pattern[0]='*'; candidate=pattern;
@@ -190,6 +192,7 @@ const char *hosts_exclusion(const struct host_table *t, const char *name) {
     return match ? match->name : NULL;
 }
 const char *hosts_route(const struct host_table *t, const char *name, const char **group) {
+    if (!t->has_group_routes) return NULL;
     const struct host_meta *match = match_metadata(t, name, 'g');
     if (!match) return NULL;
     const char *profile = hosts_metadata(t, match->value, 'a');
@@ -209,24 +212,28 @@ int hosts_answer(const struct host_table *t, const uint8_t *query, size_t length
     *rule = NULL; *exclusion = NULL;
     if (dns_question(query, length, &q)) return -1;
     if (q.class_id != 1 || (dns_u16(query+2) & 0xf800)) return 0;
-    if (t->local_disabled && !dns_service_marker(q.name)) return 0;
+    bool marker = dns_service_marker(q.name);
+    if (t->local_disabled && !marker) return 0;
     char pattern[DNS_MAX_NAME];
-    *exclusion=hosts_exclusion(t,q.name);
+    if (!marker) *exclusion=hosts_exclusion(t,q.name);
     if (*exclusion) return 0;
     /* Apply probes use a fresh prefix to avoid the router's DNS cache. */
-    if (!strncmp(q.name, "check-", 6)) {
+    if (marker && !strncmp(q.name, "check-", 6)) {
         char *suffix = strchr(q.name, '.');
-        if (suffix && dns_service_marker(q.name)) {
-            size_t marker = lower(t, suffix+1);
-            const uint8_t expected[4] = {1, 0, 0, 1};
-            if (marker < t->count && !strcmp(t->rows[marker].name, suffix+1) &&
-                t->rows[marker].family == 4 && !memcmp(t->rows[marker].address, expected, 4)) {
-                memmove(q.name, suffix+1, strlen(suffix+1)+1);
-            }
-        }
+        memmove(q.name, suffix+1, strlen(suffix+1)+1);
     }
     size_t index = lower(t, q.name);
     if (index >= t->count || strcmp(t->rows[index].name, q.name)) {
+        if (marker) {
+            /* A stale snapshot must never be confirmed by a wildcard or upstream. */
+            if (capacity < q.end) return -1;
+            memcpy(reply, query, q.end);
+            dns_put16(reply+2, (dns_u16(query+2) & 0x0110) | 0x8083);
+            memset(reply+6, 0, 6);
+            *reply_length = q.end;
+            *rule = "";
+            return 1;
+        }
         const char *candidate = q.name;
         for (;;) {
             const char *dot = strchr(candidate == q.name ? candidate : candidate+2, '.');
