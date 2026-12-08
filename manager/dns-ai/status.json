@@ -137,18 +137,18 @@
       }
     ]
   },
-  "checked_at": "2026-12-08T02:18:33+00:00",
+  "checked_at": "2026-12-08T18:47:23+00:00",
   "endpoints": {
     "https://router.comss.one/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "h3://dns.dns-ai.ru/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "https://dns.dns-ai.ru/dns-query": {
@@ -159,7 +159,7 @@
     "quic://dns.dns-ai.ru:853": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "tls://dns.dns-ai.ru": {
@@ -171,25 +171,25 @@
     "https://cf.dns-ai.ru/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "https://eu.geohide.ru/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "h3://eu.geohide.ru/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "h3://dns.geohide.ru/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "https://dns.astracat.ru/dns-query": {
@@ -205,105 +205,105 @@
     "https://free.pereval.top/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "https://dns.magicdns.ru/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "https://api.magicinfo.art/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "https://dns.dagami.ru/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "https://luma.dagami.ru/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "https://doh.dagami.ru:2053/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "tls://dns.dagami.ru": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "tls://luma.dagami.ru": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "tls://doh.dagami.ru": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "https://dns.zapret.moe/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "https://dns.wlrus.cfd/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "https://dns.meoww.cfd/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "h3://dns.meoww.cfd/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2
     },
     "https://dns.geodema.love/dns-query": {
       "failures": 0,
       "reachable": true,
       "successes": 2,
-      "last_success": "2026-12-08T02:18:33+00:00"
+      "last_success": "2026-12-08T18:47:23+00:00"
     },
     "https://dns.geohide.ru/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2,
       "admitted": true
     },
     "https://geohide.ru/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2,
       "admitted": true
     },
     "https://us.geohide.ru/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2,
       "admitted": true
     },
@@ -313,10 +313,10 @@
       "reachable": false
     },
     "https://dns.bezmezhau.com/dns-query": {
-      "failures": 0,
+      "failures": 1,
       "reachable": true,
       "last_success": "2026-12-08T02:18:33+00:00",
-      "successes": 2,
+      "successes": 0,
       "admitted": true
     },
     "https://d.webshiftvpn.ru/dns-query": {
@@ -327,7 +327,7 @@
     "https://xbox-dns.ru/dns-query": {
       "failures": 0,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "successes": 2,
       "admitted": true
     },
@@ -335,7 +335,7 @@
       "failures": 0,
       "successes": 2,
       "reachable": true,
-      "last_success": "2026-12-08T02:18:33+00:00",
+      "last_success": "2026-12-08T18:47:23+00:00",
       "admitted": true
     },
     "https://dns.begzar.ir/dns-query": {
