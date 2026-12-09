@@ -7,6 +7,7 @@
 #define getifaddrs fake_getifaddrs
 #define freeifaddrs fake_freeifaddrs
 #include "../../manager/src/install.c"
+#include "../../manager/src/priority.c"
 #undef m_exec
 #undef m_exec_env
 #undef m_dns
@@ -19,6 +20,9 @@ static bool alive=true,registered=false,https_on=true,tls_on=true;
 static bool require_stopped=false,empty_answer=false;
 static bool example_unavailable=false;
 static bool registration_only=false;
+static const char *profile_config=NULL;
+static bool client_fixture=false, client_bound=false, fail_save=false;
+static unsigned client_writes=0, client_saves=0;
 static unsigned transports=2,queries=0,starts=0,stops=0;
 int fake_getifaddrs(struct ifaddrs **out) { *out=NULL;return 0; }
 void fake_freeifaddrs(struct ifaddrs *out) { (void)out; }
@@ -31,6 +35,32 @@ int fake_exec(const char *path,char *const args[],struct buffer *out,unsigned se
     return 0;
   }
   const char *cmd=args[2];assert(cmd);
+  if (client_fixture) {
+    if (!strcmp(cmd,"show running-config")) {
+      char data[1024];
+      snprintf(data,sizeof(data),"dns-proxy\n    filter engine public\n"
+          "    filter assign interface profile Home SmartDNSManager\n"
+          "    filter profile SmartDNSManager dns53 upstream 192.0.2.1:5354\n"
+          "    filter assign host preset 00:aa:bb:cc:dd:03 safe\n%s!\n",
+          client_bound ? "    filter assign host profile 00:aa:bb:cc:dd:02 SmartDNSManager\n" : "");
+      return m_buffer(out,data,strlen(data));
+    }
+    if (!strcmp(cmd,"show ip hotspot")) {
+      const char *clients="host:\n mac: 00:aa:bb:cc:dd:02\n interface:\n id: Bridge0\n active: yes\n registered: yes\n"
+          "host:\n mac: 00:aa:bb:cc:dd:03\n interface:\n id: Bridge0\n active: yes\n registered: yes\n";
+      return m_buffer(out,clients,strlen(clients));
+    }
+    if (!strcmp(cmd,"system configuration save")) { client_saves++; return fail_save ? -1 : 0; }
+    if (!strcmp(cmd,"dns-proxy filter assign host profile 00:aa:bb:cc:dd:02 SmartDNSManager")) {
+      assert(!client_bound); client_bound=true; client_writes++; return 0;
+    }
+    if (!strcmp(cmd,"no dns-proxy filter assign host profile 00:aa:bb:cc:dd:02")) {
+      assert(client_bound); client_bound=false; client_writes++; return 0;
+    }
+    assert(0);
+  }
+  if(profile_config && !strcmp(cmd,"show running-config"))
+    return m_buffer(out,profile_config,strlen(profile_config));
   if(registration_only)
     assert(!strcmp(cmd,"show ip name-server") ||
            !strcmp(cmd,"system configuration save") ||
@@ -126,6 +156,81 @@ int main(void) {
   unsigned before_removal=queries;
   assert(!restore_original_dns(&i,false));
   assert(!registered && !alive && https_on && tls_on && queries==before_removal);
+  profile_config="dns-proxy\n    filter engine public\n"
+      "    filter profile SmartDNSManager dns53 upstream 192.0.2.1:5354\n"
+      "    filter profile SmartDNSManager intercept no enable\n"
+      "    filter assign interface profile Home SmartDNSManager\n"
+      "    filter assign host profile 00:01:02:03:04:05 Other\n!\n";
+  struct home_state hs;
+  assert(!home_state(&i,&hs) && hs.exists && hs.upstream && !hs.modified &&
+         !hs.intercept && hs.foreign && !hs.referenced && !strcmp(hs.assignment,HOME_PROFILE));
+  profile_config="dns-proxy\n    filter assign interface preset Bridge0 quad9-security\n"
+      "    filter assign interface profile Guest SmartDNSManager\n!\n";
+  assert(!home_state(&i,&hs) && hs.referenced && !strcmp(hs.kind,"preset") &&
+         !strcmp(hs.assignment,"quad9-security"));
+  J *hosts=json_object_new_object();
+  char snapshot[]=" host: \n mac: 00:AA:BB:CC:DD:02\n interface: \n id: Bridge0\n registered: yes\n active: yes\n"
+      " host: \n mac: 00:aa:bb:cc:dd:03\n interface:\n id: Bridge1\n registered: yes\n active: yes\n"
+      " host:\n mac: 00:aa:bb:cc:dd:04\n interface:\n id: Bridge0\n registered: no\n active: yes\n"
+      " host:\n mac: 00:aa:bb:cc:dd:05\n interface:\n id: Bridge0\n registered: yes\n active: no\n";
+  active_home_hosts(snapshot,hosts);
+  assert(json_object_object_length(hosts)==1 && m_bool(hosts,"00:aa:bb:cc:dd:02"));
+  m_add(i.owner,"home_clients",hosts);
+  profile_config="dns-proxy\n    filter assign host profile 00:AA:BB:CC:DD:02 SmartDNSManager\n"
+      "    filter assign host preset 00:aa:bb:cc:dd:03 safe\n!\n";
+  J *bindings=json_object_new_object();
+  assert(!read_home(&i,&hs,bindings) && !hs.referenced && hs.foreign);
+  assert(m_bool(bindings,"00:aa:bb:cc:dd:02") && m_get(bindings,"00:aa:bb:cc:dd:03") &&
+         !m_bool(bindings,"00:aa:bb:cc:dd:03"));
+  json_object_put(bindings);
+  profile_config="dns-proxy\n    filter assign host profile 00:aa:bb:cc:dd:04 SmartDNSManager\n!\n";
+  assert(!home_state(&i,&hs) && hs.referenced);
+  char journal[]="/tmp/sdm-home-test-XXXXXX";
+  int journal_fd=mkstemp(journal); assert(journal_fd>=0); close(journal_fd);
+  snprintf(i.owner_path,sizeof(i.owner_path),"%s",journal);
+  json_object_object_del(i.owner,"home_clients");
+  client_fixture=true;
+  fail_save=true;
+  assert(home_clients(&i,false) && client_bound && client_writes==1 && client_saves==1);
+  json_object_put(i.owner); i.owner=m_json_file(journal);
+  assert(m_bool(i.owner,"home_clients_save_pending"));
+  fail_save=false;
+  assert(!home_clients(&i,false) && client_saves==2 && !m_bool(i.owner,"home_clients_save_pending"));
+  assert(!home_clients(&i,false) && client_writes==1 && client_saves==2);
+  assert(!home_clients(&i,true) && !client_bound && client_writes==2);
+  assert(!home_clients(&i,true) && client_writes==2);
+  client_fixture=false; unlink(journal);
+  FILE *table=tmpfile();
+  assert(table);
+  fputs("dns_server = 192.0.2.1:53 example.com\n",table);
+  rewind(table);
+  assert(!strcmp(priority_route_state(table),"unknown"));
+  fputs("dns_server = 127.0.0.1:40500 . # " SDM_PRIORITY_ENDPOINT "@" SDM_PRIORITY_NAME "\n",table);
+  rewind(table);
+  assert(!strcmp(priority_route_state(table),"active"));
+  fputs("dns_server = 192.0.2.2:53 .\n",table);
+  rewind(table);
+  assert(!strcmp(priority_route_state(table),"mixed"));
+  fclose(table);
+  table=tmpfile(); assert(table);
+  fputs("dns_server = 192.0.2.2:53 .\n",table);
+  rewind(table);
+  assert(!strcmp(priority_route_state(table),"fallback"));
+  fclose(table);
+  const char *pin="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+  struct routes found;
+  profile_config="dns-proxy\n    " DOT_ROUTE " sni " SDM_PRIORITY_NAME
+      " spki AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n!\n";
+  assert(!routes(&i.m,pin,&found) && found.ours && !found.occupied && !found.other);
+  assert(!set_route(&i.m,pin,true));
+  profile_config="dns-proxy\n    " DOT_ROUTE " sni other.example spki foreign\n!\n";
+  assert(!routes(&i.m,pin,&found) && !found.ours && found.occupied);
+  assert(set_route(&i.m,pin,true) && !set_route(&i.m,pin,false));
+  profile_config="dns-proxy\n    tls upstream 1.1.1.1 853 sni one.one.one.one\n!\n";
+  assert(m_priority_preflight(&i.m) && set_route(&i.m,pin,true));
+  profile_config="dns-proxy\n    filter engine public\n!\n";
+  assert(!m_priority_preflight(&i.m));
+  profile_config=NULL;
   json_object_put(i.owner);
   puts("Installer recovery preserves DNS settings, verifies failed-install recovery and skips probes on uninstall.");
   return 0;

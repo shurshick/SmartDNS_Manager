@@ -28,6 +28,9 @@ struct manager {
   int lockfd;
   bool resident;
   char error[512];
+  ino_t applied_hosts_inode;
+  bool applied_hosts_mode;
+  struct timespec applied_hosts_ctime;
   ino_t view_inode, ai_snapshot_inode;
   off_t view_size;
   time_t view_time;
@@ -95,6 +98,7 @@ int m_interval_minutes(J *settings);
 J *m_ai_group_profiles(J *);
 bool m_ai_url(const char *);
 bool m_ai_route(const char *, unsigned);
+bool m_ai_service_failed(J *row);
 int m_ai_transport(const char *);
 J *m_ai_catalog_status(struct manager *, bool);
 J *m_dns_subscription_status(struct manager *, const char *, bool);
@@ -108,6 +112,8 @@ int m_ai_scan_main(int, char **);
 time_t m_next_source_check(J *config, J *source, J *state);
 J *m_parse_hosts(struct manager *, const char *, size_t, bool, const char *,
                  J **);
+const char *m_matching_rule(J *, const char *);
+int m_record_list(struct manager *, struct preview *);
 int m_preview(struct manager *, struct preview *);
 void m_preview_free(struct preview *);
 J *m_preview_json(struct preview *);
@@ -138,7 +144,7 @@ int m_source_url(const char *, struct upstream *);
 int m_https(struct manager *, const char *, const char *, bool, struct buffer *,
             int *);
 int m_https_probe(struct manager *, const char *, const char *, uint64_t,
-                  struct buffer *, int *, bool *);
+                  struct buffer *, int *, bool *, size_t);
 J *m_check_ip(struct manager *, const char *, const char *);
 J *m_diagnose(struct manager *, const char *, const char *);
 int m_select_ips(struct manager *);
@@ -149,6 +155,7 @@ int m_remote_task(struct manager *, const char *, const char *, const char *,
 int m_run_task(struct manager *, const char *);
 int manager_main(int, char **);
 bool m_manager_stopping(void);
+int m_openwrt_guard(bool release);
 int m_install_main(int, char **);
 int m_update_main(int, char **);
 void m_update_http(struct manager *, const char *, const char *, bool, int,

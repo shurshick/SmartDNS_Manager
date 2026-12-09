@@ -17,6 +17,7 @@
 #define AI_CATALOG_LIMIT (48U << 10)
 #define AI_PROBE_MS 3500U
 #define AI_GROK_PROBE_MS 6000U
+#define AI_CLAUDE_GEMINI_PROBE_MS 10000U
 #define AI_SCAN_SECONDS 120U
 #define AI_HEALTH_SECONDS 300
 #define AI_RETRY_SECONDS 15
@@ -128,6 +129,14 @@ bool m_ai_url(const char *url) {
                inet_pton(AF_INET, server.host, address) != 1 && m_domain(server.host);
   upstream_free(&server);
   return valid;
+}
+
+/* A failed scanner process may set phase to unavailable while retaining the
+ * previous verdict. Only a completed selection with no replacement qualifies. */
+bool m_ai_service_failed(J *row) {
+  return !strcmp(m_str(row, "phase"), "unavailable") &&
+         !strcmp(m_str(row, "reason"), "no_confirmed_endpoint") &&
+         m_int(row, "failures") > 0;
 }
 
 bool m_ai_route(const char *url, unsigned profile) {
@@ -301,33 +310,88 @@ J *m_ai_catalog_status(struct manager *m, bool refresh) {
 }
 
 
-enum evidence { AI_FAILED, AI_UNKNOWN, AI_CONFIRMED, AI_BLOCKED };
-enum check_kind { AI_TRACE, AI_WEB, AI_GOOGLE_API, AI_GROK_APP };
+enum evidence { AI_FAILED, AI_UNKNOWN, AI_CF_CHALLENGE, AI_CONFIRMED, AI_BLOCKED };
+enum check_kind { AI_TRACE, AI_CLAUDE_TRACE, AI_GOOGLE_API, AI_GROK_APP, AI_CHATGPT_WEB, AI_CLAUDE_WEB, AI_GEMINI_WEB, AI_GROK_WEB };
 static const struct {
-  const char *id, *web_host, *probe_host, *probe_path;
-  enum check_kind check;
+  const char *id, *web_host, *probe_host, *probe_path, *web_path;
+  enum check_kind check, web_check;
   unsigned probe_ms;
 } ai_services[DNS_AI_SERVICE_COUNT] = {
-    {"chatgpt", "chatgpt.com", "chatgpt.com", "/cdn-cgi/trace", AI_TRACE, AI_PROBE_MS},
-    {"claude", "claude.ai", "claude.ai", "/cdn-cgi/trace", AI_TRACE, AI_PROBE_MS},
+    {"chatgpt", "chatgpt.com", "chatgpt.com", "/cdn-cgi/trace", "/", AI_TRACE, AI_CHATGPT_WEB, AI_PROBE_MS},
+    {"claude", "claude.ai", "claude.ai", "/cdn-cgi/trace", "/login", AI_CLAUDE_TRACE, AI_CLAUDE_WEB, AI_CLAUDE_GEMINI_PROBE_MS},
     {"gemini", "gemini.google.com", "generativelanguage.googleapis.com", "/v1beta/models?key=smartdns-probe",
-     AI_GOOGLE_API, AI_PROBE_MS},
-    {"grok", "grok.com", "grok.com", "/rest/app-chat/conversations", AI_GROK_APP, AI_GROK_PROBE_MS},
+     "/app?hl=en", AI_GOOGLE_API, AI_GEMINI_WEB, AI_CLAUDE_GEMINI_PROBE_MS},
+    {"grok", "grok.com", "grok.com", "/rest/app-chat/conversations", "/", AI_GROK_APP, AI_GROK_WEB, AI_GROK_PROBE_MS},
 };
+
+static bool region_error(enum check_kind kind, const char *body) {
+  body += strspn(body, " \t\r\n");
+  if (*body != '{') return false;
+  J *reply = m_json_parse(body);
+  J *error = m_get(reply, "error");
+  bool blocked = kind == AI_CHATGPT_WEB ?
+      !strcmp(m_str(error, "code"), "unsupported_country_region_territory") :
+      !strcmp(m_str(m_get(error, "details"), "error_code"), "region_unavailable");
+  if (reply) json_object_put(reply);
+  return blocked;
+}
+
+static enum evidence app_page(enum check_kind kind, int status, const char *body, bool challenge) {
+  if (challenge) return AI_UNKNOWN;
+  if (status >= 300 && status < 400) {
+    /* The probe returns the Location value without following redirects. */
+    static const char denied[] = "https://claude.com/app-unavailable-in-region";
+    size_t path_len = strcspn(body, "?#");
+    return kind == AI_CLAUDE_WEB && path_len == sizeof(denied) - 1 &&
+           !strncmp(body, denied, path_len) ? AI_BLOCKED : AI_UNKNOWN;
+  }
+  if (status >= 500) return AI_FAILED;
+  if (kind == AI_CHATGPT_WEB) {
+    if (region_error(kind, body) ||
+        strstr(body, ">OpenAI's services are not available in your country"))
+      return AI_BLOCKED;
+    if (status == 200 && strstr(body, "<title>ChatGPT</title>") &&
+        strstr(body, "\"sessionRefreshOrigin\":\"https://chatgpt.com\"") &&
+        strstr(body, "\"provider\":\"openai\"")) return AI_CONFIRMED;
+  } else if (kind == AI_CLAUDE_WEB) {
+    if (region_error(kind, body) ||
+        strstr(body, ">Claude isn't available in your region"))
+      return AI_BLOCKED;
+    if (status == 200 && strstr(body, "<form") && strstr(body, "type=\"email\"") &&
+        (strstr(body, "<title>Claude") || strstr(body, "| Claude</title>")))
+      return AI_CONFIRMED;
+  } else {
+    if (strstr(body, ">This service is not available in your region.<")) return AI_BLOCKED;
+    if (status == 200 && strstr(body, "<title>Grok</title>") &&
+        strstr(body, "rel=\"canonical\" href=\"https://grok.com\"")) return AI_CONFIRMED;
+  }
+  return AI_UNKNOWN;
+}
 
 static enum evidence http_evidence(enum check_kind kind, int status,
                                    const char *body, bool challenge) {
-  if (kind == AI_WEB) {
-    if (status >= 200 && status < 400) return AI_CONFIRMED;
-    return status == 403 && challenge ? AI_UNKNOWN : AI_FAILED;
+  if (challenge && (kind == AI_CLAUDE_TRACE || kind == AI_CLAUDE_WEB))
+    return AI_CF_CHALLENGE;
+  if (kind == AI_GEMINI_WEB) {
+    /* Public web bootstrap flag. Unknown layouts cannot confirm access. */
+    if (challenge || status != 200) return AI_UNKNOWN;
+    if (strstr(body, "\\\"45631641\\\":false,") ||
+        strstr(body, "Gemini isn't supported in your country") ||
+        strstr(body, "Gemini пока не поддерживается в вашей стране"))
+      return AI_BLOCKED;
+    return strstr(body, "BardChatUi") && strstr(body, "\\\"45631641\\\":true,")
+        ? AI_CONFIRMED : AI_UNKNOWN;
   }
+  if (kind == AI_CHATGPT_WEB || kind == AI_CLAUDE_WEB || kind == AI_GROK_WEB)
+    return app_page(kind, status, body, challenge);
   if (kind == AI_GOOGLE_API) {
-    if (status == 400 && strstr(body, "API_KEY_INVALID")) return AI_CONFIRMED;
     if (strstr(body, "location is not supported")) return AI_BLOCKED;
+    if (status == 400 && strstr(body, "API_KEY_INVALID")) return AI_CONFIRMED;
     return status == 403 && challenge ? AI_UNKNOWN : AI_FAILED;
   }
   if (kind == AI_GROK_APP) {
-    if ((status == 403 || status == 451) && strstr(body, "not available in your region"))
+    if (((status == 403 || status == 451) && strstr(body, "not available in your region")) ||
+        (status == 200 && strstr(body, ">This service is not available in your region.<")))
       return AI_BLOCKED;
     if (challenge) return AI_UNKNOWN;
     if (status != 401) return AI_FAILED;
@@ -363,6 +427,7 @@ enum aaaa_quality { AAAA_UNKNOWN, AAAA_POOR, AAAA_GOOD };
 struct ai_probe {
   uint64_t latency, first_exchange_ms, connect_ms;
   unsigned reused;
+  bool inconclusive;
   unsigned dns_ok, errors, timeouts, tls_ok;
   enum evidence services[DNS_AI_SERVICE_COUNT];
   enum aaaa_quality gemini_api, gemini_web;
@@ -419,11 +484,21 @@ static enum aaaa_quality gemini_quality(const struct ai_probe *probe) {
   return probe->gemini_web == AAAA_GOOD && probe->gemini_api == AAAA_GOOD ? AAAA_GOOD : AAAA_POOR;
 }
 
+/* A scan must have time to check both the current route and a replacement,
+ * including their optional sample queries, before the worker deadline. */
+static unsigned phase_budget(unsigned services, unsigned i) {
+  unsigned count = 0;
+  for (unsigned bit = 0; bit < DNS_AI_SERVICE_COUNT; bit++)
+    if (services & (1U << bit)) count++;
+  unsigned fair_share = (AI_SCAN_SECONDS * 1000U - 2U * AI_PROBE_MS - 10000U) / (4U * count);
+  return ai_services[i].probe_ms < fair_share ? ai_services[i].probe_ms : fair_share;
+}
+
 static unsigned candidate_budget(unsigned profile) {
   unsigned budget = 0;
   unsigned services = dns_ai_services(profile);
   for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++)
-    if (services & (1U << i)) budget += 2U * ai_services[i].probe_ms;
+    if (services & (1U << i)) budget += 2U * phase_budget(services, i);
   return budget;
 }
 
@@ -433,6 +508,9 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
                       uint64_t end, struct ai_probe *probe, enum aaaa_quality *aaaa) {
   char url[384];
   snprintf(url, sizeof(url), "https://%s%s", domain, path);
+  size_t prefix_limit = 0;
+  if (kind == AI_CHATGPT_WEB || kind == AI_GROK_WEB) prefix_limit = 32U << 10;
+  if (kind == AI_CLAUDE_WEB || kind == AI_GEMINI_WEB) prefix_limit = 96U << 10;
   enum evidence outcomes[2] = {AI_FAILED, AI_FAILED};
   for (unsigned family = 0; family < 2; family++) {
     uint16_t type = family ? 28 : 1;
@@ -481,7 +559,7 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
         int status = 0;
         bool challenge = false;
         enum evidence result = AI_FAILED;
-        if (!m_https_probe(m, url, ip, deadline, kind == AI_WEB ? NULL : &body, &status, &challenge)) {
+        if (!m_https_probe(m, url, ip, deadline, &body, &status, &challenge, prefix_limit)) {
           probe->tls_ok++;
           result = http_evidence(kind, status, body.data ? body.data : "", challenge);
         }
@@ -493,7 +571,6 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
         if (result == AI_BLOCKED) return AI_BLOCKED;
         if (result > outcomes[family]) outcomes[family] = result;
         /* A second address can land in a different region. */
-        if (kind == AI_WEB && result == AI_CONFIRMED) break;
       }
       pos += bytes;
     }
@@ -516,19 +593,20 @@ static bool candidate_score(struct manager *m, const char *url, unsigned profile
   uint64_t end = dns_now_ms() + candidate_budget(profile);
   for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT && dns_now_ms() < end; i++) {
     if (!(services & (1U << i))) continue;
-    uint64_t deadline = dns_now_ms() + ai_services[i].probe_ms;
+    uint64_t deadline = dns_now_ms() + phase_budget(services, i);
     if (deadline > end) deadline = end;
     bool gemini = ai_services[i].check == AI_GOOGLE_API;
     enum evidence proof = probe_service(m, ai_services[i].probe_host, ai_services[i].probe_path,
                                        ai_services[i].check, &server, boot, wire, deadline, probe,
                                        gemini ? &probe->gemini_api : NULL);
     if (proof == AI_CONFIRMED) {
-      deadline = dns_now_ms() + ai_services[i].probe_ms;
+      deadline = dns_now_ms() + phase_budget(services, i);
       if (deadline > end) deadline = end;
-      enum evidence web = probe_service(m, ai_services[i].web_host, "/", AI_WEB, &server, boot, wire,
-                                        deadline, probe, gemini ? &probe->gemini_web : NULL);
-      if (web != AI_CONFIRMED && !(ai_services[i].check != AI_GOOGLE_API && web == AI_UNKNOWN)) proof = web;
+      proof = probe_service(m, ai_services[i].web_host, ai_services[i].web_path,
+                            ai_services[i].web_check, &server, boot, wire, deadline, probe,
+                            gemini ? &probe->gemini_web : NULL);
     }
+    if (proof == AI_UNKNOWN || proof == AI_CF_CHALLENGE) probe->inconclusive = true;
     probe->services[i] = proof;
   }
   for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++)
@@ -789,7 +867,7 @@ int m_dns_catalog_main(int argc, char **argv) {
 
 static uint64_t save_probe(J *history, const char *url, const struct ai_probe *probe,
                            unsigned profile, bool ok, time_t now) {
-  static const char *const evidence[] = {"failed", "unknown", "confirmed", "blocked"};
+  static const char *const evidence[] = {"failed", "unknown", "cloudflare_challenge", "confirmed", "blocked"};
   J *previous = m_get(history, url), *row = json_object_new_object();
   unsigned consecutive = ok ? 0 : (unsigned)m_int(previous, "consecutive") + 1U;
   if (consecutive > 6) consecutive = 6;
@@ -864,6 +942,7 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
     }
   }
   struct ai_probe probe;
+  const char *claude_challenge_url = NULL;
   time_t now = time(NULL);
   const char *phase = "unavailable", *reason = "no_confirmed_endpoint";
   int64_t failures = m_int(previous, "failures");
@@ -878,9 +957,10 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
      * probe to improve it after two observed incompatible AAAA checks. */
     seek_better_aaaa = current_ok && gemini_quality(&probe) == AAAA_POOR && !probe.timeouts &&
         !strcmp(m_str(m_get(prior_history, current.url), "gemini_aaaa"), "poor");
+    if (probe.services[1] == AI_CF_CHALLENGE) claude_challenge_url = current.url;
     save_probe(history, current.url, &probe, profile, current_ok, now);
     if (current_ok) { phase = "ready"; reason = "reconfirmed"; }
-    else if (!failures && (!sample || (gemini && probe.timeouts))) {
+    else if (!failures && (!sample || probe.timeouts || probe.inconclusive)) {
       phase = "retry"; reason = "checking_failure";
     }
   }
@@ -916,6 +996,8 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
         budget--;
         next_cursor = (index + 1) % count;
         bool ok = candidate_score(m, candidate.url, profile, boot, wire, &probe, sample, false);
+        if (!claude_challenge_url && probe.services[1] == AI_CF_CHALLENGE)
+          claude_challenge_url = candidate.url;
         uint64_t score = save_probe(history, candidate.url, &probe, profile, ok, now);
         bool compatible = gemini_quality(&probe) == AAAA_GOOD;
         if (ok && (!current_ok || (seek_better_aaaa && compatible)) &&
@@ -934,6 +1016,7 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
   }
   bool ready = !strcmp(phase, "ready"), switched = strcmp(current.url, selected.url) != 0;
   J *result = json_object_new_object();
+  if (!ready && claude_challenge_url) m_text(result, "claude_challenge_url", claude_challenge_url);
   m_text(result, "phase", phase);
   m_text(result, "reason", reason);
   if (*selected.url) {
@@ -1052,7 +1135,7 @@ J *m_ai_status(struct manager *m) {
     char key[12];
     snprintf(key, sizeof(key), "%u", profile);
     J *saved = m_get(state, key), *row = json_object_new_object();
-    static const char *fields[] = {"url","name","phase","checked","switched","switch_reason","transport","probe"};
+    static const char *fields[] = {"url","name","phase","checked","switched","switch_reason","transport","probe","claude_challenge_url"};
     for (size_t j = 0; j < sizeof(fields) / sizeof(*fields); j++) {
       J *value = m_get(saved, fields[j]);
       if (value) m_add(row, fields[j], json_object_get(value));
@@ -1128,7 +1211,7 @@ void m_ai_tick(struct manager *m) {
   char sample_name[DNS_MAX_NAME] = "", sample_type[8] = "";
   uint64_t clock_ms = dns_now_ms();
   int64_t earliest = INT64_MAX, now = time(NULL);
-  bool reload = false;
+  bool reload = false, refresh_health = false;
   for (unsigned i = 1; i < DNS_AI_PROFILE_COUNT; i++) {
     if (!dns_ai_profiles_have(profiles, i)) continue;
     char key[12];
@@ -1137,6 +1220,9 @@ void m_ai_tick(struct manager *m) {
     bool route_matches = !strcmp(m_str(active, key), m_str(row, "url"));
     if (dns_ai_profiles_have(applied, i) && !route_matches && m_ai_route(m_str(row, "url"), i))
       reload = true;
+    if (route_matches && *m_str(row, "url") && dns_ai_profiles_have(applied, i) &&
+        m_bool(m_get(active, "service_failed"), key) != m_ai_service_failed(row))
+      refresh_health = true;
     int64_t next = m_int(row, "next");
     if (next > now + AI_HEALTH_SECONDS) next = 0;
     J *sample = m_get(m_get(active, "errors"), key);
@@ -1154,8 +1240,8 @@ void m_ai_tick(struct manager *m) {
     }
   }
   if (active) json_object_put(active);
-  if (reload) {
-    J *reply = m_ipc(m, "POST", "/reload", NULL);
+  if (reload || refresh_health) {
+    J *reply = m_ipc(m, "POST", reload ? "/reload" : "/ai-health", NULL);
     if (reply) json_object_put(reply);
   }
   m->ai_checking = due;
@@ -1185,6 +1271,7 @@ void m_ai_tick(struct manager *m) {
       m_num(row, "next", time(NULL) + AI_RETRY_SECONDS);
     }
     bool changed = strcmp(m_str(m_get(state, key), "url"), m_str(row, "url")) != 0;
+    bool health_changed = m_ai_service_failed(m_get(state, key)) != m_ai_service_failed(row);
     m_add(state, key, row);
     row = NULL;
     char path[4096];
@@ -1192,8 +1279,8 @@ void m_ai_tick(struct manager *m) {
     size_t size = 0;
     const char *packed = json_object_to_json_string_length(state, JSON_C_TO_STRING_PLAIN, &size);
     if (packed && size <= DNS_AI_STATE_LIMIT && !m_write(path, packed, size) &&
-        changed && dns_ai_profiles_have(applied, due)) {
-      J *reply = m_ipc(m, "POST", "/reload", NULL);
+        (changed || health_changed) && dns_ai_profiles_have(applied, due)) {
+      J *reply = m_ipc(m, "POST", changed ? "/reload" : "/ai-health", NULL);
       if (reply) json_object_put(reply);
     }
   }

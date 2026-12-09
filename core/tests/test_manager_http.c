@@ -2,14 +2,14 @@
 #include <assert.h>
 #include "../../manager/src/net.c"
 
-static void check(const char *response, const char *expected) {
+static void receive_check(const char *response, const char *expected, size_t limit, enum receive_mode mode) {
   int pair[2], code = 0;
   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
   assert(write(pair[0], response, strlen(response)) == (ssize_t)strlen(response));
   close(pair[0]);
   struct buffer body = {0};
   int result = http_receive(pair[1], NULL, dns_now_ms() + 1000, &body,
-                            NULL, &code, 1024, false);
+                            NULL, &code, limit, mode);
   if (expected) {
     assert(!result && code == 200 && body.size == strlen(expected));
     assert(!memcmp(body.data, expected, body.size));
@@ -18,6 +18,9 @@ static void check(const char *response, const char *expected) {
   }
   free(body.data);
   close(pair[1]);
+}
+static void check(const char *response, const char *expected) {
+  receive_check(response, expected, 1024, HTTP_FULL);
 }
 int main(void) {
   const char upper[] = "\xef\xbb\xbf \r\n<HTML lang=\"ru\">";
@@ -48,5 +51,8 @@ int main(void) {
   check(wire, NULL);
   snprintf(wire, sizeof(wire), "%s0\r\n\r\n", prefix);
   check(wire, "");
+  receive_check("HTTP/1.1 200 OK\r\nContent-Length: 900000\r\n\r\nabcdef", "abcd", 4, HTTP_PREFIX);
+  receive_check("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\nffff\r\ncde", "abcd", 4, HTTP_PREFIX);
+  receive_check("HTTP/1.1 200 OK\r\nContent-Length: 900000\r\n\r\nab", NULL, 4, HTTP_PREFIX);
   return 0;
 }

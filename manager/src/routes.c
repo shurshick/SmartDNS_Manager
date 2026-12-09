@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "manager.h"
+#include "priority.h"
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,6 +84,31 @@ static void refresh_counts(struct manager *m) {
   m->view_size = st.st_size;
   m->view_time = st.st_mtime;
 }
+/* A saved edit and the rules currently applied to DNS can differ. The
+ * applied snapshot is replaced atomically, including after a rollback. */
+static void applied_hosts_status(struct manager *m, J *out) {
+  char path[4096];
+  struct stat st;
+  m_path(m, path, "active-config.json");
+  if (stat(path, &st)) {
+    m->applied_hosts_inode = 0;
+    return;
+  }
+  if (m->applied_hosts_inode != st.st_ino ||
+      m->applied_hosts_ctime.tv_sec != st.st_ctim.tv_sec ||
+      m->applied_hosts_ctime.tv_nsec != st.st_ctim.tv_nsec) {
+    J *applied = m_json_file(path);
+    if (!json_object_is_type(applied, json_type_object)) {
+      if (applied) json_object_put(applied);
+      return;
+    }
+    m->applied_hosts_mode = !m_get(applied, "hosts_enabled") || m_bool(applied, "hosts_enabled");
+    json_object_put(applied);
+    m->applied_hosts_inode = st.st_ino;
+    m->applied_hosts_ctime = st.st_ctim;
+  }
+  m_flag(out, "applied_hosts_enabled", m->applied_hosts_mode);
+}
 static J *status(struct manager *m, bool summary) {
   refresh_counts(m);
   J *v = json_object_new_object();
@@ -151,6 +177,9 @@ static J *status(struct manager *m, bool summary) {
     json_object_put(profile);
   }
   m_text(v, "dns_address", m->address);
+  json_object_object_add(v, "applied_hosts_enabled", NULL);
+  applied_hosts_status(m, v);
+  m_priority_status(v);
   bool running = m_running(m);
   m_flag(v, "dns_running", running);
   uint8_t *wire = malloc(DNS_MAX_PACKET);
@@ -162,9 +191,34 @@ static J *status(struct manager *m, bool summary) {
   m_flag(v, "dns_ok", ok);
   return v;
 }
+/* Compare only visible rows. Source data may have changed since the last apply. */
+static void record_state(J *row, const struct preview *draft, J *cfg, J *active,
+                         J *applied_ips, const char *domain) {
+  J *disabled = m_get(cfg, "disabled");
+  bool switched_off = m_contains(disabled, domain);
+  const char *exception = m_matching_rule(m_get(cfg, "exclusions"), domain);
+  const char *inherited = m_matching_rule(disabled, domain);
+  const char *blocked = m_matching_rule(draft->exclusions, domain);
+  J *ips = blocked ? NULL : m_get(draft->entries, domain);
+  bool hosts_on = !m_get(cfg, "hosts_enabled") || m_bool(cfg, "hosts_enabled");
+  bool active_on = !m_get(active, "hosts_enabled") || m_bool(active, "hosts_enabled");
+  const char *old_exception = m_matching_rule(m_get(active, "exclusions"), domain);
+  bool pending = !active || !applied_ips || hosts_on != active_on ||
+      !json_object_equal(ips, m_get(applied_ips, domain)) ||
+      !json_object_equal(m_get(m_get(active, "manual"), domain), m_get(m_get(cfg, "manual"), domain)) ||
+      strcmp(m_str(m_get(active, "rule_groups"), domain), m_str(m_get(cfg, "rule_groups"), domain)) ||
+      switched_off != m_contains(m_get(active, "disabled"), domain) ||
+      strcmp(exception ? exception : "", old_exception ? old_exception : "");
+  m_flag(row, "enabled", !switched_off);
+  m_flag(row, "pending", pending);
+  m_flag(row, "hosts_enabled", hosts_on);
+  if (exception) m_text(row, "exclusion", exception);
+  if (!switched_off && inherited) m_text(row, "disabled_by", inherited);
+  if (blocked && !exception && !inherited) m_flag(row, "group_disabled", true);
+}
 static J *records(struct manager *m, const char *target) {
   struct preview p;
-  if (m_preview(m, &p))
+  if (m_record_list(m, &p))
     return NULL;
   char q[256], source[64], filter[128], group[128], offset_text[32],
       limit_text[32];
@@ -189,6 +243,14 @@ static J *records(struct manager *m, const char *target) {
     m_error(m, "Не хватает памяти для списка доменов");
     return NULL;
   }
+  char path[4096];
+  m_path(m, path, "active-config.json");
+  J *active = m_json_file(path);
+  m_path(m, path, "active.hosts");
+  size_t size = 0;
+  char *text = m_read(path, 64 << 20, &size);
+  J *applied_ips = text ? m_parse_hosts(m, text, size, true, NULL, NULL) : NULL;
+  free(text);
   int total = 0;
   for (size_t i = 0; i < n; i++) {
     const char *domain = keys[i], *owner = m_str(p.owners, domain),
@@ -216,6 +278,7 @@ static J *records(struct manager *m, const char *target) {
     m_text(row, "source", owner);
     m_text(row, "type", !strncmp(domain, "*.", 2) ? "wildcard" : "точная");
     m_text(row, "status", state);
+    record_state(row, &p, m->config, active, applied_ips, domain);
     m_text(row, "group", assigned);
     const char *name = "";
     for (size_t g = 0; g < json_object_array_length(p.groups); g++) {
@@ -230,6 +293,8 @@ static J *records(struct manager *m, const char *target) {
     json_object_array_add(rows, row);
   }
   free(keys);
+  if (active) json_object_put(active);
+  if (applied_ips) json_object_put(applied_ips);
   m_num(v, "total", total);
   m_num(v, "offset", offset);
   m_num(v, "limit", limit);

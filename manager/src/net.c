@@ -126,8 +126,9 @@ static const char *header_value(char *headers, const char *key, char *out,
   }
   return out;
 }
+enum receive_mode { HTTP_FULL, HTTP_HEADERS, HTTP_PREFIX };
 static int http_receive(int fd, SSL *ssl, uint64_t end, struct buffer *body,
-                        J **meta, int *code, size_t limit, bool headers_only) {
+                        J **meta, int *code, size_t limit, enum receive_mode mode) {
   struct buffer raw = {0};
   char block[8192];
   size_t offset = 0, content = SIZE_MAX;
@@ -141,7 +142,7 @@ static int http_receive(int fd, SSL *ssl, uint64_t end, struct buffer *body,
       goto done;
     if (!n)
       break;
-    size_t wire_limit = limit == (8U << 20) ? (9U << 20) : limit + 32768;
+    size_t wire_limit = limit == (8U << 20) ? (9U << 20) : limit + 32768 + (mode == HTTP_PREFIX ? sizeof(block) : 0);
     if (raw.size + (size_t)n > wire_limit || m_buffer(&raw, block, (size_t)n))
       goto done;
     if (!offset) {
@@ -164,7 +165,7 @@ static int http_receive(int fd, SSL *ssl, uint64_t end, struct buffer *body,
       if (*value) {
         char *last;
         unsigned long parsed = strtoul(value, &last, 10);
-        if (*last || (!headers_only && parsed > limit))
+        if (*last || (mode == HTTP_FULL && parsed > limit))
           goto done;
         content = parsed;
       }
@@ -182,10 +183,15 @@ static int http_receive(int fd, SSL *ssl, uint64_t end, struct buffer *body,
       header_value(raw.data, "cf-mitigated", value, sizeof(value));
       if (*value)
         m_text(headers, "cf_mitigated", value);
-      if (headers_only || *code == 304 || (*code >= 300 && *code < 400)) {
+      if (mode == HTTP_HEADERS || *code == 304 || (*code >= 300 && *code < 400)) {
         result = 0;
         goto done;
       }
+    }
+    if (!chunked && mode == HTTP_PREFIX && raw.size - offset >= limit &&
+        (content == SIZE_MAX || content >= limit)) {
+      content = limit;
+      break;
     }
     if (!chunked && content != SIZE_MAX && raw.size - offset >= content)
       break;
@@ -197,7 +203,7 @@ static int http_receive(int fd, SSL *ssl, uint64_t end, struct buffer *body,
           break;
         char *last;
         unsigned long size = strtoul(start, &last, 16);
-        if (!isxdigit((unsigned char)*start) || last > line || size > limit - decoded)
+        if (!isxdigit((unsigned char)*start) || last > line || (mode != HTTP_PREFIX && size > limit - decoded))
           goto done;
         if (last != line && *last != ';')
           goto done;
@@ -208,7 +214,14 @@ static int http_receive(int fd, SSL *ssl, uint64_t end, struct buffer *body,
                             strstr(raw.data + pos, "\r\n\r\n") != NULL;
           break;
         }
-        if (pos + size + 2 > raw.size)
+        if (mode == HTTP_PREFIX && size >= limit - decoded &&
+            raw.size - pos >= limit - decoded) {
+          memmove(raw.data + decoded, raw.data + pos, limit - decoded);
+          decoded = limit;
+          chunks_complete = true;
+          break;
+        }
+        if (size > raw.size - pos || raw.size - pos - size < 2)
           break;
         if (memcmp(raw.data + pos + size, "\r\n", 2))
           goto done;
@@ -251,7 +264,7 @@ done:
 }
 static SSL *tls_open(struct manager *m, const char *host, const char *port,
                      const char *pinned, bool allow, int *fd, uint64_t end,
-                     bool *connected) {
+                     bool *connected, unsigned connect_limit_ms) {
   if (connected)
     *connected = false;
   struct addrinfo hints = {0}, *addresses = NULL;
@@ -274,7 +287,7 @@ static SSL *tls_open(struct manager *m, const char *host, const char *port,
     }
   *fd = -1;
   for (struct addrinfo *a = addresses; a; a = a->ai_next) {
-    uint64_t attempt = dns_now_ms() + 2500;
+    uint64_t attempt = connect_limit_ms ? dns_now_ms() + connect_limit_ms : end;
     if (attempt > end)
       attempt = end;
     *fd = connect_addr(a->ai_addr, a->ai_addrlen, SOCK_STREAM, attempt);
@@ -353,7 +366,7 @@ static int https_request(struct manager *m, const char *url, const char *pinned,
     return m_error(m, "Для источника разрешён порт 443");
   }
   int fd = -1;
-  SSL *ssl = tls_open(m, u.host, u.port, pinned, allow, &fd, end, NULL);
+  SSL *ssl = tls_open(m, u.host, u.port, pinned, allow, &fd, end, NULL, 2500);
   if (!ssl) {
     upstream_free(&u);
     return -1;
@@ -378,7 +391,7 @@ static int https_request(struct manager *m, const char *url, const char *pinned,
   m_buffer(&request, "\r\n", 2);
   J *meta = NULL;
   int result = io(fd, ssl, request.data, request.size, true, end) ||
-               http_receive(fd, ssl, end, body, &meta, status, limit, false);
+               http_receive(fd, ssl, end, body, &meta, status, limit, HTTP_FULL);
   free(request.data);
   SSL_free(ssl);
   close(fd);
@@ -415,12 +428,12 @@ int m_https(struct manager *m, const char *url, const char *pinned, bool allow,
 }
 int m_https_probe(struct manager *m, const char *url, const char *ip,
                   uint64_t end, struct buffer *body, int *status,
-                  bool *challenge) {
+                  bool *challenge, size_t prefix_limit) {
   struct upstream server;
   if (m_source_url(url, &server))
     return -1;
   int fd = -1;
-  SSL *ssl = tls_open(m, server.host, server.port, ip, false, &fd, end, NULL);
+  SSL *ssl = tls_open(m, server.host, server.port, ip, false, &fd, end, NULL, 0);
   if (!ssl) {
     upstream_free(&server);
     return -1;
@@ -433,7 +446,12 @@ int m_https_probe(struct manager *m, const char *url, const char *ip,
                         body ? "GET" : "HEAD", server.path, server.host) ||
                io(fd, ssl, request.data, request.size, true, end) ||
                http_receive(fd, ssl, end, body, challenge ? &meta : NULL, status,
-                            64U << 10, !body);
+                            prefix_limit ? prefix_limit : 64U << 10,
+                            !body ? HTTP_HEADERS : prefix_limit ? HTTP_PREFIX : HTTP_FULL);
+  if (!failed && body && *status >= 300 && *status < 400) {
+    const char *location = m_str(meta, "location");
+    failed = m_buffer(body, location, strlen(location));
+  }
   if (challenge)
     *challenge = meta && !strcasecmp(m_str(meta, "cf_mitigated"), "challenge");
   if (meta)
@@ -514,7 +532,7 @@ int m_ipc_raw(struct manager *m, const char *method, const char *target,
   uint64_t end = dns_now_ms() + 12000;
   int code = 0;
   int error = io(fd, NULL, request.data, request.size, true, end) ||
-              http_receive(fd, NULL, end, response, NULL, &code, 8U << 20, false);
+              http_receive(fd, NULL, end, response, NULL, &code, 8U << 20, HTTP_FULL);
   close(fd);
   free(request.data);
   if (error || code != 200 || !response->data) {
@@ -735,7 +753,7 @@ J *m_check_ip(struct manager *m, const char *domain, const char *ip) {
   int fd = -1;
   bool connected = false;
   SSL *ssl = tls_open(m, domain, "443", ip, m_bool(m->config, "allow_special"),
-                      &fd, start + 5000, &connected);
+                      &fd, start + 5000, &connected, 2500);
   m_flag(r, "tcp", connected);
   if (!ssl) {
     m_text(r, "status",
@@ -770,7 +788,7 @@ J *m_check_ip(struct manager *m, const char *domain, const char *ip) {
                domain);
       int code = 0;
       if (!io(fd, ssl, request.data, request.size, true, start + 5000) &&
-          !http_receive(fd, ssl, start + 5000, &body, NULL, &code, 8U << 20, false)) {
+          !http_receive(fd, ssl, start + 5000, &body, NULL, &code, 8U << 20, HTTP_FULL)) {
         m_num(r, "http", code);
         if (code == 204) {
           m_flag(r, "service", true);

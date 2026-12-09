@@ -1,6 +1,59 @@
 #!/bin/sh
 # SmartDNS Manager: PID-scoped service; never match the installer CLI or the web role.
 PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
+if [ "${0##*/}" = S55smartdns-priority ]; then
+ dir=/opt/var/run/smartdns-priority
+ bin=/opt/sbin/smartdns-manager
+ supervisor_alive() {
+   [ -r "$dir/pid" ] && read -r n < "$dir/pid" || return 1
+   case "$n" in ''|*[!0-9]*) return 1;; esac
+   [ -r "/proc/$n/cmdline" ] || return 1
+   case "$(tr '\000' ' ' < "/proc/$n/cmdline")" in *'/S55smartdns-priority supervise '*) return 0;; *) return 1;; esac
+ }
+ case "${1:-}" in
+   start)
+     supervisor_alive && exit 0
+     umask 077
+     mkdir -p /opt/var/run /opt/var/log "$dir" || exit 1
+     rm -f "$dir/stop"
+     (trap '' HUP; exec "$0" supervise) </dev/null >/dev/null 2>&1 &
+     n=$!
+     echo "$n" > "$dir/pid"
+     sleep 1
+     supervisor_alive ;;
+   supervise)
+     while [ ! -f "$dir/stop" ]; do
+       "$bin" priority-watch >/dev/null 2>&1 &
+       child=$!
+       echo "$child" > "$dir/child"
+       wait "$child"; rc=$?
+       [ "$rc" != 75 ] || exit 0
+       "$bin" priority-release >/dev/null 2>&1
+       [ ! -f "$dir/stop" ] || break
+       sleep 3
+     done ;;
+   stop|kill)
+     [ -d "$dir" ] || exit 0
+     : > "$dir/stop"
+     n=0
+     while supervisor_alive; do
+       if [ -r "$dir/child" ]; then
+         read -r child < "$dir/child"
+         case "$child" in ''|*[!0-9]*) :;; *)
+           if [ -r "/proc/$child/cmdline" ] && [ "$(tr '\000' ' ' < "/proc/$child/cmdline")" = "$bin priority-watch " ]; then kill "$child" 2>/dev/null || :; fi;;
+         esac
+       fi
+       sleep 1
+       nwait=${nwait:-0}; nwait=$((nwait+1)); [ "$nwait" -lt 35 ] || exit 1
+     done
+     rm -f "$dir/pid" "$dir/child" "$dir/stop"
+     rmdir "$dir" 2>/dev/null || : ;;
+   restart) "$0" stop && "$0" start ;;
+   status|check) supervisor_alive ;;
+   *) exit 2 ;;
+ esac
+ exit $?
+fi
 PID=/opt/var/run/smartdns-dns.pid
 LOG=/opt/var/log/smartdns-dns.log
 alive() {

@@ -13,11 +13,12 @@ DIST=args.dist.resolve()
 OUT=args.output_dir.resolve()
 OUT.mkdir(parents=True,exist_ok=True)
 for folder in ('packages','docs','screenshots'): (OUT/folder).mkdir(exist_ok=True)
-shutil.copyfile(ROOT/'README.md',OUT/'README.md')
-for name in ('AI_GROUPS_QUICKSTART.md','SMART_DNS.md','GATEWAY.md','INSTALL_KEENETIC.md','INSTALL_OPENWRT.md','THIRD_PARTY_LICENSES.md'):
- shutil.copyfile(ROOT/'docs'/name,OUT/'docs'/name)
-for name in ('ai-quickstart-choose.png','ai-quickstart-save.png','ai-quickstart-apply.png'):
- shutil.copyfile(ROOT/'screenshots'/name,OUT/'screenshots'/name)
+for name in ('README.md', 'CHANGELOG.md', 'LICENSE'):
+ shutil.copyfile(ROOT/name, OUT/name)
+for doc in (ROOT/'docs').glob('*.md'):
+ shutil.copyfile(doc, OUT/'docs'/doc.name)
+for image in (ROOT/'screenshots').glob('*.png'):
+ shutil.copyfile(image, OUT/'screenshots'/image.name)
 for p in DIST.glob(f'smartdns-manager-v{VERSION}-*.tar.gz'):
  if p.name.endswith('-source.tar.gz'): continue
  with tarfile.open(p) as t:
@@ -38,7 +39,10 @@ text=f'''SmartDNS Manager {VERSION} — автономный установщи�
    Подставьте LAN IPv4 своего роутера.
    OpenWrt:
    sh install-local.sh
-4. Панель: http://LAN_IP:8092/
+4. При чистой установке на Keenetic можно выбрать «Приоритет SmartDNS». Для него нужен
+   компонент DNS-over-TLS и рабочий штатный DNS на случай отказа. На OpenWrt
+   переключение между SmartDNS и прежними серверами выполняет dnsmasq автоматически.
+5. Панель: http://LAN_IP:8092/
 
 Архитектура и платформа выбираются автоматически. Внутри 8 готовых пакетов:
 Keenetic: ARM64, MIPS LE/BE; OpenWrt: ARM64, ARMv7, MIPS LE/BE, amd64.
@@ -47,9 +51,8 @@ Keenetic: ARM64, MIPS LE/BE; OpenWrt: ARM64, ARMv7, MIPS LE/BE, amd64.
 Интернет нужен для проверки рабочего/резервного DNS и дальнейших подписок.
 --check не устанавливает и не перезапускает службы. Проверка на компьютере не заменяет испытания на конкретном роутере.
 
-Чистая установка: обычный DNS, семь основных DoQ-серверов из заданного списка,
-без персонального Gateway. Основные серверы:
-quic://dns.quad9.net
+Чистая установка: обычный DNS с основным сервером Quad9 (quic://dns.quad9.net).
+Резервные DoQ-серверы:
 quic://p0.freedns.controld.com
 quic://dns.nextdns.io
 quic://dns.comss.one

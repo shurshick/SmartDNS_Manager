@@ -8,7 +8,7 @@
 static int fake_dns(struct upstream *, const struct bootstrap_servers *, const char *,
                     const uint8_t *, size_t, uint8_t[DNS_MAX_PACKET], size_t *, uint64_t);
 static int fake_https(struct manager *, const char *, const char *, uint64_t,
-                      struct buffer *, int *, bool *);
+                      struct buffer *, int *, bool *, size_t);
 static int fake_exec(const char *, char *const[], struct buffer *, unsigned);
 static J *fake_ipc(struct manager *, const char *, const char *, J *);
 static int fake_list(struct manager *, const char *, J *, bool, struct buffer *, J **, int *);
@@ -38,7 +38,8 @@ static unsigned sample_rcode;
 enum aaaa_fixture { PUBLIC_V6, NO_V6_SOA, BARE, OPT_ONLY, ZERO_V6, REFUSAL, TIMEOUT };
 static enum aaaa_fixture full_web, full_api;
 static unsigned dns_checks;
-static bool mixed_region;
+static bool mixed_region, gemini_full_block, deny_second_web_ip;
+static const char *uncertain_web, *denied_web;
 static enum evidence grok_evidence=AI_CONFIRMED;
 static const char sample_name[] = "ws.chatgpt.com";
 static const char *running_url = "";
@@ -115,7 +116,7 @@ static int fake_dns(struct upstream *server, const struct bootstrap_servers *boo
     assert(inet_pton(v6 ? AF_INET6 : AF_INET, address,
                       wire + size + 12) == 1);
     *length = size + 12 + (v6 ? 16 : 4);
-    if (mixed_region && !v6 && !strcmp(question.name, "chatgpt.com")) {
+    if ((mixed_region || deny_second_web_ip) && !v6 && !strcmp(question.name, "chatgpt.com")) {
         memcpy(wire + *length, wire + size, 16);
         assert(inet_pton(AF_INET, "8.8.8.8", wire + *length + 12) == 1);
         dns_put16(wire + 6, 2);
@@ -126,9 +127,10 @@ static int fake_dns(struct upstream *server, const struct bootstrap_servers *boo
 }
 
 static int fake_https(struct manager *m, const char *url, const char *ip, uint64_t end,
-                      struct buffer *body, int *status, bool *challenge) {
+                      struct buffer *body, int *status, bool *challenge, size_t prefix_limit) {
     (void)m; (void)end;
     assert(m_public(ip));
+    assert(body);
     if (service_down && strstr(url, "chatgpt.com") &&
         (!strcmp(ip, "1.0.0.1") || strstr(ip, "::1001"))) {
         *status = 503;
@@ -139,6 +141,13 @@ static int fake_https(struct manager *m, const char *url, const char *ip, uint64
         const char *text = ((ipv6_block && strchr(ip, ':')) || (mixed_region && !strcmp(ip, "8.8.8.8")))
                             ? "loc=RU\n" : "loc=DE\n";
         assert(!m_buffer(body, text, strlen(text)));
+    } else if (strstr(url, "gemini.google.com/app?hl=en")) {
+        assert(prefix_limit == (96U << 10));
+        *status = 200;
+        bool blocked = gemini_full_block && !strcmp(ip, "1.0.0.1");
+        const char *page = blocked ? "BardChatUi \\\"45631641\\\":false," :
+                                     "BardChatUi \\\"45631641\\\":true,";
+        assert(!m_buffer(body, page, strlen(page)));
     } else if (strstr(url, "generativelanguage.googleapis.com")) {
         *status = 400;
         assert(!m_buffer(body, "API_KEY_INVALID", 15));
@@ -155,13 +164,36 @@ static int fake_https(struct manager *m, const char *url, const char *ip, uint64
         } else if (grok_evidence == AI_FAILED) reply = "{\"error\":\"unauthorized\"}";
         assert(!m_buffer(body, reply, strlen(reply)));
     } else {
-        assert(!body);
-        *status = 403;
-        *challenge = true;
-        if (strstr(url, "gemini.google.com") || strstr(url, "grok.com")) {
-            *status = 200;
-            *challenge = false;
+        const char *page = NULL;
+        *status = 200;
+        if (!strcmp(url, "https://chatgpt.com/")) {
+            assert(prefix_limit == (32U << 10));
+            page = "<title>ChatGPT</title> {\"sessionRefreshOrigin\":\"https://chatgpt.com\",\"provider\":\"openai\"}";
+            if (deny_second_web_ip && !strcmp(ip, "8.8.8.8")) {
+                *status = 403;
+                page = "{\"error\":{\"code\":\"unsupported_country_region_territory\"}}";
+            }
+        } else if (!strcmp(url, "https://claude.ai/login")) {
+            assert(prefix_limit == (96U << 10));
+            page = "<title>Claude</title><form><input type=\"email\"></form>";
+        } else {
+            assert(!strcmp(url, "https://grok.com/") && prefix_limit == (32U << 10));
+            page = "<title>Grok</title><link rel=\"canonical\" href=\"https://grok.com\"/>";
         }
+        if (denied_web && strstr(url, denied_web)) {
+            if (strstr(url, "claude.ai")) {
+                *status = 302;
+                page = "https://claude.com/app-unavailable-in-region#_";
+            } else {
+                page = "<title>Grok</title><p>This service is not available in your region.</p>";
+            }
+        }
+        if (uncertain_web && strstr(url, uncertain_web) && (!strcmp(ip, "1.0.0.1") || strstr(ip, "::1001"))) {
+            *status = 403;
+            *challenge = true;
+            page = "<title>Just a moment...</title>";
+        }
+        assert(!m_buffer(body, page, strlen(page)));
     }
     return 0;
 }
@@ -262,6 +294,16 @@ static void check_gemini_selection(struct manager *m, struct bootstrap_servers *
         }
         *fixture = PUBLIC_V6;
     }
+    assert(http_evidence(AI_GEMINI_WEB, 200, "Gemini пока не поддерживается в вашей стране", false) == AI_BLOCKED);
+    assert(http_evidence(AI_GEMINI_WEB, 200, "BardChatUi", false) == AI_UNKNOWN);
+    assert(http_evidence(AI_GEMINI_WEB, 302, "", false) == AI_UNKNOWN);
+    gemini_full_block = true;
+    assert(!candidate_score(m, full, DNS_AI_GEMINI, boot, wire, &probe, NULL, false));
+    assert(probe.services[2] == AI_BLOCKED);
+    J *fallback = scan(m, DNS_AI_GEMINI, NULL, catalog, boot, wire, NULL);
+    assert(!strcmp(m_str(fallback, "url"), reserve));
+    json_object_put(fallback);
+    gemini_full_block = false;
     full_api = BARE;
     J *first = scan(m, DNS_AI_GEMINI, NULL, catalog, boot, wire, NULL);
     assert(!strcmp(m_str(first, "url"), reserve)); /* faster full also passed HTTPS */
@@ -366,6 +408,11 @@ int main(void) {
     struct bootstrap_servers boot = {0};
     uint8_t *wire = malloc(DNS_MAX_PACKET);
     assert(wire);
+    /* DNS, TLS and the HTTP prefix share each address family's deadline. */
+    assert(phase_budget(DNS_AI_GEMINI, 2) / 2 >= 5000);
+    assert(phase_budget(1U << 1, 1) / 2 >= 5000);
+    for (unsigned services = 1; services <= DNS_AI_SERVICE_MASK; services++)
+        assert(2 * (candidate_budget(dns_ai_profile_id(services, 0)) + AI_PROBE_MS) + 5000 < AI_SCAN_SECONDS * 1000);
     check_catalog_progress(&m, &boot, wire);
     J *catalog = m_json_parse("{\"schema\":1,\"providers\":["
         "{\"id\":\"fast\",\"name\":\"Fast\",\"url\":\"https://fast.example.net/dns-query\"},"
@@ -392,8 +439,55 @@ int main(void) {
            domain_profile("oauth2.googleapis.com") == 0 && domain_profile("mail.google.com") == 0);
     assert(http_evidence(AI_TRACE, 200, "loc=RU\n", false) == AI_BLOCKED &&
            http_evidence(AI_TRACE, 200, "xloc=DE\n", false) == AI_UNKNOWN &&
-           http_evidence(AI_WEB, 403, "", true) == AI_UNKNOWN &&
+           http_evidence(AI_CHATGPT_WEB, 403, "", true) == AI_UNKNOWN &&
            http_evidence(AI_GOOGLE_API, 400, "location is not supported", false) == AI_BLOCKED);
+
+    assert(http_evidence(AI_CLAUDE_WEB, 302, "https://claude.com/app-unavailable-in-region#_", false) == AI_BLOCKED);
+    assert(http_evidence(AI_CLAUDE_WEB, 302, "https://claude.com/app-unavailable-in-region-extra", false) == AI_UNKNOWN);
+    assert(http_evidence(AI_CLAUDE_WEB, 200, "<title>Claude</title>", false) == AI_UNKNOWN);
+    assert(http_evidence(AI_CLAUDE_WEB, 403, "", true) == AI_CF_CHALLENGE);
+    assert(http_evidence(AI_CLAUDE_TRACE, 403, "", true) == AI_CF_CHALLENGE);
+    assert(http_evidence(AI_CLAUDE_WEB, 403, "", false) == AI_UNKNOWN);
+    assert(http_evidence(AI_CHATGPT_WEB, 200, "Unable to load site", false) == AI_UNKNOWN);
+    assert(http_evidence(AI_GROK_WEB, 200, "<title>Grok</title><p>This service is not available in your region.</p>", false) == AI_BLOCKED);
+    for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++) {
+        if (i == 2) continue;
+        unsigned profile = dns_ai_profile_id(1U << i, 0);
+        J *seed = json_object_new_object();
+        m_text(seed, "url", full);
+        uncertain_web = ai_services[i].web_host;
+        J *retry_web = scan(&m, profile, seed, catalog, &boot, wire, &sample);
+        assert(!strcmp(m_str(retry_web, "phase"), "retry") && !strcmp(m_str(retry_web, "url"), full));
+        assert(!strcmp(m_str(m_get(m_get(retry_web, "probe"), "services"), ai_services[i].id),
+                       i == 1 ? "cloudflare_challenge" : "unknown"));
+        assert(!strcmp(m_str(retry_web,"claude_challenge_url"), i == 1 ? full : ""));
+        J *next_web = scan(&m, profile, retry_web, catalog, &boot, wire, &sample);
+        assert(!strcmp(m_str(next_web, "phase"), "ready") && strcmp(m_str(next_web, "url"), full));
+        json_object_put(next_web);
+        json_object_put(retry_web);
+        uncertain_web = NULL;
+        sample_rcode = 16;
+        retry_web = scan(&m, profile, seed, catalog, &boot, wire, &sample);
+        assert(!strcmp(m_str(retry_web, "phase"), "retry") && !strcmp(m_str(retry_web, "url"), full));
+        sample_rcode = 0;
+        next_web = scan(&m, profile, retry_web, catalog, &boot, wire, &sample);
+        assert(!strcmp(m_str(next_web, "phase"), "ready") && !strcmp(m_str(next_web, "url"), full));
+        json_object_put(next_web);
+        json_object_put(retry_web);
+        json_object_put(seed);
+    }
+    uncertain_web = NULL;
+    for (unsigned i = 1; i < DNS_AI_SERVICE_COUNT; i += 2) {
+        struct ai_probe denial;
+        denied_web = ai_services[i].web_host;
+        assert(!candidate_score(&m, full, dns_ai_profile_id(1U << i, 0), &boot, wire, &denial, NULL, false));
+        assert(denial.services[i] == AI_BLOCKED);
+    }
+    denied_web = NULL;
+    deny_second_web_ip = true;
+    struct ai_probe denied;
+    assert(!candidate_score(&m, full, 1, &boot, wire, &denied, NULL, false) && denied.services[0] == AI_BLOCKED);
+    deny_second_web_ip = false;
 
     check_gemini_alias(wire);
     check_gemini_selection(&m, &boot, wire, catalog, &sample);
@@ -512,8 +606,10 @@ int main(void) {
     json_object_put(group_profiles);
     json_object_put(groups);
     struct ai_probe grok;
-    for (unsigned proof = AI_FAILED; proof <= AI_BLOCKED; proof++) {
-        grok_evidence = (enum evidence)proof;
+    const enum evidence grok_results[] = {AI_FAILED, AI_UNKNOWN, AI_CONFIRMED, AI_BLOCKED};
+    for (size_t i = 0; i < sizeof(grok_results) / sizeof(*grok_results); i++) {
+        enum evidence proof = grok_results[i];
+        grok_evidence = proof;
         assert(candidate_score(&m, full, 40, &boot, wire, &grok, NULL, false) == (proof == AI_CONFIRMED));
         assert(grok.services[3] == (enum evidence)proof);
         assert(candidate_score(&m, full, 41, &boot, wire, &grok, NULL, false) == (proof == AI_CONFIRMED));

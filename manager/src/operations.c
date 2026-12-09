@@ -516,7 +516,7 @@ int m_apply(struct manager *m, struct preview *p, const char *confirmed) {
     bool changed = !active;
     if (!active) active = m_copy(m->config);
     if (!active) return m_error(m, "Не хватает памяти для снимка групп");
-    const char *fields[] = {"groups", "rule_groups", "hosts_enabled"};
+    const char *fields[] = {"groups", "rule_groups", "hosts_enabled", "manual", "disabled", "exclusions"};
     for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); i++) {
       const char *key = fields[i];
       J *value = m_get(m->config, key);

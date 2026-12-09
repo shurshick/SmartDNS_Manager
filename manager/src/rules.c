@@ -446,12 +446,13 @@ static bool covers(const char *pattern, const char *name) {
   return a > 2 && !strncmp(pattern, "*.", 2) && b > a - 2 &&
          name[b - a + 1] == '.' && !strcmp(name + b - a + 2, pattern + 2);
 }
-static bool excluded(J *list, const char *name) {
+const char *m_matching_rule(J *list, const char *name) {
+  if (!list) return NULL;
   for (size_t i = 0; i < json_object_array_length(list); i++)
     if (covers(json_object_get_string(json_object_array_get_idx(list, i)),
                name))
-      return true;
-  return false;
+      return json_object_get_string(json_object_array_get_idx(list, i));
+  return NULL;
 }
 static bool same(J *a, J *b) { return json_object_equal(a, b); }
 J *m_compare(J *old, J *now) {
@@ -534,7 +535,7 @@ static int append_metadata(struct buffer *hosts, const char *prefix, J *values) 
   return 0;
 }
 
-int m_preview(struct manager *m, struct preview *p) {
+static int build_rules(struct manager *m, struct preview *p, bool listing) {
   memset(p, 0, sizeof(*p));
   p->entries = json_object_new_object();
   p->owners = json_object_new_object();
@@ -614,7 +615,9 @@ int m_preview(struct manager *m, struct preview *p) {
   J *manual = m_get(m->config, "manual");
   {
     json_object_object_foreach(manual, domain, ips) {
-      m_add(p->entries, domain, m_copy(ips));
+      J *addresses = m_copy(ips);
+      if (listing) json_object_array_sort(addresses, value_compare);
+      m_add(p->entries, domain, addresses);
       m_text(p->owners, domain, "manual");
     }
   }
@@ -640,16 +643,19 @@ int m_preview(struct manager *m, struct preview *p) {
     }
   }
   size_t length;
-  char **keys = m_keys(p->entries, &length);
-  if (!keys) { json_object_put(group_enabled); goto buffer_error; }
-  for (size_t i = 0; i < length; i++)
-    if (excluded(p->exclusions, keys[i])) {
-      char name[256];
-      snprintf(name, sizeof(name), "%s", keys[i]);
-      json_object_object_del(p->entries, name);
-      json_object_object_del(p->owners, name);
-    }
-  free(keys);
+  char **keys;
+  if (!listing) {
+    keys = m_keys(p->entries, &length);
+    if (!keys) { json_object_put(group_enabled); goto buffer_error; }
+    for (size_t i = 0; i < length; i++)
+      if (m_matching_rule(p->exclusions, keys[i])) {
+        char name[256];
+        snprintf(name, sizeof(name), "%s", keys[i]);
+        json_object_object_del(p->entries, name);
+        json_object_object_del(p->owners, name);
+      }
+    free(keys);
+  }
   keys = m_keys(p->entries, &length);
   if (!keys) { json_object_put(group_enabled); goto buffer_error; }
   J *group_counts = json_object_new_object();
@@ -714,7 +720,8 @@ int m_preview(struct manager *m, struct preview *p) {
   for (size_t i = 0; i < length; i++) {
     char domain[256];
     snprintf(domain, sizeof(domain), "%s", keys[i]);
-    if (excluded(p->exclusions, domain)) {
+    if (m_matching_rule(p->exclusions, domain)) {
+      if (listing) continue;
       json_object_object_del(p->entries, domain);
       json_object_object_del(p->owners, domain);
       continue;
@@ -740,6 +747,7 @@ int m_preview(struct manager *m, struct preview *p) {
     m_error(m, "Больше 200 000 доменов");
     goto done;
   }
+  if (listing) { result = 0; goto done; }
   /* Match the deterministic snapshot format, with metadata before HOSTS rows.
    */
   if (append_metadata(&p->hosts, "# smartdns-group", p->assignments) ||
@@ -831,4 +839,12 @@ done:
   if (result)
     m_preview_free(p);
   return result;
+}
+
+int m_preview(struct manager *m, struct preview *p) {
+  return build_rules(m, p, false);
+}
+
+int m_record_list(struct manager *m, struct preview *p) {
+  return build_rules(m, p, true);
 }

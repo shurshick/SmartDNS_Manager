@@ -171,6 +171,25 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   groups=request(base,'/api/imported-groups');assert sorted(g['name'] for g in groups)==['Games','Сервисы'],groups
   gid='auto:'+hashlib.sha256(b'localtest\0games').hexdigest()[:32];assert next(g for g in groups if g['name']=='Games')['id']==gid
   preview=request(base,'/api/action','POST',{'action':'preview'});request(base,'/api/action','POST',{'action':'apply','hash':preview['hash']})
+  # Compare each row with the applied snapshot, including disabled source rows.
+  draft=copy.deepcopy(request(base,'/api/config'))
+  def record(domain):
+   return next(row for row in request(base,'/api/records?q='+domain)['rows'] if row['domain']==domain)
+  assert not record('dual.test')['pending'] and not record('manual.test')['pending']
+  draft['disabled']=['dual.test'];draft['exclusions']=['dual.test']
+  request(base,'/api/config','PUT',draft)
+  row=record('dual.test')
+  assert not row['enabled'] and row['pending'] and row['exclusion']=='dual.test' and row['ips']
+  request(base,'/api/action','POST',{'action':'apply','hash':request(base,'/api/action','POST',{'action':'preview'})['hash']})
+  assert not record('dual.test')['pending']
+  draft['disabled']=[]
+  request(base,'/api/config','PUT',draft)
+  row=record('dual.test')
+  assert row['enabled'] and row['pending'] and row['exclusion']=='dual.test'
+  request(base,'/api/action','POST',{'action':'apply','hash':request(base,'/api/action','POST',{'action':'preview'})['hash']})
+  assert not record('dual.test')['pending'] and record('dual.test')['exclusion']=='dual.test'
+  request(base,'/api/config','PUT',cfg)
+  request(base,'/api/action','POST',{'action':'apply','hash':request(base,'/api/action','POST',{'action':'preview'})['hash']})
   guarded=copy.deepcopy(cfg)
   guarded['guard_changes']=True
   guarded['manual'].update({f'guard-{i}.example':['1.1.1.1'] for i in range(32)})
@@ -238,10 +257,13 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
    pending=request(base,'/api/action','POST',{'action':'preview'})
    assert pending['diff']['hosts_enabled'] is hosts_enabled,pending
    changes=request(base,'/api/group-changes')
+   assert request(base,'/api/status?summary=1')['applied_hosts_enabled'] is changes['hosts_enabled']
    assert changes['known'] and ('dedicated' in changes['changed'] or changes['hosts_enabled'] != hosts_enabled),changes
    request(base,'/api/action','POST',{'action':'apply','hash':'stale'},expected=400)
    request(base,'/api/action','POST',{'action':'apply','hash':pending['hash']})
    changes=request(base,'/api/group-changes')
+   summary=request(base,'/api/status?summary=1')
+   assert summary['applied_hosts_enabled'] is hosts_enabled and summary['dot_priority']=='off',summary
    assert changes['known'] and not changes['changed'] and changes['hosts_enabled'] is hosts_enabled,changes
    trace=request(base,'/api/explain','POST',{'domain':'manual.test','type':'A'})
    imported=request(base,'/api/explain','POST',{'domain':'dual.test','type':'A'})

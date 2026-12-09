@@ -9,10 +9,9 @@
 - Кэш с уменьшением TTL и ограниченным размером. Перечитывание HOSTS атомарное: ошибка файла сохраняет рабочие правила.
 - При неверном времени ограниченный список NTP-имён можно разрешить через начальный обычный DNS. Остальные домены не переключаются на незашифрованный DNS. Это не заменяет настройку NTP в прошивке.
 
-По умолчанию включён **Обычный DNS**, без персонального Gateway. Семь основных серверов:
+По умолчанию включён **Обычный DNS**, без персонального Gateway. Основной сервер — Quad9 (`quic://dns.quad9.net`). Если он недоступен, используются резервные серверы:
 
 ```text
-quic://dns.quad9.net
 quic://p0.freedns.controld.com
 quic://dns.nextdns.io
 quic://dns.comss.one
@@ -43,7 +42,7 @@ quic://doq.ffmuc.net
 
 Рабочий маршрут проверяется каждые 5 минут. Если фоновая проверка не прошла, повтор назначается через 15 секунд. Три ошибки связи, SERVFAIL или REFUSED за минуту на запросах группы запускают досрочную проверку даже при выключенном журнале. Агент повторяет запрос к тому же домену с тем же типом записи и проверяет доступность сервисов группы через кандидата. Первая попытка восстановления учитывает недавние успешные проверки и текущего поставщика. Если она не нашла замену, следующий цикл продолжает с сохранённой позиции каталога. Как только кандидат проходит проверки, агент переключает группу. Если подходящей замены нет, сохраняет последний маршрут. DNS-AI видит ответы DNS и результаты собственных HTTPS-проверок. Ошибки внутри авторизованного приложения ему недоступны.
 
-В разделе **«Группы правил → Готовые группы»** доступны ChatGPT, Claude и Gemini. Шаблоны содержат домены веб-версий, приложений, WebSocket и API. В них входят Codex, Claude Desktop и Claude Code, Gemini Code Assist и Antigravity. Кнопка «Добавить» сразу создаёт группу. До применения её домены можно отредактировать. Кнопка «Дополнить» показывает недостающие домены существующей группы. Назначения в других группах сохраняются. У ChatGPT и Gemini есть точные правила для общих узлов входа, например `challenges.cloudflare.com` и `accounts.google.com`. Через DNS группы будут идти все запросы к этим именам. [ChatGPT и Codex](https://help.openai.com/en/articles/9247338-network-recommendations-for-chatgpt-errors-on-web-and-apps), [Claude Desktop](https://code.claude.com/docs/en/desktop#network-access-requirements), [Claude Code](https://code.claude.com/docs/en/network-config#network-access-requirements), [Gemini Code Assist](https://docs.cloud.google.com/gemini/docs/codeassist/set-up-gemini#configure_the_firewall_for_api_traffic_between_your_ide_and_google), [Antigravity](https://docs.cloud.google.com/docs/security/compliance/deploy-antigravity-us-public-sector#disable-optional-apis), [Antigravity Enterprise](https://antigravity.google/docs/enterprise#network-allowlists-and-mtls-endpoints).
+В разделе **«Группы правил → Готовые группы»** доступны ChatGPT, Claude и Gemini. Шаблоны содержат домены веб-версий, приложений, WebSocket и API. В них входят Codex, Claude Desktop и Claude Code, Gemini Code Assist и Antigravity. Кнопка «Добавить» сразу создаёт группу. До применения её домены можно отредактировать. Кнопка «Дополнить» показывает недостающие домены существующей группы. Назначения в других группах сохраняются. В шаблоне ChatGPT есть точное правило для общего узла `challenges.cloudflare.com`. Все запросы к этому имени идут через DNS группы. [ChatGPT и Codex](https://help.openai.com/en/articles/9247338-network-recommendations-for-chatgpt-errors-on-web-and-apps), [Claude Desktop](https://code.claude.com/docs/en/desktop#network-access-requirements), [Claude Code](https://code.claude.com/docs/en/network-config#network-access-requirements), [Gemini Code Assist](https://docs.cloud.google.com/gemini/docs/codeassist/set-up-gemini#configure_the_firewall_for_api_traffic_between_your_ide_and_google), [Antigravity](https://docs.cloud.google.com/docs/security/compliance/deploy-antigravity-us-public-sector#disable-optional-apis), [Antigravity Enterprise](https://antigravity.google/docs/enterprise#network-allowlists-and-mtls-endpoints).
 
 ## Выбор DNS-сервера и каталог
 

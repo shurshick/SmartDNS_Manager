@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "manager.h"
+#include "priority.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -543,6 +544,9 @@ static int serve(struct manager *m) {
 }
 int manager_main(int argc, char **argv) {
   const char *mode = argc > 1 ? argv[1] : "serve";
+  if (!strcmp(mode,"openwrt-watch") || !strcmp(mode,"openwrt-release"))
+    return m_openwrt_guard(!strcmp(mode,"openwrt-release"));
+  if (!strcmp(mode,"priority-watch") || !strcmp(mode,"priority-release")) return m_priority_main(mode);
   if (!strcmp(mode, "dns-catalog-probe"))
     return m_dns_catalog_probe_main(argc, argv);
   if (!strcmp(mode, "dns-catalog-refresh"))
@@ -553,7 +557,7 @@ int manager_main(int argc, char **argv) {
       !strcmp(mode, "verify-update-package"))
     return m_update_main(argc, argv);
   if (!strcmp(mode, "install") || !strcmp(mode, "uninstall") ||
-      !strcmp(mode, "update"))
+      !strcmp(mode, "update") || !strcmp(mode, "home-clients"))
     return m_install_main(argc, argv);
   struct manager *m = calloc(1, sizeof(*m));
   if (!m)

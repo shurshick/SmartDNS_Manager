@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "manager.h"
+#include "default_upstreams.h"
+#include "priority.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -13,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <syslog.h>
 #include <unistd.h>
 struct installation {
   struct manager m;
@@ -49,7 +52,7 @@ static int run_ndm(const char *path, const char *command, struct buffer *out) {
   free(env);
   return result;
 }
-static int ndm(struct installation *i, const char *command,
+int m_ndm_command(struct manager *m, const char *command,
                struct buffer *out) {
   const char *paths[] = {"/bin/ndmc",      "/usr/sbin/ndmc", "/usr/bin/ndmc",
                          "/opt/sbin/ndmc", "/opt/bin/ndmc",  "/bin/ndmq",
@@ -59,19 +62,22 @@ static int ndm(struct installation *i, const char *command,
       struct buffer own = {0};
       struct buffer *result = out ? out : &own;
       int r = run_ndm(paths[n], command, result);
-      if (r) m_error(&i->m, "Команда %s не выполнена: %.250s", paths[n],
+      if (r) m_error(m, "Команда %s не выполнена: %.250s", paths[n],
                      result->data ? result->data : "");
       if (!r && result->data &&
           (strstr(result->data, "error[") ||
            strstr(result->data, "command failed") ||
            strstr(result->data, "Core::Configurator: not found")))
-        r = m_error(&i->m, "Keenetic отклонил настройку DNS");
+        r = m_error(m, "Keenetic отклонил настройку DNS");
       if (r && !strcmp(command, "show running-config"))
-        m_error(&i->m, "Не удалось прочитать исходные настройки DNS Keenetic");
+        m_error(m, "Не удалось прочитать исходные настройки DNS Keenetic");
       free(own.data);
       return r;
     }
-  return m_error(&i->m, "Не найдены ndmc/ndmq");
+  return m_error(m, "Не найдены ndmc/ndmq");
+}
+static int ndm(struct installation *i,const char *command,struct buffer *out) {
+  return m_ndm_command(&i->m,command,out);
 }
 static bool safe_interface(const char *s) {
   return *s && strlen(s) <= 80 &&
@@ -264,14 +270,85 @@ static int registration_present(struct installation *i) {
   free(output.data);
   return found ? 1 : 0;
 }
-static int uci_value(struct installation *i, const char *action,
-                     const char *key, const char *value) {
-  char argument[1024];
-  if (value)
-    snprintf(argument, sizeof(argument), "%s=%s", key, value);
-  else
-    snprintf(argument, sizeof(argument), "%s", key);
-  return run_command(i, "/sbin/uci", action, argument, NULL, NULL);
+#define WRT_LOCAL "127.0.0.1#5354"
+#define WRT_RELOAD "/var/run/smartdns-dnsmasq-reload"
+#define WRT_LOCK "/var/lock/smartdns-manager-install.lock"
+
+#define WRT_OWNER_DIR "/etc/smartdns-manager-install"
+#define WRT_PACKAGE "smartdns_dhcp"
+#define WRT_ALIAS WRT_OWNER_DIR "/" WRT_PACKAGE
+
+/* libuci reads /tmp/.uci even with a private -t directory. Give our
+ * transaction a different package name, so it only sees its own deltas.
+ * libuci locks the original file and commits to the symlink's real target. */
+static bool wrt_config_link(void) {
+  const char target[]="/etc/config/dhcp";
+  if (!symlink(target,WRT_ALIAS)) return true;
+  char buf[sizeof(target)];
+  ssize_t n=readlink(WRT_ALIAS,buf,sizeof(buf));
+  return n==(ssize_t)(sizeof(target)-1) && !memcmp(buf,target,(size_t)n);
+}
+
+static int wrt_uci(const char *dir, const char *action, const char *arg,
+                   struct buffer *out) {
+  char *args[] = {"/sbin/uci", "-q", "-c", WRT_OWNER_DIR, "-t", (char *)dir,
+                  (char *)action, (char *)arg, NULL};
+  return m_exec(args[0], args, out, 10);
+}
+
+static int wrt_set(const char *dir, const char *action, const char *key, const char *value) {
+  char arg[1024];
+  int n = snprintf(arg,sizeof(arg),WRT_PACKAGE ".@dnsmasq[0].%s%s%s",key,value ? "=" : "",value ? value : "");
+  return n < 0 || (size_t)n >= sizeof(arg) || wrt_uci(dir,action,arg,NULL);
+}
+
+static int wrt_route(struct installation *i, bool active) {
+  char dir[] = "/tmp/smartdns-uci.XXXXXX";
+  if (!wrt_config_link() || !mkdtemp(dir))
+    return m_error(&i->m,"Конфигурация DHCP занята или недоступна");
+  int result = -1;
+  struct buffer section={0}, servers={0}, mode={0}, changes={0};
+  if (wrt_uci(dir,"get",WRT_PACKAGE ".@dnsmasq[0]",&section) ||
+      !section.data || strcspn(section.data,"\r\n")!=7 || strncmp(section.data,"dnsmasq",7)) goto done;
+  /* Missing options are valid for a stock dnsmasq section. */
+  wrt_uci(dir,"get",WRT_PACKAGE ".@dnsmasq[0].server",&servers);
+  wrt_uci(dir,"get",WRT_PACKAGE ".@dnsmasq[0].noresolv",&mode);
+  J *before = m_get(i->owner,"servers");
+  if (!before || !json_object_is_type(before,json_type_array)) goto done;
+  J *current=json_object_new_array();
+  char *save=NULL;
+  for (char *s=strtok_r(servers.data ? servers.data : "", " \t\r\n",&save); s; s=strtok_r(NULL," \t\r\n",&save))
+    json_object_array_add(current,json_object_new_string(s));
+  bool failed=false;
+  for (size_t n=0; n<json_object_array_length(before) && !failed; ++n) {
+    const char *s=json_object_get_string(json_object_array_get_idx(before,n));
+    if (!s || !strcmp(s,WRT_LOCAL)) continue;
+    if (m_contains(current,s)==active)
+      failed=wrt_set(dir,active ? "del_list" : "add_list","server",s);
+  }
+  if (!failed && m_contains(current,WRT_LOCAL)!=active)
+    failed=wrt_set(dir,active ? "add_list" : "del_list","server",WRT_LOCAL);
+  json_object_put(current);
+  if (mode.data) mode.data[strcspn(mode.data,"\r\n")]=0;
+  const char *wanted=active ? "1" : m_str(i->owner,"noresolv");
+  if (!failed && strcmp(mode.data ? mode.data : "",wanted))
+    failed=wrt_set(dir,*wanted ? "set" : "delete","noresolv",*wanted ? wanted : NULL);
+  if (failed || wrt_uci(dir,"changes",WRT_PACKAGE,&changes)) goto done;
+  if (changes.size) {
+    if (m_write(WRT_RELOAD,"1",1) || wrt_uci(dir,"commit",WRT_PACKAGE,NULL)) goto done;
+  }
+  /* A failed reload is retried even when the committed values already match. */
+  if (!access(WRT_RELOAD,F_OK)) {
+    if (run_command(i,"/etc/init.d/dnsmasq","reload",NULL,NULL,NULL)) goto done;
+    unlink(WRT_RELOAD);
+  }
+  result=0;
+done:
+  free(section.data); free(servers.data); free(mode.data); free(changes.data);
+  char delta[128];
+  snprintf(delta,sizeof(delta),"%s/" WRT_PACKAGE,dir);
+  unlink(delta); rmdir(dir);
+  return result ? m_error(&i->m,"Не удалось переключить DNS в dnsmasq") : 0;
 }
 static int encrypted_dns(struct installation *i, bool restore) {
   J *snapshot = m_get(i->owner, "original_dns");
@@ -299,18 +376,253 @@ static int encrypted_dns(struct installation *i, bool restore) {
   }
   return 0;
 }
+/* Home-profile trial: only change the default for clients of Home. */
+#define HOME_PROFILE "SmartDNSManager"
+struct home_state {
+  char engine[81], kind[81], assignment[81];
+  bool exists, upstream, foreign, referenced, modified, intercept;
+};
+static bool host_mac(char *mac) {
+  if (strlen(mac) != 17) return false;
+  for (size_t n = 0; n < 17; n++) {
+    unsigned char c = (unsigned char)mac[n];
+    if (n % 3 == 2 ? c != ':' : !isxdigit(c)) return false;
+    mac[n] = (char)tolower(c);
+  }
+  return !(strtol(mac, NULL, 16) & 1) && strcmp(mac, "00:00:00:00:00:00");
+}
+static int read_home(struct installation *i, struct home_state *s, J *bindings) {
+  struct buffer conf = {0};
+  memset(s, 0, sizeof(*s));
+  if (ndm(i, "show running-config", &conf) || !conf.data) {
+    free(conf.data);
+    return -1;
+  }
+  bool inside = false;
+  char *save = NULL;
+  for (char *line = strtok_r(conf.data, "\r\n", &save); line;
+       line = strtok_r(NULL, "\r\n", &save)) {
+    if (!isspace((unsigned char)*line)) {
+      inside = !strcmp(line, "dns-proxy");
+      continue;
+    }
+    if (!inside) continue;
+    while (isspace((unsigned char)*line)) line++;
+    if (strncmp(line, "filter ", 7)) continue;
+    char id[81], target[128], kind[81], iface[81], extra;
+    if (sscanf(line, "filter engine %80s", s->engine) == 1) continue;
+    if (sscanf(line, "filter assign interface %80s %80s %80s", kind, iface, id) == 3 &&
+        (!strcmp(iface, "Bridge0") || !strcmp(iface,"Home"))) {
+      if (strcmp(kind,"profile") && strcmp(kind,"preset")) goto invalid;
+      if (*s->assignment || !safe_interface(id)) goto invalid;
+      strcpy(s->kind,kind);
+      strcpy(s->assignment,id);
+      continue;
+    }
+    if (!strncmp(line, "filter assign host ", 19)) {
+      char mac[81];
+      if (sscanf(line + 19, "%80s %80s %80s %c", kind, mac, id, &extra) != 3 ||
+          !host_mac(mac)) {
+        /* Unknown syntax: never infer that this device has no policy. */
+        if (bindings) goto invalid;
+      } else {
+        bool ours = !strcmp(kind,"profile") && !strcmp(id,HOME_PROFILE);
+        if (bindings) m_flag(bindings, mac, ours);
+        if (ours && m_bool(m_get(i->owner,"home_clients"),mac)) continue;
+      }
+    }
+    if (sscanf(line, "filter profile %80s", id) == 1 && !strcmp(id, HOME_PROFILE)) {
+      s->exists = true;
+      if (sscanf(line, "filter profile " HOME_PROFILE " dns53 upstream %127s %c", target, &extra) == 1 &&
+          !strcmp(target,m_str(i->owner,"target"))) s->upstream = true;
+      else if (!strcmp(line,"filter profile " HOME_PROFILE " intercept enable")) s->intercept = true;
+      else if (strcmp(line,"filter profile " HOME_PROFILE) &&
+               strcmp(line,"filter profile " HOME_PROFILE " intercept disable") &&
+               strcmp(line,"filter profile " HOME_PROFILE " intercept no enable")) s->modified = true;
+      continue;
+    }
+    s->foreign = true;
+    if (strstr(line, " " HOME_PROFILE)) s->referenced = true;
+  }
+  free(conf.data);
+  return 0;
+invalid:
+  free(conf.data);
+  return m_error(&i->m,"Не удалось распознать прежний профиль домашней сети");
+}
+static int home_state(struct installation *i, struct home_state *s) {
+  return read_home(i, s, NULL);
+}
+/* Take one snapshot. Do not turn a client visit into a permanent DNS policy
+ * unless the administrator explicitly requests device assignments. */
+static void active_home_hosts(char *text, J *hosts) {
+  char mac[81] = "", *save = NULL;
+  bool active = false, registered = false, home = false, iface = false, block = false;
+  for (char *line = strtok_r(text, "\r\n", &save); ; line = strtok_r(NULL, "\r\n", &save)) {
+    if (line) {
+      while (isspace((unsigned char)*line)) line++;
+      size_t len = strlen(line);
+      while (len && isspace((unsigned char)line[len-1])) line[--len] = 0;
+    }
+    if (!line || !strcmp(line, "host:")) {
+      if (block && active && registered && home && host_mac(mac)) m_flag(hosts, mac, true);
+      if (!line) break;
+      block = true;
+      active = registered = home = iface = false;
+      *mac = 0;
+    } else if (block) {
+      char key[64], value[81], extra;
+      if (!strcmp(line, "interface:")) { iface = true; continue; }
+      if (sscanf(line, "%63[^:]: %80s %c", key, value, &extra) != 2) { iface = false; continue; }
+      if (iface && !strcmp(key,"id")) home = !strcmp(value,"Bridge0");
+      if (!strcmp(key,"mac")) snprintf(mac,sizeof(mac),"%s",value);
+      if (!strcmp(key,"registered")) registered = !strcmp(value,"yes");
+      if (!strcmp(key,"active")) active = !strcmp(value,"yes");
+    }
+  }
+}
+static int home_clients(struct installation *i, bool remove) {
+  J *owned = m_get(i->owner,"home_clients");
+  if (remove && !owned) return 0;
+  struct home_state s;
+  struct buffer inventory = {0};
+  J *bindings = json_object_new_object(), *hosts = json_object_new_object();
+  int result = -1;
+  if (!bindings || !hosts || read_home(i, &s, bindings)) goto done;
+  if (remove) {
+    if (s.referenced) { m_error(&i->m,"Есть независимые назначения профиля SmartDNS"); goto done; }
+  } else {
+    if (strcmp(s.engine,"public") || strcmp(s.assignment,HOME_PROFILE) || !s.upstream || s.modified || s.intercept) {
+      m_error(&i->m,"Профиль SmartDNS домашней сети не подтверждён"); goto done;
+    }
+    if (ndm(i,"show ip hotspot",&inventory) || !inventory.data) goto done;
+    active_home_hosts(inventory.data, hosts);
+    if (!owned) { owned = json_object_new_object(); if (!owned) goto done; m_add(i->owner,"home_clients",owned); }
+  }
+  if (!json_object_is_type(owned,json_type_object)) goto done;
+  J *list = remove ? owned : hosts;
+  unsigned changed = 0;
+  json_object_object_foreach(list, mac, value) {
+    (void)value;
+    if (remove ? !m_bool(bindings,mac) : m_get(bindings,mac) != NULL) continue;
+    if (!remove) {
+      m_flag(owned,mac,true);
+      m_flag(i->owner,"home_clients_save_pending",true);
+      if (m_json_save(i->owner_path,i->owner)) goto done;
+    }
+    char cmd[192];
+    snprintf(cmd,sizeof(cmd),remove ? "no dns-proxy filter assign host profile %s" :
+             "dns-proxy filter assign host profile %s " HOME_PROFILE, mac);
+    if (ndm(i,cmd,NULL)) goto done;
+    changed++;
+  }
+  if (!remove && m_bool(i->owner,"home_clients_save_pending")) {
+    if (ndm(i,"system configuration save",NULL)) goto done;
+    json_object_object_del(i->owner,"home_clients_save_pending");
+    if (m_json_save(i->owner_path,i->owner)) goto done;
+  }
+  if (!remove) printf("Закреплён профиль для новых устройств Home: %u.\n", changed);
+  result = 0;
+done:
+  free(inventory.data); json_object_put(bindings); json_object_put(hosts);
+  return result;
+}
+static int home_prepare(struct installation *i, const char *lan) {
+  struct buffer info = {0};
+  char *save = NULL;
+  bool home = false, addr = false, priv = false;
+  if (!ndm(i,"show interface Home",&info) && info.data)
+    for (char *line=strtok_r(info.data,"\r\n",&save); line; line=strtok_r(NULL,"\r\n",&save)) {
+      char key[64], val[128];
+      if (sscanf(line," %63[^:]: %127s",key,val)!=2) continue;
+      if (!strcmp(key,"id") && !strcmp(val,"Bridge0")) home=true;
+      if (!strcmp(key,"address") && !strcmp(val,lan)) addr=true;
+      if (!strcmp(key,"security-level") && !strcmp(val,"private")) priv=true;
+    }
+  free(info.data);
+  if (!home || !addr || !priv) return m_error(&i->m,"LAN-адрес не подтверждён для домашнего сегмента Bridge0");
+  struct home_state s;
+  if (home_state(i,&s)) return -1;
+  if (s.exists || s.referenced || (*s.engine && strcmp(s.engine,"public")) ||
+      (!*s.engine && (s.foreign || *s.assignment)))
+    return m_error(&i->m,"Конфликт с существующей настройкой DNS-профилей Keenetic");
+  m_flag(i->owner,"home_profile",true);
+  m_flag(i->owner,"home_engine_added",!*s.engine);
+  m_text(i->owner,"home_previous_kind",s.kind);
+  m_text(i->owner,"home_previous",s.assignment);
+  printf("Домашний сегмент Bridge0. Прежний профиль: %s.\n",*s.assignment?s.assignment:"системный");
+  return 0;
+}
+static int home_route(struct installation *i, bool install) {
+  struct home_state s;
+  if (home_state(i,&s)) return -1;
+  char cmd[384];
+  if (install) {
+    snprintf(cmd,sizeof(cmd),"dns-proxy filter profile " HOME_PROFILE " dns53 upstream %s",m_str(i->owner,"target"));
+    if (ndm(i,cmd,NULL) || ndm(i,"no dns-proxy filter profile " HOME_PROFILE " intercept enable",NULL) ||
+        (!*s.engine && ndm(i,"dns-proxy filter engine public",NULL)) ||
+        ndm(i,"dns-proxy filter assign interface profile Bridge0 " HOME_PROFILE,NULL)) return -1;
+    if (home_state(i,&s) || strcmp(s.engine,"public") || !s.upstream || s.intercept ||
+        strcmp(s.assignment,HOME_PROFILE))
+      return m_error(&i->m,"Keenetic не подтвердил назначение домашнего профиля");
+  } else {
+    const char *previous=m_str(i->owner,"home_previous"), *kind=m_str(i->owner,"home_previous_kind");
+    if (s.referenced) return m_error(&i->m,"Профиль SmartDNS назначен дополнительным устройствам или сегментам");
+    if (home_clients(i,true)) return -1;
+    if (!strcmp(s.assignment,HOME_PROFILE)) {
+      if (*previous) {
+        if (!safe_interface(previous) || (strcmp(kind,"profile") && strcmp(kind,"preset"))) return -1;
+        snprintf(cmd,sizeof(cmd),"dns-proxy filter assign interface %s Bridge0 %s",kind,previous);
+      } else snprintf(cmd,sizeof(cmd),"no dns-proxy filter assign interface profile Bridge0");
+      if (ndm(i,cmd,NULL)) return -1;
+    }
+    if (s.exists && !s.modified && ndm(i,"no dns-proxy filter profile " HOME_PROFILE,NULL)) return -1;
+    if (m_bool(i->owner,"home_engine_added") && !strcmp(s.engine,"public") &&
+        !s.foreign && !s.modified && (!*s.assignment || !strcmp(s.assignment,HOME_PROFILE)) &&
+        ndm(i,"no dns-proxy filter engine",NULL)) return -1;
+  }
+  return ndm(i,"system configuration save",NULL);
+}
+static bool priority_link(void) {
+  char dst[160];
+  ssize_t n=readlink(SDM_PRIORITY_INIT,dst,sizeof(dst)-1);
+  if (n<0) return false;
+  dst[n]=0;
+  return !strcmp(dst,"S56smartdns-dns");
+}
+static int priority_start(struct installation *i) {
+  if (!priority_link() && symlink("S56smartdns-dns",SDM_PRIORITY_INIT))
+    return m_error(&i->m,"Не удалось создать службу приоритета");
+  return run_command(i,SDM_PRIORITY_INIT,"start",NULL,NULL,NULL);
+}
+static int priority_stop(struct installation *i) {
+  if (priority_link() && run_command(i,SDM_PRIORITY_INIT,"stop",NULL,NULL,NULL)) return -1;
+  return run_command(i,i->bin,"priority-release",NULL,NULL,NULL);
+}
+static int priority_remove(struct installation *i) {
+  if (priority_stop(i)) return -1;
+  if (priority_link() && unlink(SDM_PRIORITY_INIT)) return -1;
+  /* Discard an owned runtime entry if a separate router settings save persisted it. */
+  return ndm(i,"system configuration save",NULL);
+}
+static int register_plain(struct installation *i, bool install) {
+  char command[512];
+  snprintf(command, sizeof(command), "%sip name-server %s",
+           install ? "" : "no ", m_str(i->owner, "target"));
+  int command_result = ndm(i, command, NULL);
+  if (install && command_result)
+    return -1;
+  if (registration_present(i) != (install ? 1 : 0))
+    return m_error(&i->m, "Не подтверждена регистрация DNS в KeeneticOS");
+  return ndm(i, "system configuration save", NULL);
+}
 static int route_dns(struct installation *i, bool install) {
+  if (i->keenetic && m_bool(i->owner,"priority")) return install ? priority_start(i) : priority_remove(i);
+  if (i->keenetic && m_bool(i->owner,"home_profile")) return home_route(i,install);
   if (i->keenetic) {
     char command[512];
     if (m_bool(i->owner, "registration_only")) {
-      snprintf(command, sizeof(command), "%sip name-server %s",
-               install ? "" : "no ", m_str(i->owner, "target"));
-      int command_result = ndm(i, command, NULL);
-      if (install && command_result)
-        return -1;
-      if (registration_present(i) != (install ? 1 : 0))
-        return m_error(&i->m, "Не подтверждена регистрация DNS в KeeneticOS");
-      return ndm(i, "system configuration save", NULL);
+      return register_plain(i,install);
     }
     if (install) {
       snprintf(command, sizeof(command), "ip name-server %s",
@@ -350,34 +662,7 @@ static int route_dns(struct installation *i, bool install) {
     }
     return ndm(i, "system configuration save", NULL);
   }
-  if (install) {
-    J *servers = m_get(i->owner, "servers");
-    for (size_t n = 0; n < json_object_array_length(servers); n++)
-      if (uci_value(
-              i, "del_list", "dhcp.@dnsmasq[0].server",
-              json_object_get_string(json_object_array_get_idx(servers, n))))
-        return -1;
-    if (uci_value(i, "add_list", "dhcp.@dnsmasq[0].server", "127.0.0.1#5354") ||
-        uci_value(i, "set", "dhcp.@dnsmasq[0].noresolv", "1"))
-      return -1;
-  } else {
-    uci_value(i, "del_list", "dhcp.@dnsmasq[0].server", "127.0.0.1#5354");
-    const char *was = m_str(i->owner, "noresolv");
-    if (*was) {
-      if (uci_value(i, "set", "dhcp.@dnsmasq[0].noresolv", was))
-        return -1;
-    } else
-      uci_value(i, "delete", "dhcp.@dnsmasq[0].noresolv", NULL);
-    J *servers = m_get(i->owner, "servers");
-    for (size_t n = 0; n < json_object_array_length(servers); n++)
-      if (uci_value(
-              i, "add_list", "dhcp.@dnsmasq[0].server",
-              json_object_get_string(json_object_array_get_idx(servers, n))))
-        return -1;
-  }
-  if (run_command(i, "/sbin/uci", "commit", "dhcp", NULL, NULL))
-    return -1;
-  return run_command(i, "/etc/init.d/dnsmasq", "restart", NULL, NULL, NULL);
+  return wrt_route(i,install);
 }
 static int remove_tree(const char *path) {
   struct stat st;
@@ -498,6 +783,9 @@ static int verify_original_dns(struct installation *i) {
   return m_error(&i->m, "Не подтверждена работа исходного системного DNS");
 }
 static int restore_original_dns(struct installation *i, bool verify) {
+  if (i->keenetic && m_bool(i->owner,"priority")) return priority_remove(i);
+  if (i->keenetic && m_bool(i->owner,"home_profile"))
+    return home_route(i,false);
   if (route_dns(i, false) || (i->keenetic && registration_present(i) != 0) ||
       run_command(i, i->m.init, "stop", NULL, NULL, NULL))
     goto protect;
@@ -640,6 +928,79 @@ static bool owner_valid(struct installation *i) {
          (i->keenetic ? (ip[0] && ip[0] != 127 && ip[0] < 224)
                       : !strcmp(target, "127.0.0.1"));
 }
+/* The snapshot writer appends its marker as the last line. Read only the
+ * tail, even for large HOSTS, and require the current snapshot on UDP and TCP. */
+static bool wrt_engine_alive(uint8_t *wire) {
+  FILE *f=fopen("/etc/smartdns-manager/active.hosts","r");
+  if (!f) return false;
+  char tail[512], name[DNS_MAX_NAME]={0};
+  if (fseek(f,-(long)(sizeof(tail)-1),SEEK_END)) rewind(f);
+  size_t end=fread(tail,1,sizeof(tail)-1,f);
+  fclose(f);
+  tail[end]=0;
+  while (end && (tail[end-1]=='\n' || tail[end-1]=='\r')) tail[--end]=0;
+  const char *line=strrchr(tail,'\n');
+  line=line ? line+1 : tail;
+  if (strncmp(line,"1.0.0.1 ",8) || strlen(line+8)>=sizeof(name) ||
+      !dns_service_marker(line+8)) return false;
+  strcpy(name,line+8);
+  for (int tcp=0; tcp<=1; ++tcp) {
+    size_t n=0;
+    if (m_dns("127.0.0.1:5354",name,1,tcp!=0,wire,&n) || n<16 ||
+        (dns_u16(wire+2)&15) || dns_u16(wire+6)!=1 ||
+        memcmp(wire+n-4,"\1\0\0\1",4)) return false;
+  }
+  return true;
+}
+
+static int wrt_switch(struct installation *i, bool active) {
+  /* A manual service stop may race the final watchdog probe. Wait for that
+   * transition, but never block on a running installer. */
+  int guard=open("/var/lock/smartdns-openwrt-route.lock",O_RDWR|O_CREAT|O_CLOEXEC,0600);
+  if (guard<0) return -1;
+  if (flock(guard,LOCK_EX)) { close(guard); return -1; }
+  int fd=open(WRT_LOCK,O_RDWR|O_CREAT|O_CLOEXEC,0600);
+  if (fd<0) { close(guard); return -1; }
+  int result=-1;
+  if (!flock(fd,LOCK_EX|LOCK_NB)) {
+    i->owner=m_json_file("/etc/smartdns-manager-install/owner.json");
+    if (owner_valid(i) && m_bool(i->owner,"committed"))
+      result=wrt_route(i,active);
+    json_object_put(i->owner);
+    i->owner=NULL;
+  }
+  close(fd);
+  close(guard);
+  return result;
+}
+
+int m_openwrt_guard(bool release) {
+  if (access("/etc/openwrt_release",F_OK)) return 1;
+  struct installation *i=calloc(1,sizeof(*i));
+  if (!i) return 1;
+  if (release) {
+    int r=wrt_switch(i,false);
+    free(i);
+    return r!=0;
+  }
+  uint8_t *wire=malloc(DNS_MAX_PACKET);
+  if (!wire) { free(i); return 1; }
+  int applied=-1, previous=-1;
+  unsigned consecutive=0;
+  for (;;) {
+    int healthy=wrt_engine_alive(wire);
+    if (healthy!=previous) consecutive=0;
+    previous=healthy;
+    if (consecutive<3) ++consecutive;
+    if ((applied!=healthy || !access(WRT_RELOAD,F_OK)) && consecutive>=(healthy ? 3U : 2U) &&
+        !wrt_switch(i,healthy)) {
+      if (applied>=0 || !healthy)
+        syslog(LOG_NOTICE,"SmartDNS: dnsmasq использует %s",healthy ? "SmartDNS" : "штатный DNS");
+      applied=healthy;
+    }
+    sleep(5);
+  }
+}
 /* Keep the original owner record and executables until the new services pass verification. */
 static void upgrade_path(const struct installation *i, const char *name,
                          char path[4352]) {
@@ -666,12 +1027,14 @@ static int upgrade_finish(struct installation *i, const char *journal) {
   return 0;
 }
 static int upgrade_stop(struct installation *i) {
+  if (m_bool(i->owner,"priority") && priority_stop(i)) return -1;
   if (run_command(i, i->panel, "stop", NULL, NULL, NULL))
     return -1;
   return run_command(i, i->m.init, "stop", NULL, NULL, NULL);
 }
 static int upgrade_start(struct installation *i) {
   return run_command(i, i->m.init, "start", NULL, NULL, NULL) ||
+         (m_bool(i->owner,"priority") && priority_start(i)) ||
          run_command(i, i->panel, "start", NULL, NULL, NULL);
 }
 static int upgrade_rollback(struct installation *i, const char *journal) {
@@ -721,7 +1084,7 @@ static int upgrade_installation(struct installation *i, const char *journal) {
   snprintf(system, sizeof(system), "%.*s:53",
            (int)(strrchr(i->m.address, ':') - i->m.address), i->m.address);
   /* Require the same working system DNS path after the update, if present before it. */
-  const bool verify_system = !m_verify(&i->m, system);
+  const bool verify_system = !m_bool(i->owner,"priority") && !m_verify(&i->m, system);
   *i->m.error = 0;
   J *hashes = json_object_new_object();
   for (size_t n = 0; n < 3; ++n) {
@@ -791,12 +1154,126 @@ static int recover_install(struct installation *i) {
   return m_error(&i->m, "Прерванная установка отменена, исходный DNS "
                         "восстановлен. Повторите чистую установку.");
 }
+/* Keep the old ownership record until the previous route is detached.
+ * A retry after interruption can repeat the detach operation safely. */
+static int priority_prepare(struct installation *i) {
+  struct stat st;
+  if (!lstat(SDM_PRIORITY_INIT,&st) || errno!=ENOENT)
+    return m_error(&i->m,"Место службы приоритета занято");
+  int fd=socket(AF_INET,SOCK_STREAM,0);
+  struct sockaddr_in local={.sin_family=AF_INET,.sin_port=htons(8853),
+                            .sin_addr={htonl(INADDR_LOOPBACK)}};
+  int one=1;
+  bool busy=fd<0 || setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one)) ||
+            bind(fd,(struct sockaddr *)&local,sizeof(local)) || listen(fd,1);
+  if (fd>=0) close(fd);
+  if (busy) return m_error(&i->m,"Порт локального DoT 127.0.0.1:8853 занят");
+  return m_priority_preflight(&i->m);
+}
+static int priority_identity(struct installation *i) {
+  char pin[45];
+  if (m_priority_identity(pin)) return m_error(&i->m,"Не удалось подготовить сертификат локального DoT");
+  m_text(i->owner,"priority_pin",pin);
+  return 0;
+}
+static int priority_convert(struct installation *i) {
+  if (m_bool(i->owner,"priority")) return priority_start(i);
+  if (!m_bool(i->owner,"registration_only")) return m_error(&i->m,"Для перехода требуется установка с сохранённым штатным DNS");
+  if (priority_prepare(i) || priority_identity(i)) return -1;
+  if (m_bool(i->owner,"home_profile")) {
+    if (home_route(i,false)) return -1;
+  } else {
+    int present=registration_present(i);
+    if (present<0 || (present && route_dns(i,false))) return -1;
+  }
+  m_flag(i->owner,"priority",true);
+  m_flag(i->owner,"home_profile",false);
+  m_flag(i->owner,"registration_only",false);
+  if (m_json_save(i->owner_path,i->owner)) return -1;
+  return priority_start(i);
+}
+/* Journal ownership before changing routing. Save the plain registration
+ * change before the watchdog creates its runtime-only DoT entry. */
+static int undo_auto_priority(struct installation *i) {
+  if (register_plain(i,true) || priority_remove(i)) return -1;
+  json_object_object_del(i->owner,"auto_priority_pending");
+  json_object_object_del(i->owner,"priority");
+  json_object_object_del(i->owner,"priority_pin");
+  m_flag(i->owner,"registration_only",true);
+  return m_json_save(i->owner_path,i->owner);
+}
+static bool independent_dns(struct installation *i) {
+  FILE *f=fopen("/var/ndnproxymain.conf","r");
+  if (!f) return false;
+  char line[512],address[160],domain[256];
+  bool ok=false;
+  uint64_t deadline=dns_now_ms()+10000;
+  while (!ok && dns_now_ms()<deadline && fgets(line,sizeof(line),f)) {
+    if (sscanf(line,"dns_server = %159s %255s",address,domain)!=2 ||
+        strcmp(domain,".") || !strcmp(address,m_str(i->owner,"target"))) continue;
+    char endpoint[192];
+    const char *colon=strchr(address,':');
+    if (!colon) snprintf(endpoint,sizeof(endpoint),"%s:53",address);
+    else if (*address!='[' && strchr(colon+1,':')) snprintf(endpoint,sizeof(endpoint),"[%s]:53",address);
+    else snprintf(endpoint,sizeof(endpoint),"%s",address);
+    ok=!plain_probe(endpoint);
+  }
+  fclose(f);
+  return ok;
+}
+static bool auto_priority_eligible(struct installation *i) {
+  return i->keenetic && !m_get(i->owner,"priority") &&
+         m_bool(i->owner,"registration_only") && !m_bool(i->owner,"home_profile");
+}
+static int auto_priority(struct installation *i) {
+  const char *reason=NULL;
+  for (unsigned attempt=0;attempt<2;attempt++) {
+    if (attempt) sleep(2);
+    if (priority_prepare(i)) reason=i->m.error;
+    else if (registration_present(i)!=1) reason="нет действующей регистрации SmartDNS";
+    else if (!independent_dns(i)) reason="не подтверждён независимый резервный DNS";
+    else { reason=NULL; break; }
+  }
+  if (!reason && priority_identity(i)) reason=i->m.error;
+  if (reason) {
+    syslog(LOG_NOTICE,"Приоритет SmartDNS пропущен: %s",reason);
+    fprintf(stderr,"Приоритет SmartDNS пропущен: %s. Сохранён прежний DNS.\n",
+            reason);
+    return 0;
+  }
+  m_flag(i->owner,"priority",true);
+  m_flag(i->owner,"auto_priority_pending",true);
+  if (m_json_save(i->owner_path,i->owner)) return -1;
+  if (!register_plain(i,false) && !priority_start(i)) {
+    for (unsigned attempt=0;attempt<30;attempt++) {
+      J *status=json_object_new_object();
+      m_priority_status(status);
+      bool active=!strcmp(m_str(status,"dot_priority"),"active");
+      json_object_put(status);
+      if (active) {
+        m_flag(i->owner,"registration_only",false);
+        json_object_object_del(i->owner,"auto_priority_pending");
+        if (!m_json_save(i->owner_path,i->owner)) {
+          puts("Приоритет SmartDNS включён через локальный DoT.");
+          return 0;
+        }
+        break;
+      }
+      sleep(1);
+    }
+  }
+  if (undo_auto_priority(i)) return m_error(&i->m,"Не завершено восстановление DNS после перехода на DoT");
+  fputs("Локальный DoT не подтверждён. Сохранён прежний DNS.\n",stderr);
+  return 0;
+}
 int m_install_main(int argc, char **argv) {
   struct installation *i = calloc(1, sizeof(*i));
   if (!i)
     return 1;
   i->lockfd = -1;
   bool removing = argc > 1 && !strcmp(argv[1], "uninstall"), yes = false;
+  bool home_profile = false, pin_clients = false, priority = false;
+  bool sync_clients = argc > 1 && !strcmp(argv[1],"home-clients");
   bool updating = argc > 1 && !strcmp(argv[1], "update");
   i->keenetic = access("/etc/openwrt_release", F_OK) != 0;
   const char *lan = "", *platform = "";
@@ -808,6 +1285,12 @@ int m_install_main(int argc, char **argv) {
       lan = argv[++n];
     else if (!strcmp(argv[n], "--platform") && n + 1 < argc)
       platform = argv[++n];
+    else if (!strcmp(argv[n], "--priority"))
+      priority = true;
+    else if (!strcmp(argv[n], "--home-profile"))
+      home_profile = true;
+    else if (!strcmp(argv[n], "--home-clients"))
+      pin_clients = true;
     else if (!strcmp(argv[n], "--yes"))
       yes = true;
     else {
@@ -826,6 +1309,9 @@ int m_install_main(int argc, char **argv) {
       return 2;
     }
   }
+  if ((priority && (!i->keenetic || home_profile || removing || sync_clients)) ||
+      (pin_clients && !home_profile) || (sync_clients && (argc != 2 || !i->keenetic)) ||
+      (home_profile && (!i->keenetic || updating || removing))) { free(i); return 2; }
   snprintf(i->m.dir, sizeof(i->m.dir), "%s",
            i->keenetic ? "/opt/etc/smartdns-manager" : "/etc/smartdns-manager");
   snprintf(i->m.conf, sizeof(i->m.conf), "%s",
@@ -877,8 +1363,17 @@ int m_install_main(int argc, char **argv) {
     recover_install(i);
     goto done;
   }
+  if (owner_valid(i) && m_bool(i->owner,"auto_priority_pending") && undo_auto_priority(i)) goto done;
+  if (sync_clients) {
+    if (!owner_valid(i) || !m_bool(i->owner,"committed") || !m_bool(i->owner,"home_profile"))
+      m_error(&i->m,"Требуется установка с домашним профилем");
+    else result = home_clients(i,false);
+    goto done;
+  }
   if (updating) {
     result = upgrade_installation(i, journal);
+    if (!result && priority) result=priority_convert(i);
+    else if (!result && auto_priority_eligible(i)) result=auto_priority(i);
     goto done;
   }
   if (removing) {
@@ -984,7 +1479,10 @@ int m_install_main(int argc, char **argv) {
   m_text(i->owner, "platform", i->keenetic ? "keenetic" : "openwrt");
   m_text(i->owner, "target", i->m.address);
   if (i->keenetic) {
-    m_flag(i->owner, "registration_only", true);
+    if (home_profile && home_prepare(i,lan)) goto done;
+    if (priority && priority_prepare(i)) goto done;
+    m_flag(i->owner,"priority",priority);
+    m_flag(i->owner, "registration_only", !priority);
     if (registration_present(i) != 0) {
       m_error(
           &i->m,
@@ -1022,6 +1520,7 @@ int m_install_main(int argc, char **argv) {
   if (m_json_save(i->owner_path, i->owner))
     goto done;
   changed = true;
+  if (priority && priority_identity(i)) goto rollback;
   if (copy_file(i, "bin/smartdns-manager", i->bin) ||
       copy_file(i, "services/smartdns-dns", i->m.init) ||
       copy_file(i, "services/smartdns-manager", i->panel))
@@ -1073,13 +1572,11 @@ int m_install_main(int argc, char **argv) {
     }
     upstream_free(&server);
     m_printf(&conf, "upstream %s\n", initial);
-  } else
-    m_printf(&conf,
-             "upstream quic://dns.quad9.net\nupstream "
-             "quic://p0.freedns.controld.com\nupstream "
-             "quic://dns.nextdns.io\nupstream quic://dns.comss.one\nupstream "
-             "quic://dns.adguard-dns.com\nupstream "
-             "quic://dns.alidns.com:853\nupstream quic://doq.ffmuc.net\n");
+  } else {
+    m_printf(&conf, "upstream %s\n", SDM_DEFAULT_UPSTREAM);
+    for (size_t n = 0; n < sizeof(sdm_default_fallbacks) / sizeof(*sdm_default_fallbacks); n++)
+      m_printf(&conf, "fallback %s\n", sdm_default_fallbacks[n]);
+  }
   bootstrap_config(i, &conf);
   m_printf(&conf, "cache_size 4096\nmin_ttl 60\nmax_ttl 86400\nlog info\n");
   int saved = m_write(i->m.conf, conf.data, conf.size);
@@ -1108,6 +1605,10 @@ int m_install_main(int argc, char **argv) {
     goto rollback;
   if (m_service(&i->m, "start") || m_verify(&i->m, NULL))
     goto rollback;
+  if (home_profile && !resolver_answers(i->m.address)) {
+    m_error(&i->m,"Внешний DNS не отвечает через SmartDNS. Профиль домашней сети не изменён. Укажите рабочий сервер через SDM_INITIAL_UPSTREAM.");
+    goto rollback;
+  }
   if (!i->keenetic) {
     bool dns_ok = false;
     for (unsigned n = 0; n < 3; n++) {
@@ -1122,11 +1623,12 @@ int m_install_main(int argc, char **argv) {
     }
   }
   m_flag(i->owner, "dns_touched", true);
-  if (m_json_save(i->owner_path, i->owner) || route_dns(i, true))
+  if (m_json_save(i->owner_path, i->owner) || route_dns(i, true) ||
+      (pin_clients && home_clients(i,false)))
     goto rollback;
   char system[320];
   snprintf(system, sizeof(system), "%s:53", i->keenetic ? lan : "127.0.0.1");
-  if (m_verify(&i->m, system)) {
+  if (!home_profile && !priority && m_verify(&i->m, system)) {
     if (!i->keenetic) {
       m_error(&i->m, "Системный DNS обходит SmartDNS; установка отменена");
       goto rollback;

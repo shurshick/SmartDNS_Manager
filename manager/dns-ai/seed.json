@@ -152,6 +152,20 @@
             "claude",
             "grok"
           ]
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://dns.magicdns.ru",
+          "status": "experimental",
+          "local_transport_ok": true
+        },
+        {
+          "protocol": "doh",
+          "url": "https://dns.magicdns.ru:8443/dns-query",
+          "status": "confirmed",
+          "services": [
+            "gemini"
+          ]
         }
       ]
     },

@@ -78,6 +78,7 @@ struct host_table {
     bool local_disabled, has_group_routes;
     struct dns_ai_profiles ai_profiles;
     char *ai_routes[DNS_AI_PROFILE_COUNT];
+    bool ai_service_failed[DNS_AI_PROFILE_COUNT];
 };
 int hosts_load(const char *path, struct host_table *out, char *error, size_t capacity);
 void hosts_free(struct host_table *table);

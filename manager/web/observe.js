@@ -85,12 +85,28 @@ function activityChart(data,minutes=chartMinutes){
 function statCards(data){const count=data.paths||{},minute=Math.floor(new Date(data.now).getTime()/60000),current=(data.buckets||[]).find(b=>b.minute===minute)?.total||0;
  const cards=[['В текущую минуту',num(current),'Запросов к DNS-движку','activity','cyan'],['Всего запросов',num(data.total),'С запуска DNS-процесса','globe','blue'],['Ответов из кэша',data.total?msNumber(100*(count.cache||0)/data.total)+'%':'—',num(count.cache)+' ответов · '+num(data.cache_entries)+' записей','database','violet'],['Средний ответ',data.total?ms(data.mean_ms):'—','HOSTS, кэш и внешние DNS','activity','green'],['Ошибки DNS',num(data.errors),'SERVFAIL, REFUSED и ошибки обмена','shield','rose'],['Локальные правила',num(status.domains),num(status.wildcards)+' масок · '+num(count.hosts)+' ответов HOSTS','layers','amber']];
  return `<div class="cards overview-metrics">${cards.map(([label,value,sub,i,tone])=>`<div class="card"><div><div class="label">${label}</div><div class="value">${value}</div><div class="sub">${sub}</div></div><span class="metric-icon ${tone}">${icon(i)}</span></div>`).join('')}</div>`}
-function components(data){const healthy=(data.upstreams||[]).filter(s=>s.state==='up').length;return `<div class="component-grid">${[
- ['DNS-служба',status.dns_ok?'Работает':'Проверьте DNS',status.dns_ok,'Обработка HOSTS, кэша и зашифрованных DNS',status.dns_address,duration(data.uptime_seconds),memory(data.rss_kib),`<div class="service-actions">${ob('Проверить домен','tester','','small primary')}${ob('Очистить кэш DNS','flush-cache','','small')}</div>`],
+function dashboardHosts(data){
+ const enabled=status.applied_hosts_enabled;
+ if(typeof enabled!=='boolean')return 'HOSTS · состояние неизвестно';
+ let state='выключены';
+ if(enabled){
+  if(!status.dns_ok || data.offline)state='включены, DNS недоступен';
+  else if(data.profile==='gateway' && data.gateway_local===false)state='пропускаются в профиле Gateway';
+  else state=status.domains?'включены':'включены, активных записей нет';
+ }
+ if(enabled!==(cfg.hosts_enabled!==false))state+=' · ожидает применения';
+ return 'HOSTS · '+state;
+}
+function components(data){
+ const priority={active:'включён через локальный DoT',off:'выключен',fallback:'штатный DNS (резерв)',mixed:'локальный DoT и другие DNS'};
+ const dot=status.dot_priority;
+ const dotPort=dot!=='off' && status.dot_address?'Порт DoT · '+status.dot_address:'';
+ const healthy=(data.upstreams||[]).filter(s=>s.state==='up').length;return `<div class="component-grid">${[
+ ['DNS-служба',status.dns_ok?'Работает':'Проверьте DNS',status.dns_ok,'Приоритет SmartDNS · '+(priority[dot]||'состояние неизвестно'),'Адрес движка · '+status.dns_address,null,null,`<div class="service-actions">${ob('Проверить домен','tester','','small primary')}${ob('Очистить кэш DNS','flush-cache','','small')}</div>`,[dotPort,dashboardHosts(data)].filter(Boolean)],
  ['Менеджер и панель','Работает',true,'Источники, правила, обновления и диагностика','Версия '+status.version,duration(data.manager_uptime_seconds),memory(data.manager_rss_kib),`<div class="service-actions">${ob(status.dns_running===false?serviceIcon('play')+'Запустить DNS':serviceIcon('stop')+'Остановить DNS',status.dns_running===false?'start-dns':'stop-dns','',status.dns_running===false?'small dns-start':'small dns-stop')}${ob(serviceIcon('refresh')+'Перезапустить DNS','restart-dns','','small dns-restart')}</div>`],
  ['DNS-серверы',healthy+' / '+(data.upstreams||[]).length+' доступны',healthy>0,'Фоновые проверки каждые 30 секунд',status.dns_profile==='gateway'?'Cloudflare Gateway':'Обычный DNS','Основные и резервные раздельны','Проверка TLS включена',`<a class="button small" href="#dns">Настроить серверы</a>`],
  ['Подписки HOSTS',cfg.sources.filter(s=>s.enabled).length+' включено',!status.state.last_error,'Последняя рабочая версия сохраняется при ошибке',cfg.auto_update?'Автообновление включено':'Автообновление выключено','Применено: '+date(status.state.applied),'Проверка: '+(cfg.auto_update?date(status.next_update):'выключена'),btn('Проверить подписки','check','small')]
- ].map(([name,state,ok,desc,port,up,mem,action])=>`<section class="panel component"><div class="panel-head"><h2>${name}</h2><span class="badge ${ok?'ok':'warn'}">● ${esc(state)}</span></div><p class="muted">${esc(desc)}</p><div class="component-meta"><strong>${esc(port)}</strong><span>${esc(up)}</span><span>${esc(mem)}</span></div><div class="actions">${action}</div></section>`).join('')}</div>`}
+ ].map(([name,state,ok,desc,port,up,mem,action,details=[]])=>`<section class="panel component"><div class="panel-head"><h2>${name}</h2><span class="badge ${ok?'ok':'warn'}">● ${esc(state)}</span></div><p class="muted">${esc(desc)}</p><div class="component-meta"><strong>${esc(port)}</strong>${details.map(detail=>`<span>${esc(detail)}</span>`).join('')}${up==null?'':`<span>${esc(up)}</span>`}${mem==null?'':`<span>${esc(mem)}</span>`}</div><div class="actions">${action}</div></section>`).join('')}</div>`}
 function upstreamStatus(data){
  return data.error?`<p class="error-text">${esc(data.error)}</p>`:upstreamTable(data);
 }
@@ -128,12 +144,19 @@ async function dashboard(){
  let data;
  try{data=await runtimeRead(10)}catch(e){
   if(page!=='home'||request!==dashboardRequest)return;
+  $('#home-uptime').hidden=true;
   const alerts=content.querySelector('.dashboard-alerts');
   if(alerts){const note=document.createElement('div');note.className='note warning';note.textContent=e.message;if(alerts.textContent!==note.textContent)alerts.replaceChildren(note);return}
   content.innerHTML=`<section class="panel"><h2>Состояние DNS</h2><p class="error-text">${esc(e.message)}</p>${btn('Проверить DNS','check-dns')}</section>${components({offline:true,upstreams:[]})}`;
   return;
  }
  if(page!=='home'||request!==dashboardRequest)return;
+ const uptime=$('#home-uptime'),routerSeconds=data.router_resources?.uptime_seconds;
+ const uptimeParts=[];
+ if(Number.isFinite(data.uptime_seconds))uptimeParts.push('DNS-служба работает '+duration(data.uptime_seconds));
+ if(Number.isFinite(routerSeconds))uptimeParts.push('Роутер работает '+duration(routerSeconds));
+ uptime.textContent=uptimeParts.join(' · ');
+ uptime.hidden=!uptimeParts.length;
  const template=document.createElement('template');
  template.innerHTML=`${statCards(data)}<div class="dashboard-alerts">${status.state.pending?`<div class="note warning">Есть подготовленные изменения. Они ещё не применены к DNS. ${btn('Посмотреть различия','preview','small')}</div>`:''}${status.state.last_error?`<div class="note warning">${esc(status.state.last_error)}</div>`:''}</div>${components(data)}<div class="dashboard-grid"><section class="panel chart-panel"><div class="panel-head"><h2>Динамика DNS-запросов</h2><select class="compact-select" id="chart-window" aria-label="Период графика"><option value="60" ${chartMinutes===60?'selected':''}>Последний час</option><option value="1440" ${chartMinutes===1440?'selected':''}>24 часа</option></select></div>${activityChart(data)}</section>${resourcePanel(data)}</div>`;
  const chart=content.querySelector('.dashboard-grid .chart-canvas');
@@ -239,10 +262,8 @@ const aiGroupPresets = {
   'businessaicode.eu.rep.googleapis.com', 'aiplatform.googleapis.com',
   'aiplatform.us.rep.googleapis.com', 'aiplatform.eu.rep.googleapis.com',
   'discoveryengine.googleapis.com', 'us-discoveryengine.googleapis.com',
-  'eu-discoveryengine.googleapis.com', 'accounts.google.com', 'oauth2.googleapis.com',
-  'www.googleapis.com', 'apis.google.com', 'storage.googleapis.com', 'ssl.gstatic.com',
-  'www.gstatic.com', 'fonts.gstatic.com', 'fonts.googleapis.com', 'lh3.googleusercontent.com',
-  'lh5.googleusercontent.com', 'edgedl.me.gvt1.com',
+  'eu-discoveryengine.googleapis.com',
+  'lh3.googleusercontent.com', 'lh5.googleusercontent.com', 'edgedl.me.gvt1.com',
   'antigravity-cli-auto-updater-974169037036.us-central1.run.app',
   'antigravity-hub-auto-updater-974169037036.us-central1.run.app', '*.gemini.google.com',
   '*.gemini.google', '*.antigravity.google', '*.antigravity.google.com',
@@ -322,16 +343,18 @@ async function refreshAiGroups(){
    let text=node.dataset.groupState;
    if(text==='Проверяем маршрут DNS-AI')text=state.active_url?'Работает через DNS-AI · '+state.active_url:detail[0];
    else if(text==='Ожидает применения')text+=' · '+detail[0];
+   if(state.claude_challenge_url && ['retry','unavailable'].includes(state.phase))text=detail[0]+' · Cloudflare запросил проверку для Claude';
    if(node.textContent!==text)node.textContent=text;
    node.title=state.active_url||state.url||'';
    const diagnostic=node.closest('section')?.querySelector('[data-ai-detail] div');
    if(diagnostic){
     const reason={another_transport:'Другой транспорт того же поставщика',another_provider:'Замена поставщика',first_choice:'Первый подтверждённый адрес'};
-    const proof={confirmed:'подтверждён',blocked:'ограничен',unknown:'неопределён',failed:'не подтверждён'};
+    const proof={confirmed:'подтверждён',blocked:'ограничен',unknown:'неопределён',cloudflare_challenge:'— требуется проверка Cloudflare',failed:'не подтверждён'};
     const serviceNames={chatgpt:'ChatGPT',claude:'Claude',gemini:'Gemini',grok:'Grok'};
     const lines=[
      ['Подобранный адрес',state.url],
      ['Активный маршрут',state.active_url],
+     ['Проверка Cloudflare для Claude',state.claude_challenge_url && ('Запрошена через '+state.claude_challenge_url)],
      ['Последнее переключение',state.switched&&[date(state.switched),reason[state.switch_reason]].filter(Boolean).join(' · ')],
      ['Геообход',Object.entries(state.probe?.services||{}).map(([k,v])=>serviceNames[k]+' '+(proof[v]||v)).join(' · ')],
      ['Проверка',state.probe?`${state.probe.encrypted_dns_ok?'Защищённый DNS подтвердился':'Без ответа DNS'} · ${state.probe.service_tls_ok?'TLS сервиса подтверждён':'Без подтверждения TLS'} · ${ms(state.probe.latency_ms)} · тайм-аутов ${state.probe.timeouts}`:''],
@@ -353,16 +376,33 @@ function hostsModeForm(){
   </form>
  </section>`;
 }
+function groupDomainKey(entry){
+ const domain=entry.toLowerCase().replace(/[。．｡]/g,'.').replace(/\.$/,'');
+ const zone=domain.startsWith('*.')||domain.startsWith('.');
+ let name=zone?domain.replace(/^\*?\./,''):domain;
+ if(/[^\x00-\x7f]/.test(name)){
+  // Reject URL syntax before letting the browser apply its IDNA conversion.
+  if(!/^[\p{L}\p{N}\p{M}.\-]+$/u.test(name))return null;
+  const suffix='.invalid'; // A fixed suffix prevents URL from treating numeric labels as IPv4.
+  try{name=new URL('https://'+name+suffix).hostname.slice(0,-suffix.length)}
+  catch{return null}
+ }
+ const key=(zone?'*.':'')+name;
+ const labels=name.split('.');
+ if((!zone&&labels.length<2)||key.length>253||
+    !labels.every(label=>/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)))return null;
+ return key;
+}
 function groupDomainList(text){
  const unique=new Map();
- let duplicates=0;
+ let duplicates=0,invalid='';
  for(const entry of text.match(/\S+/g)||[]){
-  const domain=entry.toLowerCase().replace(/\.$/,'');
-  const key=domain.startsWith('.')?'*'+domain:domain;
+  const key=groupDomainKey(entry);
+  if(key===null){invalid||=entry;continue}
   if(unique.has(key))duplicates++;
   else unique.set(key,entry);
  }
- return {unique,duplicates};
+ return {unique,duplicates,invalid};
 }
 function groupForm(id='', presetId=''){
  const assignments=cfg.rule_groups||{}, preset=aiGroupPresets[presetId];
@@ -373,15 +413,15 @@ function groupForm(id='', presetId=''){
  const skipped=(preset?.domains||[]).filter(domain=>Object.hasOwn(assignments,domain)&&assignments[domain]!==id).length;
  const domains=[...existing,...additions];
  const presetNote=preset?`<p class="muted">${id?`Добавлено в список из шаблона: ${additions.length}. `:''}${skipped?`Правил в других группах: ${skipped}. `:''}Точное имя действует на один домен. Маска *.chatgpt.com охватывает поддомены.</p>`:'';
- modal(id?'Изменить группу':'Новая группа',`<form id="group-form" data-id="${esc(id)}"${preset?" data-preset":""}>${field('id','ID группы',g.id,'text',id||preset?'readonly':'required pattern="[a-z0-9](?:[a-z0-9_]|-){0,47}"')}${field('name','Название',g.name,'text','required maxlength="64"')}<label>Домены и маски этой группы<textarea name="domains" rows="8" placeholder="example.com&#10;*.example.com&#10;.ru">${esc(domains.join('\n'))}</textarea><span class="muted">Для всей зоны используйте .ru или *.ru. Точный домен и более длинная маска имеют приоритет.</span></label>
+ modal(id?'Изменить группу':'Новая группа',`<form id="group-form" data-id="${esc(id)}"${preset?" data-preset":""}>${field('id','ID группы',g.id,'text',id||preset?'readonly':'required pattern="[a-z0-9](?:[a-z0-9_]|-){0,47}"')}${field('name','Название',g.name,'text','required maxlength="64"')}<label>Домены и маски этой группы<textarea name="domains" rows="8" placeholder="example.com&#10;*.example.com&#10;.ru">${esc(domains.join('\n'))}</textarea><span class="muted">Можно вводить кириллицу, например *.пример.рф. При сохранении домен переводится в Punycode. Для всей зоны используйте .ru или *.ru. Точный домен и более длинная маска имеют приоритет.</span></label>
   <div class="actions"><button type="button" class="small" data-deduplicate>Удалить дубли</button><span class="muted" role="status" data-duplicates></span></div>
   ${presetNote}${toggle('ai_dns','Умный DNS-AI',g.ai_dns)}${field('dns','Отдельный DNS группы',g.dns||'','text','maxlength="2047" placeholder="https://dns.example.com/dns-query"'+(g.ai_dns?' disabled':''))}${select('ai_transport','Транспорт DNS-AI',[['auto','Автоматически'],...Object.entries(dnsTransportNames)],g.ai_transport||'auto').replace('<select ',g.ai_dns?'<select ':'<select disabled ')}${toggle('enabled','Группа включена',g.enabled)}<p class="muted">DNS-AI автоматически подбирает один сервер для доменов ChatGPT, Claude, Gemini или Grok. Для ручного режима доступны h3://, quic://, tls:// и https://. Пустое поле использует общий DNS.</p><button class="primary">Сохранить группу</button></form>`);
  const form=$('#group-form'),input=form.elements.domains;
  const remove=form.querySelector('[data-deduplicate]'),status=form.querySelector('[data-duplicates]');
  function updateDuplicates(){
-  const {duplicates}=groupDomainList(input.value);
-  remove.disabled=duplicates===0;
-  status.textContent='Дублей: '+duplicates;
+  const {duplicates,invalid}=groupDomainList(input.value);
+  remove.disabled=!!invalid||duplicates===0;
+  status.textContent=invalid?'Проверьте домен: '+invalid:'Дублей: '+duplicates;
  }
  input.addEventListener('input',updateDuplicates);
  remove.addEventListener('click',()=>{
@@ -570,7 +610,9 @@ document.addEventListener('submit',async e=>{const f=e.target;if(!['explain-form
   const prior=JSON.parse(JSON.stringify(cfg)), id=v.id, old=f.dataset.id;
   const groups=cfg.groups||[], assignments=cfg.rule_groups||{};
   if(!old&&groups.some(group=>group.id===id))throw Error('Такой ID группы уже существует');
-  const domains=[...groupDomainList(v.domains).unique.keys()].filter(Boolean);
+  const {unique,invalid}=groupDomainList(v.domains);
+  if(invalid)throw Error('Проверьте домен: '+invalid);
+  const domains=[...unique.keys()];
   const available=domains.filter(domain=>!f.hasAttribute('data-preset')||!Object.hasOwn(assignments,domain)||assignments[domain]===id);
   if(f.hasAttribute('data-preset')&&!available.length)throw Error('Добавьте домен, который ещё не назначен другой группе');
   const group={id,name:v.name,enabled:!!v.enabled,ai_dns:!!v.ai_dns,ai_transport:f.elements.ai_transport.value,dns:f.elements.dns.value.trim()};
@@ -599,5 +641,5 @@ function resourcePanel(data){
  const cpu=v=>v===null||v===undefined?'Сбор данных…':msNumber(v)+'%';
  const cores=r.cores%10===1&&r.cores%100!==11?'ядро':r.cores%10>=2&&r.cores%10<=4&&!(r.cores%100>=12&&r.cores%100<=14)?'ядра':'ядер';
  const peaks=[data.manager_last_update_peak_kib?'HOSTS — '+memory(data.manager_last_update_peak_kib):'',data.manager_last_task_peak_kib?'панель — '+memory(data.manager_last_task_peak_kib):''].filter(Boolean);
- return `<section class="panel resource-panel"><h2>Ресурсы роутера и менеджера</h2>${r.available?`<div class="resource-router"><div class="router-stat"><div class="status-row"><span>CPU роутера · ${r.cores} ${cores}</span><strong>${cpu(r.cpu_percent)}</strong></div><progress value="${r.cpu_percent||0}" max="100" aria-label="CPU роутера"></progress></div><div class="router-stat"><div class="status-row"><span>RAM роутера · занято / всего</span><strong>${memory(r.used_kib)} / ${memory(r.total_kib)}</strong></div><progress value="${r.used_kib}" max="${r.total_kib||1}" aria-label="RAM роутера"></progress></div></div><p class="resource-uptime muted">Доступно: ${memory(r.available_kib)} · работает ${duration(r.uptime_seconds)}</p>`:'<p class="muted">Системные показатели недоступны.</p>'}<div class="resource-processes">${[['DNS-служба',d],['Менеджер и панель',m]].map(([name,v])=>`<div class="resource-process"><h3>${name}</h3><div class="status-row"><span>CPU</span><strong>${v.available?cpu(v.cpu_percent):'Недоступно'}</strong></div><div class="status-row"><span>RAM · RSS</span><strong>${v.available?memory(v.rss_kib):'Недоступно'}</strong></div><div class="status-row"><span>Анонимная память</span><strong>${v.available?memory(v.anonymous_kib):'Недоступно'}</strong></div></div>`).join('')}</div><p class="resource-note muted">CPU — доля общей мощности роутера. RSS включает общие страницы бинарника; сумму RSS нельзя считать точным общим расходом RAM.</p>${peaks.length?`<p class="resource-peaks muted">Пики временных процессов: ${peaks.join(' · ')}. Память освобождается после завершения.</p>`:''}</section>`
+ return `<section class="panel resource-panel"><h2>Ресурсы роутера и менеджера</h2>${r.available?`<div class="resource-router"><div class="router-stat"><div class="status-row"><span>CPU роутера · ${r.cores} ${cores}</span><strong>${cpu(r.cpu_percent)}</strong></div><progress value="${r.cpu_percent||0}" max="100" aria-label="CPU роутера"></progress></div><div class="router-stat"><div class="status-row"><span>RAM роутера · занято / всего</span><strong>${memory(r.used_kib)} / ${memory(r.total_kib)}</strong></div><progress value="${r.used_kib}" max="${r.total_kib||1}" aria-label="RAM роутера"></progress></div></div><p class="resource-uptime muted">Доступно: ${memory(r.available_kib)}</p>`:'<p class="muted">Системные показатели недоступны.</p>'}<div class="resource-processes">${[['DNS-служба',d],['Менеджер и панель',m]].map(([name,v])=>`<div class="resource-process"><h3>${name}</h3><div class="status-row"><span>CPU</span><strong>${v.available?cpu(v.cpu_percent):'Недоступно'}</strong></div><div class="status-row"><span>RAM · RSS</span><strong>${v.available?memory(v.rss_kib):'Недоступно'}</strong></div><div class="status-row"><span>Анонимная память</span><strong>${v.available?memory(v.anonymous_kib):'Недоступно'}</strong></div></div>`).join('')}</div><p class="resource-note muted">CPU — доля общей мощности роутера. RSS включает общие страницы бинарника; сумму RSS нельзя считать точным общим расходом RAM.</p>${peaks.length?`<p class="resource-peaks muted">Пики временных процессов: ${peaks.join(' · ')}. Память освобождается после завершения.</p>`:''}</section>`
 }

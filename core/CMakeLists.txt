@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(smartdns_core VERSION 0.9.9 LANGUAGES C)
+project(smartdns_core VERSION 0.9.10 LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -50,7 +50,7 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c
     DEPENDS ${MANAGER_ASSET_INPUTS} ../manager/default.json ../scripts/embed-assets.py)
 target_sources(smartdns-core PRIVATE ../manager/src/util.c ../manager/src/rules.c
     ../manager/src/net.c ../manager/src/operations.c ../manager/src/api.c
-    ../manager/src/routes.c ../manager/src/server.c ../manager/src/install.c ../manager/src/tasks.c ../manager/src/dns_restore.c
+    ../manager/src/routes.c ../manager/src/server.c ../manager/src/priority.c ../manager/src/install.c ../manager/src/tasks.c ../manager/src/dns_restore.c
     ../manager/src/update.c ../manager/src/ai_dns.c ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c
     ${CMAKE_CURRENT_BINARY_DIR}/update_key.c ${CMAKE_CURRENT_BINARY_DIR}/dns_ai_catalog.c)
 target_include_directories(smartdns-core PRIVATE ../manager/include)
