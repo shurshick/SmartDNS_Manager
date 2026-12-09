@@ -170,7 +170,8 @@
           "protocol": "dot",
           "url": "tls://dns.magicdns.ru",
           "status": "experimental",
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         },
         {
           "protocol": "doh",
@@ -178,7 +179,8 @@
           "status": "confirmed",
           "services": [
             "gemini"
-          ]
+          ],
+          "reachability": "reachable"
         }
       ]
     },
