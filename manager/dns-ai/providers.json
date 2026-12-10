@@ -260,9 +260,9 @@
         {
           "protocol": "doh",
           "url": "https://dns.wlrus.cfd/dns-query",
-          "status": "unavailable",
+          "status": "experimental",
           "local_transport_ok": true,
-          "reachability": "unreachable"
+          "reachability": "reachable"
         }
       ]
     },
