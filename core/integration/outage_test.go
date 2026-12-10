@@ -17,6 +17,83 @@ import (
 	"github.com/miekg/dns"
 )
 
+func TestHealthyReserveAfterPrimaryTimeout(t *testing.T) {
+	binary := nativeBinary(t)
+	var primarySilent atomic.Bool
+	primarySilent.Store(true)
+	var primaryHits atomic.Int64
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wire, _ := io.ReadAll(r.Body)
+		q := new(dns.Msg)
+		if q.Unpack(wire) != nil {
+			t.Error("bad question")
+			return
+		}
+		ip := net.IPv4(192, 0, 2, 2)
+		if r.URL.Path == "/main" {
+			primaryHits.Add(1)
+			if primarySilent.Load() {
+				<-r.Context().Done()
+				return
+			}
+			ip = net.IPv4(192, 0, 2, 1)
+		}
+		reply := new(dns.Msg).SetReply(q)
+		reply.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 30}, A: ip}}
+		wire, _ = reply.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		w.Write(wire)
+	}))
+	defer upstream.Close()
+	dir := t.TempDir()
+	put := func(name, contents string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	port, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := port.Addr().String()
+	port.Close()
+	ca := put("ca.pem", string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: upstream.Certificate().Raw})))
+	config := put("dns.conf", fmt.Sprintf("listen %s\nhosts %s\nca_file %s\nupstream %s/main\nfallback %s/reserve\n",
+		address, put("hosts", "192.0.2.9 local.test\n"), ca, upstream.URL, upstream.URL))
+	_, stop := launchNative(t, binary, config)
+	defer stop()
+	lookup := func(network, name string) (string, time.Duration) {
+		client := &dns.Client{Net: network, Timeout: 7 * time.Second}
+		res, elapsed, err := client.Exchange(new(dns.Msg).SetQuestion(name+".", dns.TypeA), address)
+		if err != nil || len(res.Answer) != 1 {
+			t.Fatalf("%s %s: %v %v", network, name, res, err)
+		}
+		return res.Answer[0].(*dns.A).A.String(), elapsed
+	}
+	for i, network := range []string{"udp", "tcp", "udp"} {
+		ip, elapsed := lookup(network, fmt.Sprintf("uncached-%d.test", i))
+		t.Logf("%s via %s in %v", network, ip, elapsed)
+		if ip != "192.0.2.2" || (i > 0 && elapsed >= 2*time.Second) {
+			t.Fatalf("working reserve delayed: %v", elapsed)
+		}
+	}
+	if primaryHits.Load() == 0 {
+		t.Fatal("primary never tried")
+	}
+	primarySilent.Store(false)
+	end := time.Now().Add(45 * time.Second)
+	for i := 0; time.Now().Before(end); i++ {
+		ip, _ := lookup("udp", fmt.Sprintf("restore-%d.test", i))
+		if ip == "192.0.2.1" {
+			return
+		}
+		time.Sleep(time.Second)
+	}
+	t.Fatal("primary did not regain precedence")
+}
+
 func TestProfileOutageRecovery(t *testing.T) {
 	binary := nativeBinary(t)
 	dir := t.TempDir()

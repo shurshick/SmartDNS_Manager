@@ -79,7 +79,7 @@ int m_priority_identity(char pin[45]) {
 }
 
 /* Inspect the dns-proxy section only. Preserve conditional and personal DNS. */
-struct routes { bool ours, occupied, other; };
+struct routes { bool ours, occupied; };
 static int routes(struct manager *m,const char *pin,struct routes *r) {
   struct buffer b={0}; bool section=false;
   memset(r,0,sizeof(*r));
@@ -93,8 +93,6 @@ static int routes(struct manager *m,const char *pin,struct routes *r) {
     if (strcmp(s,expected)==0) r->ours=true;
     else if (!strncmp(s,DOT_ROUTE,sizeof(DOT_ROUTE)-1) &&
              (!s[sizeof(DOT_ROUTE)-1] || isspace((unsigned char)s[sizeof(DOT_ROUTE)-1]))) r->occupied=true;
-    else if ((!strncmp(s,"tls upstream ",13) || !strncmp(s,"https upstream ",14)) && !strstr(s," domain "))
-      r->other=true;
   }
   free(b.data);return 0;
 }
@@ -102,7 +100,7 @@ int m_priority_preflight(struct manager *m) {
   struct routes r;
   if (access("/usr/sbin/stubby",X_OK)) return m_error(m,"Нужен компонент Keenetic DNS-over-TLS");
   if (routes(m,"",&r)) return -1;
-  if (r.occupied || r.other) return m_error(m,"Уже настроен системный DoH/DoT. Keenetic выбирает между ними по задержке, приоритет SmartDNS не гарантирован.");
+  if (r.occupied) return m_error(m,"Адрес локального DoT " SDM_PRIORITY_ENDPOINT " уже занят другой записью Keenetic");
   return 0;
 }
 /* The system resolver's generated table tells us which route is installed,
@@ -142,10 +140,9 @@ static int set_route(struct manager *m,const char *pin,bool enabled) {
   if (!pin_valid(pin)) return -1;
   struct routes r;
   if (routes(m,pin,&r)) return -1;
-  bool conflict=enabled && r.other;
-  if (r.occupied || conflict) {
-    if (!r.ours || r.occupied) return enabled ? -1 : 0;
-    enabled=false;
+  if (r.occupied) {
+    if (!enabled && !r.ours) return 0;
+    return m_error(m,"Адрес локального DoT " SDM_PRIORITY_ENDPOINT " занят другой записью Keenetic");
   }
   if (r.ours==enabled) return 0;
   char cmd[200];
@@ -153,7 +150,7 @@ static int set_route(struct manager *m,const char *pin,bool enabled) {
   else snprintf(cmd,sizeof(cmd),"no dns-proxy " DOT_ROUTE);
   if (m_ndm_command(m,cmd,NULL) || routes(m,pin,&r) || r.ours!=enabled) return -1;
   syslog(LOG_NOTICE,"Приоритет SmartDNS: %s",enabled ? "локальный DoT включён" : "возвращён штатный DNS");
-  return conflict ? -1 : 0;
+  return 0;
 }
 
 static struct sockaddr_in backend;
@@ -174,7 +171,8 @@ static int backend_connect(void) {
         getsockopt(fd,SOL_SOCKET,SO_ERROR,&err,&len) || err)) || fcntl(fd,F_SETFL,0)<0) {
     close(fd);return -1;
   }
-  timeout_fd(fd,6);return fd;
+  /* The engine may need both the primary and reserve transport deadlines. */
+  timeout_fd(fd,DNS_REQUEST_TIMEOUT_MS/1000+1);return fd;
 }
 static int transfer(SSL *tls,int fd,unsigned char *p,size_t len,bool send_data) {
   while (len) {

@@ -828,6 +828,34 @@ void m_route(struct manager *m, const char *method, const char *target,
     }
     data = json_object_new_object();
     m_flag(data, "saved", !failed);
+  } else if (!strcmp(path, "/api/dns-priority") &&
+             (!strcmp(method,"GET") || !strcmp(method,"PUT"))) {
+    if (strcmp(m->platform,"Keenetic / Netcraze") ||
+        strcmp(m->dir,"/opt/etc/smartdns-manager"))
+      failed=m_error(m,"Локальный DoT доступен в установке Keenetic / Netcraze");
+    else if (!strcmp(method,"PUT")) {
+      J *enabled=m_get(input,"enabled");
+      if (!json_object_is_type(enabled,json_type_boolean))
+        failed=m_error(m,"Ожидается переключатель приоритета");
+      else {
+        char *args[]={"/proc/self/exe","priority-setting",json_object_get_boolean(enabled)?"on":"off",NULL};
+        struct buffer output={0};
+        if (m_exec(args[0],args,&output,300))
+          failed=m_error(m,"%s",output.size?output.data:"Не удалось изменить приоритет SmartDNS");
+        free(output.data);
+      }
+    }
+    if (!failed) {
+      J *owner=m_json_file(SDM_PRIORITY_OWNER);
+      if (!m_bool(owner,"committed") || strcmp(m_str(owner,"platform"),"keenetic"))
+        failed=m_error(m,"Не удалось прочитать режим установленного менеджера");
+      else {
+        data=json_object_new_object();
+        m_flag(data,"enabled",m_bool(owner,"priority"));
+        m_priority_status(data);
+      }
+      if (owner) json_object_put(owner);
+    }
   } else if (!strcmp(method, "PUT") && !strcmp(path, "/api/panel-access")) {
     J *enabled = m_get(input, "reverse_proxy");
     if (!json_object_is_type(enabled, json_type_boolean))

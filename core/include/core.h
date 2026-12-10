@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #define DNS_MAX_PACKET 65535
+#define DNS_REQUEST_TIMEOUT_MS 8000
 #define DNS_MAX_NAME 254
 #define DNS_AI_SERVICE_COUNT 4U
 #define DNS_AI_GEMINI (1U << 2)
@@ -14,6 +15,7 @@
 #define DNS_AI_LEGACY_PROFILE_COUNT 40U
 #define DNS_AI_PROFILE_COUNT (2U * DNS_AI_LEGACY_PROFILE_COUNT)
 #define DNS_AI_STATE_LIMIT (512U << 10)
+#define AI_RECOVERY_CLIENT_MS 750U
 unsigned dns_ai_profile(const char *text);
 
 /* Preserve the legacy IDs written to snapshots and to the resolver state. */

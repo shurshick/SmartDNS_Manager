@@ -40,8 +40,12 @@ static enum aaaa_fixture full_web, full_api;
 static unsigned dns_checks;
 static bool mixed_region, gemini_full_block, deny_second_web_ip;
 static const char *uncertain_web, *denied_web;
+static bool claude_trace_challenge;
 static enum evidence grok_evidence=AI_CONFIRMED;
 static const char sample_name[] = "ws.chatgpt.com";
+static const char *incident_host = sample_name;
+static bool catalog_outage;
+static unsigned incident_checks;
 static const char *running_url = "";
 static const char grok_url[] = "tls://grok.example.net";
 static bool grok_phase;
@@ -59,16 +63,21 @@ static int fake_dns(struct upstream *server, const struct bootstrap_servers *boo
     bool v6 = question.type == 28;
     if (v6) ipv6_checks++;
     bool first = !strcmp(server->url, fast), preferred = !strcmp(server->url, full);
+    if (catalog_outage && !preferred) { server->health.timed_out = true; return -1; }
     if ((first && !strcmp(question.name, "generativelanguage.googleapis.com")) ||
         (preferred && full_down) || (!first && !preferred && reserve_down) || (ipv6_only && !v6))
         return -1;
     memcpy(wire, query, size);
     server->health.timed_out = false;
-    if (preferred && !strcmp(question.name, sample_name) && sample_rcode == 16) {
+    if (!strcmp(question.name, incident_host)) {
+        assert(deadline == fake_now() + AI_RECOVERY_CLIENT_MS);
+        incident_checks++;
+    }
+    if (preferred && !strcmp(question.name, incident_host) && sample_rcode == 16) {
         server->health.timed_out = true;
         return -1;
     }
-    if (preferred && !strcmp(question.name, sample_name) && sample_rcode) {
+    if (preferred && !strcmp(question.name, incident_host) && sample_rcode) {
         dns_put16(wire + 2, (uint16_t)(0x8180 | sample_rcode));
         *length = size;
         return 0;
@@ -131,12 +140,25 @@ static int fake_https(struct manager *m, const char *url, const char *ip, uint64
     (void)m; (void)end;
     assert(m_public(ip));
     assert(body);
+    if (catalog_outage) {
+        *status = 403;
+        const char *page = "location is not supported";
+        if (strstr(url, "/cdn-cgi/trace")) { *status = 200; page = "loc=RU\n"; }
+        if (strstr(url, "grok.com")) page = "<p>This service is not available in your region.</p>";
+        assert(!m_buffer(body, page, strlen(page)));
+        return 0;
+    }
     if (service_down && strstr(url, "chatgpt.com") &&
         (!strcmp(ip, "1.0.0.1") || strstr(ip, "::1001"))) {
         *status = 503;
         return 0;
     }
     if (strstr(url, "/cdn-cgi/trace")) {
+        if (claude_trace_challenge && strstr(url, "claude.ai")) {
+            *status = 403;
+            *challenge = true;
+            return 0;
+        }
         *status = 200;
         const char *text = ((ipv6_block && strchr(ip, ':')) || (mixed_region && !strcmp(ip, "8.8.8.8")))
                             ? "loc=RU\n" : "loc=DE\n";
@@ -386,7 +408,120 @@ static void check_catalog_progress(struct manager *m, struct bootstrap_servers *
     assert(!strcmp(m_str(row, "phase"), "ready"));
     reserve_down = false;
     json_object_put(row);
+    /* A sweep spanning three workers and more endpoints than the eight-row
+     * telemetry history. Only the active provider returns a regional page. */
+    catalog_outage = true;
+    for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++) {
+        unsigned profile = dns_ai_profile_id(1U << i, 0);
+        row = json_object_new_object();
+        m_text(row, "url", full);
+        for (unsigned cycle = 0; cycle < 3; cycle++) {
+            J *next = scan(m, profile, row, catalog, boot, wire, NULL);
+            json_object_put(row);
+            row = next;
+            J *search = m_get(row, "search");
+            assert(!strcmp(m_str(row, "url"), full) && m_ai_service_failed(row));
+            assert(m_int(search, "total") == 10 && m_int(search, "region") == 1);
+            assert(m_int(search, "timeout") == (cycle == 2 ? 9 : 4 * (cycle + 1)));
+            assert(m_bool(search, "complete") == (cycle == 2));
+        }
+        assert(json_object_object_length(m_get(row, "history")) <= 8);
+        /* Following the complete sweep a foreign provider can recover even
+         * while the assigned one remains down. Advance only its backoff. */
+        catalog_outage = false;
+        full_down = true;
+        J *elapsed = m_copy(row);
+        J *until = m_get(m_get(elapsed, "sweep"), "until");
+        json_object_array_put_idx(until, 1, json_object_new_int64(0));
+        J *cooled = m_get(m_get(elapsed,"history"),"https://r0-1.example.net/dns-query");
+        if (cooled) m_num(cooled,"until",0);
+        J *restored = scan(m, profile, elapsed, catalog, boot, wire, NULL);
+        assert(!strcmp(m_str(restored,"phase"),"ready") &&
+               !strcmp(m_str(restored,"url"),"https://r0-1.example.net/dns-query"));
+        json_object_put(restored);
+        json_object_put(elapsed);
+        /* Reordering/replacing catalog entries must not inherit their verdicts. */
+        J *replacement = m_json_parse(catalog_fixture);
+        J *changed = scan(m, profile, row, replacement, boot, wire, NULL);
+        assert(m_int(m_get(changed,"search"),"total") == 1);
+        assert(!m_int(m_get(changed,"search"),"region"));
+        json_object_put(changed);
+        json_object_put(replacement);
+        full_down = false;
+        J *healthy = scan(m, profile, row, catalog, boot, wire, NULL);
+        assert(!strcmp(m_str(healthy,"phase"),"ready") && !m_get(healthy,"search"));
+        json_object_put(healthy);
+        json_object_put(row);
+        catalog_outage = true;
+    }
+    catalog_outage = false;
     json_object_put(catalog);
+}
+
+static void check_partial_recovery(struct manager *m, struct bootstrap_servers *boot, uint8_t *wire) {
+    J *catalog = m_json_parse(catalog_fixture);
+    const char *hosts[] = {"ws.chatgpt.com", "api.anthropic.com", "aistudio.google.com", "api.x.ai"};
+    for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++) {
+        unsigned profile = dns_ai_profile_id(1U << i, 0);
+        struct dns_question sample = {.type=1, .class_id=1};
+        strcpy(sample.name, hosts[i]);
+        incident_host = hosts[i];
+        J *seed = json_object_new_object();
+        m_text(seed, "url", full);
+        sample_rcode = 16;
+        incident_checks = 0;
+        J *retry = scan(m, profile, seed, catalog, boot, wire, &sample);
+        assert(!strcmp(m_str(retry,"phase"),"retry") && !m_ai_service_failed(retry));
+        J *down = scan(m, profile, retry, catalog, boot, wire, NULL);
+        assert(m_ai_service_failed(down) && !strcmp(m_str(down,"incident_name"), hosts[i]));
+        assert(incident_checks == 2);
+        sample_rcode = 0;
+        struct dns_question second = sample;
+        second.type = 28;
+        J *pending = scan(m, profile, down, catalog, boot, wire, &second);
+        assert(m_ai_service_failed(pending) && m_int(pending,"incident_type") == 28);
+        J *up = scan(m, profile, pending, catalog, boot, wire, NULL);
+        assert(!strcmp(m_str(up,"phase"),"ready") && !m_ai_service_failed(up));
+        assert(!m_get(up,"incident_name") && incident_checks == 4);
+        json_object_put(up); json_object_put(pending); json_object_put(down);
+        json_object_put(retry); json_object_put(seed);
+    }
+    incident_host = sample_name;
+    json_object_put(catalog);
+}
+
+static void check_claude_browser_route(struct manager *m, struct bootstrap_servers *boot, uint8_t *wire,
+                                       J *catalog, const struct dns_question *sample) {
+    J *only_full = m_json_parse(catalog_fixture);
+    unsigned claude = dns_ai_profile_id(2, 0);
+    uncertain_web = "claude.ai";
+    J *fallback = scan(m, claude, NULL, only_full, boot, wire, NULL);
+    assert(!strcmp(m_str(fallback, "phase"), "ready") && !strcmp(m_str(fallback, "url"), full));
+    assert(!strcmp(m_str(fallback, "claude_challenge_url"), full) && !m_ai_service_failed(fallback));
+    assert(!recent_success(m_get(fallback, "probe"), time(NULL)));
+    json_object_put(fallback);
+    /* Visit the challenged route first, then a confirmed competitor. */
+    J *cursor = json_object_new_object();
+    m_num(cursor, "cursor", 1);
+    J *preferred = scan(m, claude, cursor, catalog, boot, wire, NULL);
+    assert(!strcmp(m_str(preferred, "phase"), "ready") && strcmp(m_str(preferred, "url"), full));
+    assert(!m_get(preferred, "claude_challenge_url"));
+    json_object_put(preferred);
+    json_object_put(cursor);
+    struct ai_probe web_probe;
+    claude_trace_challenge = true;
+    assert(!candidate_score(m, full, claude, boot, wire, &web_probe, NULL, false));
+    assert(web_probe.services[1] == AI_CF_CHALLENGE);
+    claude_trace_challenge = false;
+    sample_rcode = 2;
+    assert(!candidate_score(m, full, claude, boot, wire, &web_probe, sample, false));
+    sample_rcode = 0;
+    gemini_full_block = true;
+    assert(!candidate_score(m, full, dns_ai_profile_id(6, 0), boot, wire, &web_probe, NULL, false));
+    assert(web_probe.services[1] == AI_CLAUDE_BROWSER && web_probe.services[2] == AI_BLOCKED);
+    gemini_full_block = false;
+    json_object_put(only_full);
+    uncertain_web = NULL;
 }
 
 int main(void) {
@@ -414,6 +549,7 @@ int main(void) {
     for (unsigned services = 1; services <= DNS_AI_SERVICE_MASK; services++)
         assert(2 * (candidate_budget(dns_ai_profile_id(services, 0)) + AI_PROBE_MS) + 5000 < AI_SCAN_SECONDS * 1000);
     check_catalog_progress(&m, &boot, wire);
+    check_partial_recovery(&m, &boot, wire);
     J *catalog = m_json_parse("{\"schema\":1,\"providers\":["
         "{\"id\":\"fast\",\"name\":\"Fast\",\"url\":\"https://fast.example.net/dns-query\"},"
         "{\"id\":\"full\",\"name\":\"Full\",\"url\":\"https://full.example.net/dns-query\"},"
@@ -446,6 +582,7 @@ int main(void) {
     assert(http_evidence(AI_CLAUDE_WEB, 302, "https://claude.com/app-unavailable-in-region-extra", false) == AI_UNKNOWN);
     assert(http_evidence(AI_CLAUDE_WEB, 200, "<title>Claude</title>", false) == AI_UNKNOWN);
     assert(http_evidence(AI_CLAUDE_WEB, 403, "", true) == AI_CF_CHALLENGE);
+    assert(http_evidence(AI_CLAUDE_WEB, 302, "https://claude.com/app-unavailable-in-region", true) == AI_BLOCKED);
     assert(http_evidence(AI_CLAUDE_TRACE, 403, "", true) == AI_CF_CHALLENGE);
     assert(http_evidence(AI_CLAUDE_WEB, 403, "", false) == AI_UNKNOWN);
     assert(http_evidence(AI_CHATGPT_WEB, 200, "Unable to load site", false) == AI_UNKNOWN);
@@ -456,11 +593,14 @@ int main(void) {
         J *seed = json_object_new_object();
         m_text(seed, "url", full);
         uncertain_web = ai_services[i].web_host;
+        m_num(seed, "next_alternative", time(NULL) + AI_ALTERNATIVE_SECONDS);
         J *retry_web = scan(&m, profile, seed, catalog, &boot, wire, &sample);
-        assert(!strcmp(m_str(retry_web, "phase"), "retry") && !strcmp(m_str(retry_web, "url"), full));
+        assert(!strcmp(m_str(retry_web, "phase"), i == 1 ? "ready" : "retry") &&
+               !strcmp(m_str(retry_web, "url"), full));
         assert(!strcmp(m_str(m_get(m_get(retry_web, "probe"), "services"), ai_services[i].id),
-                       i == 1 ? "cloudflare_challenge" : "unknown"));
+                       i == 1 ? "browser_check" : "unknown"));
         assert(!strcmp(m_str(retry_web,"claude_challenge_url"), i == 1 ? full : ""));
+        m_num(retry_web, "next_alternative", 0);
         J *next_web = scan(&m, profile, retry_web, catalog, &boot, wire, &sample);
         assert(!strcmp(m_str(next_web, "phase"), "ready") && strcmp(m_str(next_web, "url"), full));
         json_object_put(next_web);
@@ -477,6 +617,7 @@ int main(void) {
         json_object_put(seed);
     }
     uncertain_web = NULL;
+    check_claude_browser_route(&m, &boot, wire, catalog, &sample);
     for (unsigned i = 1; i < DNS_AI_SERVICE_COUNT; i += 2) {
         struct ai_probe denial;
         denied_web = ai_services[i].web_host;
@@ -559,16 +700,24 @@ int main(void) {
     J *seed = json_object_new_object();
     m_text(seed, "url", full);
     row = scan(&m, 1, seed, catalog, &boot, wire, NULL);
-    assert(m_get(m_get(row, "history"), "tls://peer.example.net"));
-    assert(!m_get(m_get(row, "history"), reserve));
+    assert(!m_get(m_get(row, "history"), "tls://peer.example.net"));
+    assert(!strcmp(m_str(row, "standby_url"), reserve));
     m_num(row, "next_alternative", 0);
     check = scan(&m, 1, row, catalog, &boot, wire, NULL);
     assert(!strcmp(m_str(check, "url"), full) && m_get(m_get(check, "history"), reserve));
-    assert(!m_get(m_get(row, "history"), reserve));
+    assert(m_int(m_get(m_get(row, "history"), reserve), "successes") == 1);
     assert(m_int(m_get(m_get(row, "history"), full), "successes") == 1);
     J *history = m_get(check, "history");
     json_object_object_del(history, "tls://peer.example.net");
-    full_down = true;
+    /* No verified standby. A regional denial should still try a different
+     * provider first, even though the next catalog entry belongs to Full. */
+    gemini_full_block = true;
+    alternative = scan(&m, DNS_AI_GEMINI, seed, catalog, &boot, wire, NULL);
+    assert(!strcmp(m_str(alternative,"url"), reserve));
+    assert(!m_get(m_get(alternative,"history"), "tls://peer.example.net"));
+    json_object_put(alternative);
+    gemini_full_block = false;
+    sample_rcode = 2;
     alternative = scan(&m, 1, check, catalog, &boot, wire, &sample);
     assert(!strcmp(m_str(alternative, "url"), reserve));
     assert(!m_get(m_get(alternative, "history"), "tls://peer.example.net"));
@@ -579,7 +728,10 @@ int main(void) {
     assert(!strcmp(m_str(alternative, "url"), full) && !strcmp(m_str(alternative, "phase"), "unavailable"));
     json_object_put(alternative);
     reserve_down = false;
-    m_num(m_get(history, reserve), "at", time(NULL) - AI_RECENT_SUCCESS_SECONDS - 1);
+    /* A transport failure gets one different protocol at the same provider
+     * before consuming the independently verified service standby. */
+    sample_rcode = 0;
+    full_down = true;
     alternative = scan(&m, 1, check, catalog, &boot, wire, &sample);
     assert(!strcmp(m_str(alternative, "url"), "tls://peer.example.net"));
     json_object_put(alternative);

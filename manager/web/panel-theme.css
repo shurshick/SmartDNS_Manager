@@ -1,0 +1,148 @@
+/* Optional presentation layer. The original dashboard works without this stylesheet. */
+:root:not([data-theme=dark]) {
+  --bg:#f4f5fb; --sidebar:var(--bg); --panel:#fff; --surface2:#eef0f8;
+  --text:#161a2e; --muted:#59617d; --line:#dce0ee; --accent:#5948cc;
+  --accent-soft:#ebe8ff; --shadow:0 6px 22px #3235750c;
+}
+[data-theme=dark] {
+  --bg:#0a0d1a; --sidebar:var(--bg); --panel:#131830; --surface2:#1a2040;
+  --text:#eef0ff; --muted:#a6aecf; --line:#2b3255; --accent:#afa2ff;
+  --accent-soft:#292548; --shadow:0 8px 26px #05061930;
+}
+:root {
+  --action-fill:linear-gradient(112deg,#6049dc,#414fb6 50%,#087e91);
+  --hero-fill:linear-gradient(118deg,#634bdb 0%,#4a56b8 50%,#087e91 100%);
+}
+body {font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+.shell {max-width:1640px;margin-inline:auto}
+#sidebar {background:var(--bg);border:0}
+.logo,nav a.active,button.primary,.button.primary {background:var(--action-fill);color:#fff;border-color:transparent}
+nav a.active:hover,button.primary:hover,.button.primary:hover {background:var(--hero-fill);color:white}
+.logo {box-shadow:none;border-radius:13px}
+.brand {gap:12px}
+.brand b {font-weight:550}
+.nav-label {letter-spacing:.1em}
+nav a {background:var(--panel);border:1px solid var(--line);border-radius:13px;gap:10px}
+nav a.active .nav-icon {color:white;background:#ffffff20}
+.side-note {background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px}
+.topbar {background:var(--bg);border:0}
+.section-symbol {border-radius:14px;color:var(--accent);background:var(--accent-soft)}
+.top-actions .icon {background:var(--panel);border:1px solid var(--line);border-radius:12px}
+.panel,.card,dialog {border-radius:19px;border:1px solid var(--line);box-shadow:var(--shadow)}
+.panel h2 {letter-spacing:-.02em}
+button,.button,select,input:not([type=checkbox]):not([type=radio]),textarea {border-radius:12px}
+.badge,.chip {border-radius:99px}
+.resource-process {border-radius:14px;background:var(--surface2)}
+.group-count {letter-spacing:-.04em}
+.group-count small {letter-spacing:normal}
+input[data-group-toggle],input[data-imported-group] {
+  appearance:none;box-sizing:border-box;width:42px;height:26px;min-height:0;
+  flex:0 0 42px;margin:0;padding:0;border:1px solid var(--muted);border-radius:99px;
+  background:var(--surface2);cursor:pointer;position:relative;
+}
+input[data-group-toggle]::before,input[data-imported-group]::before {
+  content:"";position:absolute;left:3px;top:3px;width:18px;height:18px;
+  border-radius:50%;background:var(--muted);
+}
+input[data-group-toggle]:checked,input[data-imported-group]:checked {background:#6956df;border-color:#6956df}
+input[data-group-toggle]:checked::before,input[data-imported-group]:checked::before {left:19px;background:white}
+@media (forced-colors:active) {
+  input[data-group-toggle],input[data-imported-group] {appearance:auto}
+  input[data-group-toggle]::before,input[data-imported-group]::before {display:none}
+}
+body[data-dashboard=ready] .overview-metrics {
+  display:grid;grid-template-columns:1.55fr repeat(3,minmax(0,1fr));
+  grid-template-areas:"total rate cache latency" "total errors errors rules";gap:10px;
+}
+body[data-dashboard=ready] .overview-metrics .card {
+  border-radius:16px;min-height:0;padding:14px;background:var(--surface2);box-shadow:none;
+}
+.overview-metrics .card:nth-child(1) {grid-area:rate}
+.overview-metrics .card:nth-child(2) {grid-area:total}
+.overview-metrics .card:nth-child(3) {grid-area:cache}
+.overview-metrics .card:nth-child(4) {grid-area:latency}
+.overview-metrics .card:nth-child(5) {grid-area:errors}
+.overview-metrics .card:nth-child(6) {grid-area:rules}
+body[data-dashboard=ready] .overview-metrics .card:nth-child(2) {
+  background:var(--hero-fill);color:white;border-color:transparent;
+  padding:clamp(18px,2vw,30px);align-items:flex-start;
+}
+body[data-dashboard=ready] .overview-metrics .card:nth-child(2) .value {
+  color:white;font-size:clamp(30px,3.8vw,60px);line-height:1.06;font-variant-numeric:tabular-nums;
+  letter-spacing:-.045em;margin:12px 0;
+}
+.overview-metrics .card:nth-child(2) :is(.label,.sub,.metric-icon) {color:white}
+.overview-metrics .card:nth-child(2) .metric-icon {background:#ffffff20}
+body[data-dashboard=ready] .overview-metrics .label {font-size:12px}
+body[data-dashboard=ready] .overview-metrics .sub {font-size:11px}
+@media(min-width:1200px) and (min-height:720px) {
+  body[data-dashboard=ready] #content {grid-template-rows:auto auto auto minmax(min-content,1fr)}
+  body[data-dashboard=ready] .chart-panel .chart-canvas {flex:1 1 0;min-height:100px}
+  body[data-dashboard=ready] .resource-router .status-row {padding:6px 0}
+  body[data-dashboard=ready] .resource-process .status-row {padding:5px 0}
+}
+@media(min-width:1200px) and (min-height:720px) and (max-height:850px),
+      (min-width:1200px) and (max-width:1599px) and (min-height:720px) and (max-height:1000px) {
+  body[data-dashboard=ready] .overview-metrics {
+    grid-template-columns:repeat(6,minmax(0,1fr));
+    grid-template-areas:"total rate cache latency errors rules";
+  }
+  body[data-dashboard=ready] .overview-metrics .card {display:block;padding:10px 12px}
+  body[data-dashboard=ready] .overview-metrics .metric-icon {display:none}
+  body[data-dashboard=ready] .overview-metrics .card:nth-child(2) {padding:10px 12px}
+  body[data-dashboard=ready] .overview-metrics .card:nth-child(2) .value {font-size:30px;margin:6px 0}
+  body[data-dashboard=ready] .component p {min-height:0;margin:0 0 6px}
+  body[data-dashboard=ready] .component .actions {margin-bottom:0}
+  body[data-dashboard=ready] .topbar {min-height:0;padding:8px 0}
+}
+@media(min-width:1200px) and (min-height:720px) and (max-height:800px) {
+  body[data-dashboard=ready] .resource-router progress {display:block}
+  body[data-dashboard=ready] .resource-router .status-row {padding:2px 0;gap:0}
+  body[data-dashboard=ready] .resource-process .status-row {padding:2px 0}
+  body[data-dashboard=ready] .dashboard-grid {grid-template-columns:minmax(0,1.3fr) minmax(0,1fr)}
+  body[data-dashboard=ready] .overview-metrics .label,
+  body[data-dashboard=ready] .overview-metrics .sub {line-height:1.25}
+}
+@media(min-width:901px) {
+  .shell {display:grid;grid-template-columns:210px minmax(0,1fr);gap:20px;padding:0 22px}
+  #sidebar {position:sticky;inset:auto;top:0;width:100%;height:100dvh;padding:24px 0 16px;transform:none}
+  #sidebar>nav {flex:0 1 auto;padding-bottom:14px}
+  .side-note {margin-top:auto}
+  .workspace {margin:0;min-width:0}
+  .topbar {padding:20px 0 14px;min-height:80px}
+  main,body[data-dashboard=ready] main {padding:4px 0 24px}
+  #menu,#close-nav {display:none!important}
+  nav a {min-height:41px;margin:4px 0}
+}
+@media(max-width:1100px) {
+  body[data-dashboard=ready] .component-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+  body[data-dashboard=ready] .dashboard-grid {grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:900px) {
+  .shell {max-width:760px;padding:0 14px}
+  #sidebar {position:static;inset:auto;transform:none;width:auto;height:auto;overflow:visible;padding:14px 0 6px}
+  #sidebar .brand {padding:0 0 10px;width:max-content;font-size:18px;letter-spacing:-.03em}
+  #sidebar .brand b {display:inline;font-size:inherit}
+  #sidebar .brand small {margin-top:2px}
+  #sidebar .logo {width:39px;height:39px}
+  #sidebar .nav-label,#sidebar .side-note,#sidebar .nav-divider,#sidebar .nav-icon,
+  #menu,#close-nav {display:none!important}
+  #sidebar nav {display:flex;gap:6px;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;padding:2px 2px 5px}
+  #sidebar nav a {flex:none;min-height:38px;margin:0;padding:7px 12px;border-radius:99px}
+  .workspace {margin:0;min-width:0}
+  .topbar {background:transparent;padding:10px 0 14px;min-height:0;flex-wrap:wrap}
+  main,body[data-dashboard=ready] main {padding:0 0 24px}
+  .top-actions {flex-wrap:wrap}
+}
+@media(max-width:640px) {
+  .shell {padding:0 12px}
+  body[data-dashboard=ready] .overview-metrics {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    grid-template-areas:"total total" "rate cache" "latency errors" "rules rules";
+  }
+  body[data-dashboard=ready] .component-grid {grid-template-columns:minmax(0,1fr)}
+  .overview-metrics .metric-icon {display:none}
+  .overview-metrics .card:nth-child(2) .metric-icon {display:grid}
+  .topbar .section-title {min-width:0}
+}
+

@@ -62,7 +62,7 @@ function activityGeometry(data,minutes,width,height){
  const x=i=>pad+i*(right-pad)/Math.max(1,minutes-1),y=v=>bottom-(bottom-top)*v/max;
  const grid=[0,.5,1].map(v=>`<line x1="${pad}" y1="${y(max*v)}" x2="${right}" y2="${y(max*v)}" class="chart-grid"/><text x="${pad-9}" y="${y(max*v)+4}" text-anchor="end">${num(Math.round(max*v))}</text>`).join('');
  const ticks=[0,Math.floor((minutes-1)/2),minutes-1].map((i,k)=>`<text x="${x(i)}" y="${height-5}" text-anchor="${k===0?'start':k===2?'end':'middle'}">${new Date((begin+i)*60000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}</text>`).join('');
- const paths=[['total','#22d3ee'],['cache','#a78bfa'],['local','#34d399'],['errors','#fb7185']].map(([key,color])=>`<path d="${values.map((v,i)=>(i?'L':'M')+x(i).toFixed(1)+' '+y(v[key]||0).toFixed(1)).join(' ')}" stroke="${color}" fill="none" stroke-width="2" stroke-linejoin="round"/>`).join('');
+ const paths=[['total','var(--accent)'],['cache','var(--indigo,#a78bfa)'],['local','var(--green)'],['errors','var(--red)']].map(([key,color])=>`<path d="${values.map((v,i)=>(i?'L':'M')+x(i).toFixed(1)+' '+y(v[key]||0).toFixed(1)).join(' ')}" stroke="${color}" fill="none" stroke-width="2" stroke-linejoin="round"/>`).join('');
  return grid+ticks+paths;
 }
 function drawActivityChart(host){
@@ -187,10 +187,13 @@ async function journalPage(refresh=false){
  if(refresh&&(logPaused||document.activeElement?.closest('#journal-filters')))return;
  logRecording=data.logging;
  if(refresh){updateJournal(data);return}
- $('#content').innerHTML=`<section class="panel"><div class="panel-head"><div><h2>Журнал DNS-запросов</h2><p class="muted">Последние ${data.capacity} записей · в памяти · очищаются при перезапуске DNS</p></div><div class="actions">${ob(logPaused?'Продолжить просмотр':'Приостановить просмотр','pause-log')}${ob(data.logging?'Отключить запись':'Включить запись','toggle-log')}${ob('Очистить журнал','clear-log','','danger')}</div></div><form id="journal-filters" class="filters"><input name="q" aria-label="Поиск в журнале" placeholder="Домен, отправитель, IP или CNAME…" value="${esc(logSearch)}"><select name="path" aria-label="Способ обработки"><option value="">Все способы обработки</option>${Object.entries(pathNames).map(([k,v])=>`<option value="${k}" ${logPath===k?'selected':''}>${v}</option>`).join('')}</select><button>Найти</button></form><div id="journal-live"></div><p class="note">В схеме через штатный DNS роутера адрес отправителя может принадлежать самому роутеру. Это журнал запросов, дошедших до SmartDNS, а не полный список действий устройств.</p></section>`;
+ $('#content').innerHTML=`<section class="panel"><div class="panel-head"><div><h2>Журнал DNS-запросов</h2><p class="muted">Последние ${data.capacity} записей · в памяти · очищаются при перезапуске DNS</p></div><div class="actions">${ob('<span class="switch-track" aria-hidden="true"></span>Автообновление','pause-log',`role="switch" aria-checked="${!logPaused}"`)}${ob('<span class="switch-track" aria-hidden="true"></span>Запись','toggle-log',`role="switch" aria-checked="${!!data.logging}"`)}${ob('Очистить журнал','clear-log','','danger')}</div></div><form id="journal-filters" class="filters"><input name="q" aria-label="Поиск в журнале" placeholder="Домен, отправитель, IP или CNAME…" value="${esc(logSearch)}"><select name="path" aria-label="Способ обработки"><option value="">Все способы обработки</option>${Object.entries(pathNames).map(([k,v])=>`<option value="${k}" ${logPath===k?'selected':''}>${v}</option>`).join('')}</select><button>Найти</button></form><div id="journal-live"></div><p class="note">В схеме через штатный DNS роутера адрес отправителя может принадлежать самому роутеру. Это журнал запросов, дошедших до SmartDNS, а не полный список действий устройств.</p></section>`;
  updateJournal(data)
 }
-function updateJournal(data){const el=$('#journal-live');if(!el)return;el.innerHTML=`<div class="log-status"><span class="badge ${data.logging?'ok':'warn'}">${data.logging?'● Запись включена':'○ Запись отключена'}</span><span class="muted">${logPaused?'Просмотр приостановлен':'Обновление каждые 5 секунд'} · сохранено ${data.retained} · найдено ${data.filtered}</span></div>${table(['Время','Домен / тип / отправитель','Обработка','Ответ / код','Задержка','Действия'],queryRows(data.rows||[]))}<div class="pager"><span class="muted">${data.filtered?Math.min(logOffset+1,data.filtered):0}–${Math.min(logOffset+50,data.filtered)} из ${data.filtered}</span><div class="actions">${ob('←','log-prev','',logOffset?'':'disabled')}${ob('→','log-next','',logOffset+50<data.filtered?'':'disabled')}</div></div>`}
+function updateJournal(data){const el=$('#journal-live');if(!el)return;
+ const recording=document.querySelector('[data-observe="toggle-log"]');
+ if(recording)recording.setAttribute('aria-checked',String(!!data.logging));
+ el.innerHTML=`<div class="log-status"><span class="badge ${data.logging?'ok':'warn'}">${data.logging?'● Запись включена':'○ Запись отключена'}</span><span class="muted">${logPaused?'Просмотр приостановлен':'Обновление каждые 5 секунд'} · сохранено ${data.retained} · найдено ${data.filtered}</span></div>${table(['Время','Домен / тип / отправитель','Обработка','Ответ / код','Задержка','Действия'],queryRows(data.rows||[]))}<div class="pager"><span class="muted">${data.filtered?Math.min(logOffset+1,data.filtered):0}–${Math.min(logOffset+50,data.filtered)} из ${data.filtered}</span><div class="actions">${ob('←','log-prev','',logOffset?'':'disabled')}${ob('→','log-next','',logOffset+50<data.filtered?'':'disabled')}</div></div>`}
 function diagnosticStatistics(data){
  const paths=data.paths||{};
  const ranked=values=>Object.entries(values||{}).sort((a,b)=>b[1]-a[1]);
@@ -285,12 +288,17 @@ function groupState(group,changes){
  if(group.dns)return 'Настроен отдельный DNS';
  return status.dns_profile==='gateway'?'Общий DNS · Cloudflare Gateway':'Общий DNS';
 }
+function groupMark(id){
+ const brand=Object.hasOwn(aiGroupPresets,id) ? id.slice(3) : '';
+ const symbol=brand ? 'brand-'+brand : 'i-layers';
+ return `<span class="group-mark" data-brand="${brand}" aria-hidden="true"><svg width="20" height="20"><use href="#${symbol}"/></svg></span>`;
+}
 async function groupsPage(){
  const groups=cfg.groups||[],assignments=cfg.rule_groups||{},changes=await api('group-changes');
  if(page!=='groups')return;
  const presets=Object.entries(aiGroupPresets).map(([id,preset])=>{
   const exists=groups.some(g=>g.id===id);
-  return ob((exists?'Дополнить: ':'Добавить: ')+esc(preset.name),'preset-group','data-id="'+id+'"');
+  return ob(groupMark(id)+(exists?'Дополнить: ':'Добавить: ')+esc(preset.name),'preset-group','data-id="'+id+'"');
  }).join('');
  const summaries=new Map();
  for(const domain in assignments){
@@ -303,7 +311,7 @@ async function groupsPage(){
  const cards=groups.map(g=>{
   const state=groupState(g,changes),id=esc(g.id);
   const {count,preview}=summaries.get(g.id)||{count:0,preview:[]};
-  return `<section class="panel"><div class="panel-head"><h2>${esc(g.name)}</h2><input type="checkbox" data-group-toggle="${id}" aria-label="Включить группу ${esc(g.name)}" ${g.enabled?'checked':''}></div>
+  return `<section class="panel"><div class="panel-head"><h2 class="group-heading">${groupMark(g.id)}${esc(g.name)}</h2><input type="checkbox" data-group-toggle="${id}" aria-label="Включить группу ${esc(g.name)}" ${g.enabled?'checked':''}></div>
    ${groupCount(count)}
    <p${g.ai_dns?' data-ai-group="'+id+'" data-group-state="'+esc(state)+'"':''}>${esc(state)}</p>
    <details data-group-details="${id}"><summary>Подробности</summary>
@@ -325,7 +333,7 @@ document.addEventListener('toggle',event=>{
 const aiPhases={
  paused:'Приостановлен', unsupported:'Добавьте домены ChatGPT, Claude, Gemini или Grok',
  pending:'Ожидание проверки', checking:'Проверяем серверы', ready:'Сервер подобран',
- retry:'Проверим повторно', unavailable:'Подходящий сервер не найден'
+ retry:'Восстанавливается', unavailable:'Нет подтверждённого маршрута'
 };
 async function refreshAiGroups(){
  const nodes=[...document.querySelectorAll('[data-ai-group]')];
@@ -336,24 +344,33 @@ async function refreshAiGroups(){
   for(const node of nodes){
    if(!node.isConnected)continue;
    const state=statuses[node.dataset.aiGroup]||{};
-   const detail=[aiPhases[state.phase]||aiPhases.pending];
+   const recovering=state.phase==='unavailable' && state.incident_name && !state.search?.complete;
+   const browserCheck=state.phase==='ready' && state.probe?.services?.claude==='browser_check';
+   const detail=[browserCheck?'Регион подходит · Claude запрашивает проверку браузера':recovering?'Восстанавливается':aiPhases[state.phase]||aiPhases.pending];
    if(state.url)detail.push(state.name||state.url);
    if(state.active_transport)detail.push(dnsTransportNames[state.active_transport]||state.active_transport);
    if(state.checked)detail.push(date(state.checked));
    let text=node.dataset.groupState;
-   if(text==='Проверяем маршрут DNS-AI')text=state.active_url?'Работает через DNS-AI · '+state.active_url:detail[0];
+   if(text==='Проверяем маршрут DNS-AI'){
+    text=detail[0];
+    if(state.phase==='ready' && state.url && state.active_url===state.url)
+     text=(browserCheck?text:'Работает через DNS-AI')+' · '+state.url;
+   }
    else if(text==='Ожидает применения')text+=' · '+detail[0];
    if(state.claude_challenge_url && ['retry','unavailable'].includes(state.phase))text=detail[0]+' · Cloudflare запросил проверку для Claude';
    if(node.textContent!==text)node.textContent=text;
    node.title=state.active_url||state.url||'';
    const diagnostic=node.closest('section')?.querySelector('[data-ai-detail] div');
    if(diagnostic){
-    const reason={another_transport:'Другой транспорт того же поставщика',another_provider:'Замена поставщика',first_choice:'Первый подтверждённый адрес'};
-    const proof={confirmed:'подтверждён',blocked:'ограничен',unknown:'неопределён',cloudflare_challenge:'— требуется проверка Cloudflare',failed:'не подтверждён'};
+    const reason={another_transport:'Другой транспорт того же поставщика',another_provider:'Замена поставщика',first_choice:'Первый выбранный адрес'};
+    const proof={confirmed:'подтверждён',blocked:'ограничен',unknown:'неопределён',cloudflare_challenge:'— требуется проверка Cloudflare',browser_check:'— регион подходит, вход требует проверки браузера',failed:'не подтверждён'};
     const serviceNames={chatgpt:'ChatGPT',claude:'Claude',gemini:'Gemini',grok:'Grok'};
     const lines=[
      ['Подобранный адрес',state.url],
      ['Активный маршрут',state.active_url],
+     ['Резерв другого провайдера',state.standby_url && [state.standby_url,date(state.standby_checked)].join(' · ')],
+     ['Проверяем после клиентских ошибок',state.incident_name],
+     ['Поиск по каталогу',searchSummary(state.search)],
      ['Проверка Cloudflare для Claude',state.claude_challenge_url && ('Запрошена через '+state.claude_challenge_url)],
      ['Последнее переключение',state.switched&&[date(state.switched),reason[state.switch_reason]].filter(Boolean).join(' · ')],
      ['Геообход',Object.entries(state.probe?.services||{}).map(([k,v])=>serviceNames[k]+' '+(proof[v]||v)).join(' · ')],
@@ -366,6 +383,14 @@ async function refreshAiGroups(){
  }catch{
   for(const node of nodes)if(node.isConnected)node.textContent=node.dataset.groupState+' · диагностика недоступна';
  }
+}
+function searchSummary(search){
+ if(!search)return '';
+ if(!search.total)return 'Для выбранного транспорта в каталоге нет адресов';
+ const counts=[['region','ограничение региона'],['timeout','тайм-аут'],['unknown','результат неопределён'],['failed','другой отказ']];
+ const checked=counts.reduce((sum,[key])=>sum+search[key],0);
+ const results=counts.filter(([key])=>search[key]).map(([key,label])=>label+' — '+search[key]);
+ return [search.complete?'Каталог перебран':'Идёт поиск',`проверено адресов ${checked} из ${search.total}`,...results].join(' · ');
 }
 function hostsModeForm(){
  return `<section class="panel"><h2>Обработка доменов</h2>

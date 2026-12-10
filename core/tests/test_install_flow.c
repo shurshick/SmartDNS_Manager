@@ -221,16 +221,59 @@ int main(void) {
   struct routes found;
   profile_config="dns-proxy\n    " DOT_ROUTE " sni " SDM_PRIORITY_NAME
       " spki AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n!\n";
-  assert(!routes(&i.m,pin,&found) && found.ours && !found.occupied && !found.other);
+  assert(!routes(&i.m,pin,&found) && found.ours && !found.occupied);
   assert(!set_route(&i.m,pin,true));
   profile_config="dns-proxy\n    " DOT_ROUTE " sni other.example spki foreign\n!\n";
   assert(!routes(&i.m,pin,&found) && !found.ours && found.occupied);
+  assert(m_priority_preflight(&i.m));
   assert(set_route(&i.m,pin,true) && !set_route(&i.m,pin,false));
   profile_config="dns-proxy\n    tls upstream 1.1.1.1 853 sni one.one.one.one\n!\n";
-  assert(m_priority_preflight(&i.m) && set_route(&i.m,pin,true));
+  assert(!m_priority_preflight(&i.m));
+  profile_config="dns-proxy\n    https upstream https://resolver.example/dns-query dnsm\n"
+      "    tls upstream 1.1.1.1 853 sni one.one.one.one\n    " DOT_ROUTE " sni " SDM_PRIORITY_NAME
+      " spki AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n!\n";
+  assert(!set_route(&i.m,pin,true)); /* keep our working route alongside both user servers */
   profile_config="dns-proxy\n    filter engine public\n!\n";
   assert(!m_priority_preflight(&i.m));
   profile_config=NULL;
+  json_object_put(i.owner);
+  i.owner=json_object_new_object();
+  m_text(i.owner,"product","SmartDNS Manager");
+  m_text(i.owner,"layout","c11-clean-v1");
+  m_text(i.owner,"platform","keenetic");
+  m_text(i.owner,"target","192.0.2.1:5354");
+  m_flag(i.owner,"registration_only",true);
+  assert(set_priority_choice(&i,true)<0); /* incomplete installation */
+  FILE *reserves=tmpfile();
+  assert(reserves);
+  fputs("dns_server = 192.0.2.1:5354 .\n"
+        "dns_server = 192.0.2.1 .\n"
+        "dns_server = 127.0.0.1:53 .\n"
+        "dns_server = ::1 .\n"
+        "dns_server = 127.0.0.1:40100 . # " SDM_PRIORITY_ENDPOINT "@" SDM_PRIORITY_NAME "\n"
+        "dns_server = 192.0.2.3:53 internal.test\n",reserves);
+  rewind(reserves);
+  unsigned before=queries;
+  assert(!probe_reserve_table(&i,reserves) && before==queries);
+  fputs("dns_server = 192.0.2.4:53 .\n",reserves);
+  rewind(reserves);
+  transports=3;
+  assert(probe_reserve_table(&i,reserves) && queries>before);
+  fclose(reserves);
+  m_flag(i.owner,"committed",true);
+  assert(auto_priority_eligible(&i));
+  snprintf(i.owner_path,sizeof(i.owner_path),"/tmp/sdm-choice-XXXXXX");
+  int fd=mkstemp(i.owner_path);
+  assert(fd>=0);
+  close(fd);
+  assert(!set_priority_choice(&i,false));
+  json_object_put(i.owner);
+  i.owner=m_json_file(i.owner_path);
+  assert(m_get(i.owner,"priority") && !m_bool(i.owner,"priority"));
+  assert(!auto_priority_eligible(&i) && !set_priority_choice(&i,false));
+  m_flag(i.owner,"home_profile",true);
+  assert(set_priority_choice(&i,true)<0);
+  unlink(i.owner_path);
   json_object_put(i.owner);
   puts("Installer recovery preserves DNS settings, verifies failed-install recovery and skips probes on uninstall.");
   return 0;

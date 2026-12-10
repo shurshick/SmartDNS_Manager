@@ -118,6 +118,19 @@ int main(void) {
     assert(cache_get(&cache, query, negative_question.end, answer, &cached_size, 105) == 1);
     assert(dns_u32(answer + negative_question.end + 6) == 185);
     assert(!cache_get(&cache, query, negative_question.end, answer, &cached_size, 290));
+    uint8_t short_negative[sizeof(negative_aaaa)];
+    memcpy(short_negative,negative_aaaa,sizeof(short_negative));
+    dns_put32(short_negative+sizeof(short_negative)-4,10);
+    assert(cache_store(&cache,query,negative_question.end,short_negative,sizeof(short_negative),300,86400)==1);
+    assert(cache_get(&cache,query,negative_question.end,answer,&cached_size,309)==1);
+    assert(dns_u32(answer+negative_question.end+6)==1);
+    assert(!cache_get(&cache,query,negative_question.end,answer,&cached_size,310));
+    /* A positive answer to a SOA query uses the record TTL. */
+    dns_put16(short_negative+6,1);
+    dns_put16(short_negative+8,0);
+    dns_put16(short_negative+negative_question.end-4,6);
+    uint32_t soa_ttl=0;
+    assert(!dns_age(short_negative,sizeof(short_negative),0,&soa_ttl) && soa_ttl==190);
     assert(dns_validate(negative_aaaa, sizeof(negative_aaaa) - 1) == -1);
     cache_free(&cache);
     assert(hosts_load("builtin", &table, error, sizeof(error)) == 0);

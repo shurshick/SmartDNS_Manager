@@ -11,7 +11,7 @@ if [ "$mode" = install ] && [ "$PLATFORM" = keenetic ] && [ -t 0 ]; then
   explicit=0
   for arg do case "$arg" in --priority|--home-profile) explicit=1;; esac; done
   if [ "$explicit" = 0 ]; then
-    printf '%s\n' 'Приоритет SmartDNS направляет системные DNS-запросы Keenetic через локальный DoT.' 'При отказе роутер возвращается к штатному DNS.'
+    printf '%s\n' 'Приоритет SmartDNS добавляет локальный DoT в системный профиль Keenetic. Другие DoH/DoT сохраняются и тоже могут получать запросы.' 'При отказе роутер возвращается к штатному DNS.'
     printf 'Включить приоритет SmartDNS? [y/N]: '
     IFS= read -r choice || exit 1
     case "$choice" in y|Y|yes|да|Да) set -- "$@" --priority;; n|N|no|нет|Нет|'') :;; *) echo 'Неверный выбор' >&2; exit 2;; esac

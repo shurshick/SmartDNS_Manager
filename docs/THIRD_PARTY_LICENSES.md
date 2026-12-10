@@ -4,6 +4,7 @@
 
 | Компонент | Версия | Лицензия и источник |
 |---|---|---|
+| LobeHub Icons (значки четырёх групп ИИ) | 1.107.0 | MIT, https://github.com/lobehub/lobe-icons |
 | OpenSSL | 3.5.9 | Apache-2.0, https://github.com/openssl/openssl/tree/openssl-3.5.9 |
 | ngtcp2 | 1.26.0 | MIT, https://github.com/ngtcp2/ngtcp2/tree/v1.26.0 |
 | nghttp3 | 1.19.0 | MIT, https://github.com/ngtcp2/nghttp3/tree/v1.19.0 |

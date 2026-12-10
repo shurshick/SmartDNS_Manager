@@ -557,7 +557,7 @@ int manager_main(int argc, char **argv) {
       !strcmp(mode, "verify-update-package"))
     return m_update_main(argc, argv);
   if (!strcmp(mode, "install") || !strcmp(mode, "uninstall") ||
-      !strcmp(mode, "update") || !strcmp(mode, "home-clients"))
+      !strcmp(mode, "update") || !strcmp(mode, "home-clients") || !strcmp(mode,"priority-setting"))
     return m_install_main(argc, argv);
   struct manager *m = calloc(1, sizeof(*m));
   if (!m)

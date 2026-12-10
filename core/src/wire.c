@@ -99,15 +99,17 @@ static int walk_packet(const uint8_t *packet,size_t length,uint8_t *mutable,uint
         if (pos + 10 + size > length) return -1;
         if (type != 41) {
             uint32_t value = dns_u32(packet + pos + 4);
-            if (i < answers && value < minimum) minimum = value;
-            if (mutable) dns_put32(mutable + pos + 4, value > age ? value - age : 0);
             if (i < answers && type == 6) {
                 size_t soa = pos + 10;
                 if (dns_name(packet, length, &soa, NULL) ||
                     dns_name(packet, length, &soa, NULL) || soa + 20 != pos + 10 + size) return -1;
                 uint32_t negative = dns_u32(packet + soa + 16);
-                if (negative < minimum) minimum = negative;
+                /* An authority SOA bounds a negative answer. Age that TTL
+                 * on the wire as well, so downstream caches cannot restart it. */
+                if (i >= dns_u16(packet+6) && negative < value) value = negative;
             }
+            if (i < answers && value < minimum) minimum = value;
+            if (mutable) dns_put32(mutable + pos + 4, value > age ? value - age : 0);
         }
         pos += 10 + size;
     }

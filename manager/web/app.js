@@ -29,7 +29,19 @@ const titles={home:'Обзор',sources:'Источники',records:'DNS-зап
 Object.assign(titles,{groups:'Группы правил',logs:'Журнал DNS-запросов',dns:'DNS-серверы'});
 Object.assign(subtitles,{groups:'Правила по назначению, общие переключатели и явное применение.',logs:'Реальные ответы и способы обработки, без записи на флешку.'});
 Object.assign(sectionIcons,{groups:'layers',logs:'list'});
-async function load(){page=location.hash.slice(1)||'home';if(page==='updates')page='settings';if(page==='statistics')page='diagnostics';if(!titles[page])page='home';$('#title').textContent=titles[page];$('#subtitle').textContent=subtitles[page];$('#home-uptime').hidden=true;$('#section-icon use').setAttribute('href','#i-'+sectionIcons[page]);setNav(false);document.querySelectorAll('nav a').forEach(a=>(a.classList.toggle('active',a.hash==='#'+page),a.setAttribute('aria-current',a.hash==='#'+page?'page':'false')));const requested=page;try{const values=await Promise.all([api('config'),api(['sources','diagnostics'].includes(requested)?'status':'status?summary=1')]);if(page!==requested)return;[cfg,status]=values;$('#connection').className='badge '+(status.dns_ok?'ok':'error');$('#connection').textContent=status.dns_ok?'● DNS работает':'● DNS требует проверки';updateHeader();await render()}catch(e){notice(e.message,true)}}
+async function load(){page=location.hash.slice(1)||'home';if(page==='updates')page='settings';if(page==='statistics')page='diagnostics';if(!titles[page])page='home';$('#title').textContent=titles[page];$('#subtitle').textContent=subtitles[page];$('#home-uptime').hidden=true;$('#section-icon use').setAttribute('href','#i-'+sectionIcons[page]);setNav(false);document.querySelectorAll('nav a').forEach(a=>(a.classList.toggle('active',a.hash==='#'+page),a.setAttribute('aria-current',a.hash==='#'+page?'page':'false')));const requested=page;try{const values=await Promise.all([api('config'),api(['sources','diagnostics'].includes(requested)?'status':'status?summary=1')]);if(page!==requested)return;[cfg,status]=values;$('#connection').className='badge '+(status.dns_ok?'ok':'error');$('#connection').textContent=status.dns_ok?'● DNS работает':'● DNS требует проверки';updateHeader();await render();if(page===requested)animateSection(requested)}catch(e){notice(e.message,true)}}
+let lastAnimatedSection;
+function animateSection(section){
+ if(section===lastAnimatedSection)return;
+ lastAnimatedSection=section;
+ if(matchMedia('(prefers-reduced-motion: reduce)').matches || !getComputedStyle(document.documentElement).getPropertyValue('--violet-enter').trim())return;
+ const cards=document.querySelectorAll('#content .panel, #content .overview-metrics .card');
+ for(const [index,card] of Array.from(cards).entries()){
+  if(index>=16)break;
+  card.animate([{opacity:0,transform:'translateY(8px)'},{opacity:1,transform:'none'}],
+   {duration:260,delay:Math.min(index,7)*32,easing:'ease-out',fill:'backwards'});
+ }
+}
 async function render(){const fn={home,sources,records,dns:dnsPage,diagnostics,settings,groups:groupsPage,logs:journalPage}[page];try{await fn()}catch(e){notice(e.message,true)}}
 async function home(){await dashboard()}
 function applyButton(){return btn('Применить изменения','apply-rules','primary')}
@@ -190,6 +202,28 @@ async function settings(){
  $('#content').innerHTML=`${managerUpdatePanel()}<section class="panel"><h2>Резервные копии</h2><div class="actions">${btn('Создать копию','backup','primary')}${link('Экспорт архива','archive')}${link('Экспорт настроек','config')}${link('Экспорт HOSTS','hosts')}</div>${table(['Копия','Размер','Действия'],backups.map(b=>`<tr><td>${date(b.time)}</td><td>${Math.round(b.size/1024)} КБ</td><td><div class="actions">${btn('Восстановить','restore:'+b.id,'small')}${link('JSON','backup',b.id)}</div></td></tr>`).join(''))}<form id="restore-form"><label>Восстановить snapshot.json или экспорт настроек<input type="file" name="file" accept=".json" required></label><button>Проверить файл и восстановить</button></form><p class="muted">Архив содержит snapshot.json. Для восстановления сначала извлеките его.</p></section><details class="panel"><summary>Дополнительно</summary><section class="panel"><h2>Обслуживание</h2><div class="actions">${btn('Использовать встроенный DNS-список','builtin')}${btn('Сбросить настройки менеджера','reset','danger')}</div><p class="muted">Встроенный снимок становится отдельным локальным источником. Ручные правила и исключения сохраняются. Сброс не меняет настройки DNS роутера.</p><p class="muted">Адрес панели: ${esc(cfg.listen)}. Чтобы сменить порт, измените listen в экспортированном config.json, импортируйте его и перезапустите менеджер.</p></section>${managerRemovalPanel()}</details>`;
  $('#content').insertAdjacentHTML('afterbegin',`<section class="panel"><h2>Доступ к панели</h2>${toggle('reverse_proxy','Разрешить доступ через обратный прокси',cfg.reverse_proxy===true)}<p class="muted">Для доступа по внешнему адресу настройте HTTPS и авторизацию на прокси. У панели собственного пароля нет.</p></section>`);
  refreshManagerUpdater();
+ if(status.platform==='Keenetic / Netcraze'){
+  const section=document.createElement('section');
+  section.className='panel';
+  $('#content').prepend(section);
+  section.innerHTML='<h2>Системный DNS роутера</h2>';
+  try{
+   const mode=await api('dns-priority');
+   section.insertAdjacentHTML('beforeend',toggle('dns_priority','Включить режим «Приоритет SmartDNS»',mode.enabled));
+   const hint=document.createElement('p');
+   hint.className='muted';
+   if(mode.enabled && mode.dot_priority==='fallback'){
+    hint.textContent='Сейчас используется штатный DNS. После восстановления движка локальный DoT снова станет доступен.';
+   }else if(mode.enabled && mode.dot_priority==='mixed'){
+    hint.textContent='Локальный DoT работает вместе с другими DNS. Keenetic может отправлять им запросы в обход правил SmartDNS.';
+   }else{
+    hint.textContent='Режим добавляет локальный DoT. Если в системном профиле есть другие DoH или DoT, Keenetic может использовать и их.';
+   }
+   section.append(hint);
+  }catch(err){
+   const hint=document.createElement('p');hint.textContent=err.message;section.append(hint);
+  }
+ }
 }
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b)return;const [a,...parts]=b.dataset.action.split(':');const id=decodeURIComponent(parts.join(':'));try{
  if(a==='edit-profile')return editProfile();
@@ -208,6 +242,19 @@ document.addEventListener('click',e=>{
 });
 document.addEventListener('change',async e=>{
  if(e.target.matches('[data-record-enabled],[data-record-group]'))return setRecordOption(e.target);
+ if(page==='settings'&&e.target.matches('input[name=dns_priority]')){
+  const control=e.target, enabled=control.checked;
+  if(!confirm(enabled?'Включить локальный DoT для системного DNS роутера? Менеджер проверит компонент DNS-over-TLS и рабочий резерв.':'Вернуть обычную регистрацию SmartDNS в системном DNS роутера?')){
+   control.checked=!enabled;return;
+  }
+  control.disabled=true;
+  try{
+   await busy(()=>api('dns-priority',{method:'PUT',body:JSON.stringify({enabled})}));
+   notice(enabled?'Приоритет SmartDNS включён.':'Включён обычный режим DNS.');
+  }catch{control.checked=!enabled}
+  finally{if(page==='settings')await load()}
+  return;
+ }
  if(page==='settings'&&e.target.matches('input[name=reverse_proxy]')){
   const control=e.target,enabled=control.checked;
   const warning=enabled
@@ -269,8 +316,7 @@ document.addEventListener('submit',async e=>{const f=e.target;if(f.method==='dia
  assignRecordGroup(next,domain,v.group);f.inert=true;try{await save(next)}finally{f.inert=false}$('#modal').close();return await render()}if(f.getAttribute('id')==='provider-form'){cfg.selected[f.dataset.domain]=v.provider;delete cfg.pinned[f.dataset.domain];delete cfg.manual[f.dataset.domain];await save();$('#modal').close();return await render()}if(f.getAttribute('id')==='pin-form'){if(v.ip)cfg.pinned[f.dataset.domain]=v.ip;else delete cfg.pinned[f.dataset.domain];await save();$('#modal').close();return await render()}if(f.getAttribute('id')==='filters'){query=v.q;sourceFilter=v.source;stateFilter=v.state;groupFilter=v.group;offset=0;return await records()}if(f.getAttribute('id')==='update-form'){for(const k of ['auto_update','auto_apply','guard_changes'])cfg[k]=!!v[k];cfg.interval_minutes=Number(v.interval_minutes);delete cfg.interval_hours;cfg.keep_backups=Number(v.keep_backups);await save();return await load()}if(f.getAttribute('id')==='settings-form'){cfg.check_ips=!!v.check_ips;cfg.allow_special=!!v.allow_special;cfg.auto_select_ip=!!v.auto_select;cfg.diagnostic_retries=Number(v.retries);cfg.diagnostic_interval_seconds=Number(v.interval);cfg.sources.forEach(s=>{if(s.id===v.primary)s.priority=0;else if(s.priority===0)s.priority=10});return await save()}if(f.getAttribute('id')==='dns-profile-form'){if(v.mode==='gateway'&&v.allow_fallback&&!confirm('Разрешить DNS в обход фильтрации Gateway при его отказе?'))return;await busy(()=>api('dns-profile',{method:'PUT',body:JSON.stringify({mode:v.mode,server_selection:v.server_selection,endpoint:v.endpoint.trim(),local:!!v.local,allow_fallback:!!v.allow_fallback,upstreams:v.upstreams.split(/\s+/).filter(Boolean),fallbacks:v.fallbacks.split(/\s+/).filter(Boolean)})}));$('#modal').close();notice('Профиль применён, DNS проверен.');return await load()}if(f.getAttribute('id')==='upstream-form'){const output=$('#engine-output');output.textContent='Проверяем…';try{output.textContent=await act('engine',{command:'test',argument:v.url})}catch(err){output.textContent=err.message}return}if(f.getAttribute('id')==='diagnostic-form'){const r=await act('diagnose',{domain:v.domain,public:v.public});showDiagnostic(r);return}if(f.getAttribute('id')==='restore-form'){const file=f.elements.file.files[0];if(file.size>20*1024*1024)throw Error('Файл больше 20 МиБ');const data=JSON.parse(await file.text());if(!confirm('Восстановить данные выбранного файла?'))return;if(data.schema){cfg=data;await save()}else await act('restore-upload',{snapshot:data});notice('Данные восстановлены.');return await load()}}catch(e){notice(e.message,true)}});
 function setNav(open){document.body.classList.toggle('nav-open',open);$('#menu').setAttribute('aria-expanded',String(open));$('#nav-backdrop').hidden=!open}
 $('#menu').addEventListener('click',()=>setNav(true));$('#close-nav').addEventListener('click',()=>setNav(false));$('#nav-backdrop').addEventListener('click',()=>setNav(false));document.addEventListener('keydown',e=>{if(e.key==='Escape')setNav(false)});
-try{document.documentElement.dataset.theme=localStorage.getItem('smartdns-theme')||'dark'}catch{}
-$('#theme').addEventListener('click',()=>{const t=document.documentElement.dataset.theme==='dark'?'light':'dark';document.documentElement.dataset.theme=t;try{localStorage.setItem('smartdns-theme',t)}catch{}});$('#refresh').addEventListener('click',()=>load());
+$('#refresh').addEventListener('click',()=>load());
 window.addEventListener('hashchange',load);load();
 let statusPolling=false;
 setInterval(async()=>{if(document.hidden||statusPolling||working||$('#modal').open)return;statusPolling=true;try{const requested=page, latest=await api('status?summary=1');if(requested!==page||!status)return;status={...status,...latest,state:{...status.state,...latest.state}};$('#connection').className='badge '+(status.dns_ok?'ok':'error');$('#connection').textContent=status.dns_ok?'● DNS работает':'● DNS требует проверки'}catch{$('#connection').textContent='Нет связи с менеджером'}finally{statusPolling=false}},30000);

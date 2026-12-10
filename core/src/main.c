@@ -371,7 +371,7 @@ static void record_health(struct upstream_health *target,const struct upstream_h
     if (sample->failed) { target->failures++; target->last_failure=sample->last_failure; }
     else target->last_success=sample->last_success;
 }
-enum { GROUP_DEFERRED = -2, GROUP_CLIENT_TIMEOUT_MS = 4000, AI_RECOVERY_CLIENT_MS = 750 };
+enum { GROUP_DEFERRED = -2, GROUP_CLIENT_TIMEOUT_MS = 4000 };
 
 static const char *exchange_error(int result,const uint8_t *answer) {
     if (result==UPSTREAM_DNS_ERROR) return (dns_u16(answer+2)&15)==5 ? "REFUSED" : "SERVFAIL";
@@ -540,6 +540,23 @@ static int profile_exchange(struct configuration *c,uint8_t *query,size_t size,u
     size_t slot=0;
     pthread_mutex_lock(&health_lock);
     bool recovering=root->retry_after!=0;
+    size_t order[]={0,1,2};
+    if (!recovering && !c->gateway_mode && c->fallback_count) {
+        size_t silent=0;
+        while (silent<root->upstream_count && root->upstreams[silent].health.timed_out) silent++;
+        if (silent==root->upstream_count) {
+            time_t now=time(NULL);
+            for (size_t j=0;j<root->fallback_count;j++) {
+                const struct upstream_health *h=&root->fallbacks[j].health;
+                double age=difftime(now,h->last_success);
+                if (!h->failed && h->last_success && age>=0 && age<=60) {
+                    order[1]=2;
+                    order[2]=1;
+                    break;
+                }
+            }
+        }
+    }
     if (recovering) {
         if (root->recovery_inflight || dns_now_ms()<root->retry_after) {
             pthread_mutex_unlock(&health_lock);
@@ -552,7 +569,8 @@ static int profile_exchange(struct configuration *c,uint8_t *query,size_t size,u
     pthread_mutex_unlock(&health_lock);
 
     int result=-1;
-    for (size_t i=0;i<3;i++) {
+    for (size_t position=0;position<3;position++) {
+        size_t i=order[position];
         if (recovering && slot>=pools[i].count) {
             slot-=pools[i].count;
             continue;
@@ -619,7 +637,7 @@ static int resolve(struct configuration *c, struct host_table *hosts,
                    uint8_t *query, size_t size, uint8_t *answer, size_t capacity, size_t *length,
                    uint64_t started,uint64_t *resume_at,bool trace) {
     const char *rule, *excluded;
-    c->request_deadline=dns_now_ms()+8000;
+    c->request_deadline=dns_now_ms()+DNS_REQUEST_TIMEOUT_MS;
     if (c->attempts) json_object_put(c->attempts);
     c->attempts=trace ? json_object_new_array() : NULL;
     struct configuration *shared=shared_config(c);

@@ -1176,48 +1176,65 @@ static int priority_identity(struct installation *i) {
   m_text(i->owner,"priority_pin",pin);
   return 0;
 }
-static int priority_convert(struct installation *i) {
-  if (m_bool(i->owner,"priority")) return priority_start(i);
-  if (!m_bool(i->owner,"registration_only")) return m_error(&i->m,"Для перехода требуется установка с сохранённым штатным DNS");
-  if (priority_prepare(i) || priority_identity(i)) return -1;
-  if (m_bool(i->owner,"home_profile")) {
-    if (home_route(i,false)) return -1;
-  } else {
-    int present=registration_present(i);
-    if (present<0 || (present && route_dns(i,false))) return -1;
+static bool priority_ready(void) {
+  for (unsigned attempt=0;attempt<30;attempt++) {
+    J *status=json_object_new_object();
+    if (!status) return false;
+    m_priority_status(status);
+    const char *route=m_str(status,"dot_priority");
+    bool active=!strcmp(route,"active") || !strcmp(route,"mixed");
+    json_object_put(status);
+    if (active) return true;
+    sleep(1);
   }
-  m_flag(i->owner,"priority",true);
+  return false;
+}
+static int finish_home_conversion(struct installation *i) {
+  if (home_route(i,false)) return -1;
   m_flag(i->owner,"home_profile",false);
   m_flag(i->owner,"registration_only",false);
-  if (m_json_save(i->owner_path,i->owner)) return -1;
-  return priority_start(i);
+  json_object_object_del(i->owner,"priority_home_detach_pending");
+  return m_json_save(i->owner_path,i->owner);
 }
 /* Journal ownership before changing routing. Save the plain registration
  * change before the watchdog creates its runtime-only DoT entry. */
 static int undo_auto_priority(struct installation *i) {
-  if (register_plain(i,true) || priority_remove(i)) return -1;
+  if ((!m_bool(i->owner,"home_profile") && register_plain(i,true)) || priority_remove(i)) return -1;
   json_object_object_del(i->owner,"auto_priority_pending");
-  json_object_object_del(i->owner,"priority");
+  if (m_bool(i->owner,"priority_restore_off")) m_flag(i->owner,"priority",false);
+  else json_object_object_del(i->owner,"priority");
+  json_object_object_del(i->owner,"priority_restore_off");
   json_object_object_del(i->owner,"priority_pin");
   m_flag(i->owner,"registration_only",true);
   return m_json_save(i->owner_path,i->owner);
 }
-static bool independent_dns(struct installation *i) {
-  FILE *f=fopen("/var/ndnproxymain.conf","r");
-  if (!f) return false;
-  char line[512],address[160],domain[256];
+static bool probe_reserve_table(struct installation *i, FILE *f) {
+  char line[512],address[160],domain[256],label[128];
+  struct ifaddrs *interfaces=NULL;
+  getifaddrs(&interfaces);
+  J *system=m_recovery_endpoints(m_str(i->owner,"target"),interfaces);
+  if (interfaces) freeifaddrs(interfaces);
   bool ok=false;
   uint64_t deadline=dns_now_ms()+10000;
   while (!ok && dns_now_ms()<deadline && fgets(line,sizeof(line),f)) {
-    if (sscanf(line,"dns_server = %159s %255s",address,domain)!=2 ||
-        strcmp(domain,".") || !strcmp(address,m_str(i->owner,"target"))) continue;
+    int fields=sscanf(line," dns_server = %159s %255s # %127s",address,domain,label);
+    if (fields<2 || strcmp(domain,".") || !strcmp(address,m_str(i->owner,"target")) ||
+        !strcmp(address,SDM_PRIORITY_ENDPOINT) ||
+        (fields==3 && !strcmp(label,SDM_PRIORITY_ENDPOINT "@" SDM_PRIORITY_NAME))) continue;
     char endpoint[192];
     const char *colon=strchr(address,':');
     if (!colon) snprintf(endpoint,sizeof(endpoint),"%s:53",address);
     else if (*address!='[' && strchr(colon+1,':')) snprintf(endpoint,sizeof(endpoint),"[%s]:53",address);
     else snprintf(endpoint,sizeof(endpoint),"%s",address);
-    ok=!plain_probe(endpoint);
+    if (!m_contains(system,endpoint)) ok=!plain_probe(endpoint);
   }
+  json_object_put(system);
+  return ok;
+}
+static bool independent_dns(struct installation *i) {
+  FILE *f=fopen("/var/ndnproxymain.conf","r");
+  if (!f) return false;
+  bool ok=probe_reserve_table(i,f);
   fclose(f);
   return ok;
 }
@@ -1225,46 +1242,72 @@ static bool auto_priority_eligible(struct installation *i) {
   return i->keenetic && !m_get(i->owner,"priority") &&
          m_bool(i->owner,"registration_only") && !m_bool(i->owner,"home_profile");
 }
-static int auto_priority(struct installation *i) {
+static int enable_priority(struct installation *i, bool requested) {
   const char *reason=NULL;
+  bool home=m_bool(i->owner,"home_profile");
   for (unsigned attempt=0;attempt<2;attempt++) {
     if (attempt) sleep(2);
     if (priority_prepare(i)) reason=i->m.error;
-    else if (registration_present(i)!=1) reason="нет действующей регистрации SmartDNS";
+    else if (!home && registration_present(i)!=1) reason="нет действующей регистрации SmartDNS";
     else if (!independent_dns(i)) reason="не подтверждён независимый резервный DNS";
     else { reason=NULL; break; }
   }
   if (!reason && priority_identity(i)) reason=i->m.error;
   if (reason) {
+    if (requested) {
+      if (reason != i->m.error) m_error(&i->m,"%s",reason);
+      return -1;
+    }
     syslog(LOG_NOTICE,"Приоритет SmartDNS пропущен: %s",reason);
     fprintf(stderr,"Приоритет SmartDNS пропущен: %s. Сохранён прежний DNS.\n",
             reason);
     return 0;
   }
+  if (m_get(i->owner,"priority")) m_flag(i->owner,"priority_restore_off",true);
   m_flag(i->owner,"priority",true);
   m_flag(i->owner,"auto_priority_pending",true);
   if (m_json_save(i->owner_path,i->owner)) return -1;
-  if (!register_plain(i,false) && !priority_start(i)) {
-    for (unsigned attempt=0;attempt<30;attempt++) {
-      J *status=json_object_new_object();
-      m_priority_status(status);
-      bool active=!strcmp(m_str(status,"dot_priority"),"active");
-      json_object_put(status);
-      if (active) {
-        m_flag(i->owner,"registration_only",false);
-        json_object_object_del(i->owner,"auto_priority_pending");
-        if (!m_json_save(i->owner_path,i->owner)) {
-          puts("Приоритет SmartDNS включён через локальный DoT.");
-          return 0;
-        }
-        break;
+  if ((home || !register_plain(i,false)) && !priority_start(i) && priority_ready()) {
+    J *finished=m_copy(i->owner);
+    if (finished) {
+      if (home) m_flag(finished,"priority_home_detach_pending",true);
+      else m_flag(finished,"registration_only",false);
+      json_object_object_del(finished,"auto_priority_pending");
+      json_object_object_del(finished,"priority_restore_off");
+      int commit=m_json_save(i->owner_path,finished);
+      if (!commit) {
+        json_object_put(i->owner);
+        i->owner=finished;
+        if (home && finish_home_conversion(i)) return -1;
+        puts("Приоритет SmartDNS включён через локальный DoT.");
+        return 0;
       }
-      sleep(1);
+      json_object_put(finished);
     }
   }
   if (undo_auto_priority(i)) return m_error(&i->m,"Не завершено восстановление DNS после перехода на DoT");
+  if (requested) return m_error(&i->m,"Локальный DoT не подтверждён. Восстановлен обычный DNS.");
   fputs("Локальный DoT не подтверждён. Сохранён прежний DNS.\n",stderr);
   return 0;
+}
+static int set_priority_choice(struct installation *i, bool enabled) {
+  if (!owner_valid(i) || !m_bool(i->owner,"committed"))
+    return m_error(&i->m,"Не найдена завершённая установка SmartDNS Manager");
+  if (m_bool(i->owner,"auto_priority_pending") && undo_auto_priority(i)) return -1;
+  if (m_bool(i->owner,"home_profile") ||
+      (!m_bool(i->owner,"priority") && !m_bool(i->owner,"registration_only")))
+    return m_error(&i->m,"Для переключения нужен обычный системный профиль с сохранённым штатным DNS");
+  if (enabled == m_bool(i->owner,"priority")) {
+    if (m_get(i->owner,"priority")) return 0;
+    m_flag(i->owner,"priority",false);
+    return m_json_save(i->owner_path,i->owner);
+  }
+  if (enabled) return enable_priority(i,true);
+  /* Restore the plain registration before removing the managed DoT. */
+  m_flag(i->owner,"priority_restore_off",true);
+  m_flag(i->owner,"auto_priority_pending",true);
+  if (m_json_save(i->owner_path,i->owner)) return -1;
+  return undo_auto_priority(i);
 }
 int m_install_main(int argc, char **argv) {
   struct installation *i = calloc(1, sizeof(*i));
@@ -1276,9 +1319,14 @@ int m_install_main(int argc, char **argv) {
   bool sync_clients = argc > 1 && !strcmp(argv[1],"home-clients");
   bool updating = argc > 1 && !strcmp(argv[1], "update");
   i->keenetic = access("/etc/openwrt_release", F_OK) != 0;
+  bool setting = argc > 1 && !strcmp(argv[1],"priority-setting");
+  if (setting && (!i->keenetic || argc!=3 || (strcmp(argv[2],"on") && strcmp(argv[2],"off")))) {
+    free(i);
+    return 2;
+  }
   const char *lan = "", *platform = "";
   snprintf(i->package, sizeof(i->package), ".");
-  for (int n = 2; n < argc; n++) {
+  for (int n = setting ? argc : 2; n < argc; n++) {
     if (!strcmp(argv[n], "--package") && n + 1 < argc)
       snprintf(i->package, sizeof(i->package), "%s", argv[++n]);
     else if (!strcmp(argv[n], "--lan-ip") && n + 1 < argc)
@@ -1354,6 +1402,14 @@ int m_install_main(int argc, char **argv) {
   }
   char journal[4352];
   upgrade_path(i, "owner.json", journal);
+  if (setting) {
+    if (!access(journal,F_OK)) m_error(&i->m,"Сначала завершите обновление менеджера");
+    else {
+      i->owner=m_json_file(i->owner_path);
+      result=set_priority_choice(i,!strcmp(argv[2],"on"));
+    }
+    goto done;
+  }
   if (!access(journal, F_OK) && upgrade_rollback(i, journal)) {
     m_error(&i->m, "Не удалось восстановить предыдущую версию после прерванного обновления");
     goto done;
@@ -1364,6 +1420,7 @@ int m_install_main(int argc, char **argv) {
     goto done;
   }
   if (owner_valid(i) && m_bool(i->owner,"auto_priority_pending") && undo_auto_priority(i)) goto done;
+  if (owner_valid(i) && m_bool(i->owner,"priority_home_detach_pending") && finish_home_conversion(i)) goto done;
   if (sync_clients) {
     if (!owner_valid(i) || !m_bool(i->owner,"committed") || !m_bool(i->owner,"home_profile"))
       m_error(&i->m,"Требуется установка с домашним профилем");
@@ -1372,8 +1429,12 @@ int m_install_main(int argc, char **argv) {
   }
   if (updating) {
     result = upgrade_installation(i, journal);
-    if (!result && priority) result=priority_convert(i);
-    else if (!result && auto_priority_eligible(i)) result=auto_priority(i);
+    if (!result && priority) {
+      if (m_bool(i->owner,"priority")) result=priority_start(i);
+      else if (m_bool(i->owner,"registration_only")) result=enable_priority(i,true);
+      else result=m_error(&i->m,"Для перехода требуется установка с сохранённым штатным DNS");
+    }
+    else if (!result && auto_priority_eligible(i)) result=enable_priority(i,false);
     goto done;
   }
   if (removing) {
@@ -1481,6 +1542,10 @@ int m_install_main(int argc, char **argv) {
   if (i->keenetic) {
     if (home_profile && home_prepare(i,lan)) goto done;
     if (priority && priority_prepare(i)) goto done;
+    if (priority && !independent_dns(i)) {
+      m_error(&i->m,"Не подтверждён независимый резервный DNS для локального DoT");
+      goto done;
+    }
     m_flag(i->owner,"priority",priority);
     m_flag(i->owner, "registration_only", !priority);
     if (registration_present(i) != 0) {
@@ -1626,6 +1691,10 @@ int m_install_main(int argc, char **argv) {
   if (m_json_save(i->owner_path, i->owner) || route_dns(i, true) ||
       (pin_clients && home_clients(i,false)))
     goto rollback;
+  if (priority && !priority_ready()) {
+    m_error(&i->m,"Keenetic не подтвердил маршрут через локальный DoT");
+    goto rollback;
+  }
   char system[320];
   snprintf(system, sizeof(system), "%s:53", i->keenetic ? lan : "127.0.0.1");
   if (!home_profile && !priority && m_verify(&i->m, system)) {
