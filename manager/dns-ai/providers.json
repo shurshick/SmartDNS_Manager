@@ -188,7 +188,8 @@
           "protocol": "doh",
           "url": "https://api.magicinfo.art:8443/dns-query",
           "status": "experimental",
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
@@ -251,7 +252,8 @@
           "protocol": "doh",
           "url": "https://lunemi.ru/dns-query",
           "status": "experimental",
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
@@ -297,16 +299,16 @@
         {
           "protocol": "doh",
           "url": "https://dns.meoww.cfd/dns-query",
-          "status": "experimental",
+          "status": "unavailable",
           "local_transport_ok": true,
-          "reachability": "reachable"
+          "reachability": "unreachable"
         },
         {
           "protocol": "doh3",
           "url": "h3://dns.meoww.cfd/dns-query",
-          "status": "experimental",
+          "status": "unavailable",
           "local_transport_ok": true,
-          "reachability": "reachable"
+          "reachability": "unreachable"
         }
       ]
     },
