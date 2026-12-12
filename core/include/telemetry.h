@@ -31,6 +31,8 @@ struct telemetry {
 };
 void telemetry_init(struct telemetry *t);
 void telemetry_clear(struct telemetry *t);
+/* Entries are immutable. Acquire and release this array under the telemetry lock. */
+struct json_object *telemetry_journal_rows(const struct telemetry *t);
 struct json_object *telemetry_event(const uint8_t *query, size_t query_size,
     const uint8_t *answer, size_t size, const char *path, const char *rule,
     const char *source, const char *group, const char *upstream,

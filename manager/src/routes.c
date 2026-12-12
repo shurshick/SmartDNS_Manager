@@ -689,6 +689,11 @@ static int export_data(struct manager *m, const char *target,
   m_query_parameter(target, "id", id, sizeof(id));
   r->type = "application/octet-stream";
   r->filename = "smartdns-export.json";
+  if (!strcmp(kind, "journal")) {
+    r->type = "application/json; charset=utf-8";
+    r->filename = "smartdns-journal.json";
+    return m_ipc_raw(m, "GET", "/journal", NULL, &r->body);
+  }
   if (!strcmp(kind, "config")) {
     const char *s =
         json_object_to_json_string_ext(m->config, JSON_C_TO_STRING_PRETTY);

@@ -95,14 +95,16 @@ J *m_profile(struct manager *m) {
     return NULL;
   }
   J *p = json_object_new_object(), *primary = json_object_new_array(),
-    *reserve = json_object_new_array();
+    *reserve = json_object_new_array(), *gateways = json_object_new_array();
   m_text(p, "mode", "normal");
   m_text(p, "server_selection", "ordered");
+  m_text(p, "gateway_selection", "ordered");
   m_text(p, "endpoint", "");
   m_flag(p, "local", true);
   m_flag(p, "allow_fallback", false);
   m_add(p, "upstreams", primary);
   m_add(p, "fallbacks", reserve);
+  m_add(p, "gateway_endpoints", gateways);
   char *state, *line = strtok_r(data, "\n", &state);
   for (; line; line = strtok_r(NULL, "\n", &state)) {
     char key[64], value[2048];
@@ -112,8 +114,12 @@ J *m_profile(struct manager *m) {
       m_text(p, "mode", value);
     else if (!strcmp(key, "server_selection"))
       m_text(p, "server_selection", value);
-    else if (!strcmp(key, "gateway_endpoint"))
-      m_text(p, "endpoint", value);
+    else if (!strcmp(key, "gateway_selection"))
+      m_text(p, "gateway_selection", value);
+    else if (!strcmp(key, "gateway_endpoint")) {
+      if (!json_object_array_length(gateways)) m_text(p, "endpoint", value);
+      json_object_array_add(gateways, json_object_new_string(value));
+    }
     else if (!strcmp(key, "gateway_local"))
       m_flag(p, "local", !strcmp(value, "true") || !strcmp(value, "1"));
     else if (!strcmp(key, "gateway_fallback"))
@@ -164,17 +170,27 @@ static int probe_server(struct manager *m, const char *url) {
 int m_set_profile(struct manager *m, J *p) {
   const char *mode = m_str(p, "mode"), *endpoint = m_str(p, "endpoint");
   const char *selection = m_str(p, "server_selection");
+  const char *gateway_selection = m_str(p, "gateway_selection");
   bool set_selection = m_get(p, "server_selection") != NULL;
-  if (set_selection && strcmp(selection, "ordered") && strcmp(selection, "fastest"))
+  bool set_gateway_selection = m_get(p, "gateway_selection") != NULL;
+  if ((set_selection && strcmp(selection, "ordered") && strcmp(selection, "fastest")) ||
+      (set_gateway_selection && strcmp(gateway_selection, "ordered") && strcmp(gateway_selection, "fastest")))
     return m_error(m, "Неизвестный режим выбора сервера");
-  J *primary = m_get(p, "upstreams"), *reserve = m_get(p, "fallbacks");
+  J *primary = m_get(p, "upstreams"), *reserve = m_get(p, "fallbacks"),
+    *gateways = m_get(p, "gateway_endpoints");
   if ((strcmp(mode, "normal") && strcmp(mode, "gateway")) || !primary ||
       !json_object_is_type(primary, json_type_array) ||
       !json_object_array_length(primary) ||
       json_object_array_length(primary) > 64 || !reserve ||
       !json_object_is_type(reserve, json_type_array) ||
-      json_object_array_length(reserve) > 64 || strpbrk(endpoint, "\r\n\t "))
+      json_object_array_length(reserve) > 64 ||
+      (gateways && (!json_object_is_type(gateways, json_type_array) ||
+                    json_object_array_length(gateways) > 64)))
     return m_error(m, "Неверный DNS-профиль");
+  bool gateway_mode = !strcmp(mode, "gateway");
+  size_t gateway_count = gateways ? json_object_array_length(gateways) : (size_t)(*endpoint != '\0');
+  if (gateway_mode && !gateway_count)
+    return m_error(m, "Укажите хотя бы один персональный адрес Gateway");
   size_t n;
   char *old = m_read(m->conf, 1 << 20, &n);
   if (!old)
@@ -187,6 +203,7 @@ int m_set_profile(struct manager *m, J *p) {
     if (!strcmp(key, "dns_profile") || !strcmp(key, "gateway_endpoint") ||
         !strcmp(key, "gateway_local") || !strcmp(key, "gateway_fallback") ||
         (set_selection && !strcmp(key, "server_selection")) ||
+        (set_gateway_selection && !strcmp(key, "gateway_selection")) ||
         !strcmp(key, "upstream") || !strcmp(key, "fallback"))
       continue;
     m_printf(&next, "%s\n", line);
@@ -197,25 +214,33 @@ int m_set_profile(struct manager *m, J *p) {
            m_bool(p, "allow_fallback") ? "true" : "false");
   if (!strcmp(selection, "fastest"))
     m_printf(&next, "server_selection fastest\n");
-  if (*endpoint)
-    m_printf(&next, "gateway_endpoint %s\n", endpoint);
-  for (unsigned pool = 0; pool < 2; pool++) {
-    J *list = pool ? reserve : primary;
-    for (size_t i = 0; i < json_object_array_length(list); i++) {
-      if (!json_object_is_type(json_object_array_get_idx(list, i),
-                               json_type_string)) {
+  if (!strcmp(gateway_selection, "fastest"))
+    m_printf(&next, "gateway_selection fastest\n");
+  const char *probe_urls[64];
+  size_t probe_count = 0;
+  const struct { const char *key; J *list; size_t count; } pools[] = {
+    {"upstream", primary, json_object_array_length(primary)},
+    {"fallback", reserve, json_object_array_length(reserve)},
+    {"gateway_endpoint", gateways, gateway_count}
+  };
+  for (unsigned pool = 0; pool < sizeof(pools) / sizeof(*pools); pool++) {
+    J *list = pools[pool].list;
+    for (size_t i = 0; i < pools[pool].count; i++) {
+      J *entry = list ? json_object_array_get_idx(list, i) : NULL;
+      if (list && !json_object_is_type(entry, json_type_string)) {
         free(next.data);
         return m_error(m, "URL DNS-сервера должен быть строкой");
       }
-      const char *url =
-          json_object_get_string(json_object_array_get_idx(list, i));
+      const char *url = list ? json_object_get_string(entry) : endpoint;
       struct upstream s;
-      if (strpbrk(url, "\r\n\t ") || upstream_init(&s, url)) {
+      if ((list && strlen(url) != (size_t)json_object_get_string_len(entry)) ||
+          strpbrk(url, "\r\n\t ") || upstream_init(&s, url)) {
         free(next.data);
         return m_error(m, "Неверный URL DNS-сервера");
       }
       upstream_free(&s);
-      m_printf(&next, "%s %s\n", pool ? "fallback" : "upstream", url);
+      m_printf(&next, "%s %s\n", pools[pool].key, url);
+      if (pool == (gateway_mode ? 2U : 0U)) probe_urls[probe_count++] = url;
     }
   }
   char candidate[4096];
@@ -228,15 +253,12 @@ int m_set_profile(struct manager *m, J *p) {
   }
   unlink(candidate);
   bool alive = false;
-  if (!strcmp(mode, "gateway"))
-    alive = probe_server(m, endpoint) == 0;
-  else
-    for (size_t i = 0; i < json_object_array_length(primary); i++)
-      if (!probe_server(m, json_object_get_string(
-                               json_object_array_get_idx(primary, i)))) {
-        alive = true;
-        break;
-      }
+  for (size_t i = 0; i < probe_count; i++) {
+    if (!probe_server(m, probe_urls[i])) {
+      alive = true;
+      break;
+    }
+  }
   if (!alive) {
     free(next.data);
     return m_error(m, "Ни один выбранный DNS-сервер не ответил; профиль "

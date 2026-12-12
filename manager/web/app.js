@@ -46,18 +46,27 @@ async function render(){const fn={home,sources,records,dns:dnsPage,diagnostics,s
 async function home(){await dashboard()}
 function applyButton(){return btn('Применить изменения','apply-rules','primary')}
 function sources(){
- const rows=cfg.sources.map(source=>{
+ const items=cfg.sources.map(source=>{
   const st=status.state.sources[source.id]||{}, id=esc(source.id);
-  return `<tr><td><details><summary>${esc(source.name)}</summary>
-   <div class="muted">${esc(source.description)}</div><div class="mono">${esc(source.url)}</div>
+  const name=esc(source.name), state=esc(st.error||st.status||'Не загружен');
+  const controls=`<input aria-label="Включить ${name}" type="checkbox" data-toggle-source="${id}" ${source.enabled?'checked':''}>`;
+  const details=`${source.description?`<div class="muted">${esc(source.description)}</div>`:''}<div class="mono">${esc(source.url)}</div>
    <div>Приоритет ${Number(source.priority)} · Доменов / IP: ${st.domains||0} / ${st.ips||0}</div>
    <div>Проверка: ${date(st.checked)}</div>${st.sha256?'<div class="mono">SHA256 '+esc(st.sha256)+'</div>':''}
-   <div class="actions">${btn('Изменить','edit-source:'+id,'small')}${btn('Проверить','fetch-source:'+id,'small')}${link('Файл','source',source.id)}${btn('Удалить','delete-source:'+id,'small danger')}</div>
-   </details></td><td class="${st.error?'error-text':''}">${esc(st.error||st.status||'Не загружен')}</td><td>${date(st.success)}</td>
-   <td><input aria-label="Включить ${esc(source.name)}" type="checkbox" data-toggle-source="${id}" ${source.enabled?'checked':''}></td></tr>`;
- }).join('');
+   <div class="actions">${btn('Изменить','edit-source:'+id,'small')}${btn('Проверить','fetch-source:'+id,'small')}${link('Файл','source',source.id)}${btn('Удалить','delete-source:'+id,'small danger')}</div>`;
+  return {name,state,controls,details,error:!!st.error,success:date(st.success)};
+ });
+ const rows=items.map(({name,state,controls,details,error,success})=>`<tr><td><details><summary>${name}</summary>${details}</details></td>
+  <td class="${error?'error-text':''}">${state}</td><td>${success}</td><td>${controls}</td></tr>`).join('');
+ const cards=items.map(({name,state,controls,details,error,success})=>`<li class="adaptive-card source-card">
+  <div class="source-card-head"><strong>${name}</strong>${controls}</div>
+  <div class="${error?'error-text':'muted'}">${state}</div>
+  <div class="source-card-date"><span class="muted">Последняя загрузка</span><span>${success}</span></div>
+  <details class="adaptive-details"><summary>Подробности</summary>${details}</details>
+ </li>`).join('');
  $('#content').innerHTML=`<section class="panel"><div class="panel-head"><h2>Подписки HOSTS</h2><div class="actions">${btn('＋ Добавить источник','add-source')}${applyButton()}</div></div>
-  ${table(['Источник','Состояние','Последняя успешная загрузка','Включён'],rows)}</section>${hostsUpdates()}`;
+  ${items.length?`<div class="adaptive-list source-list"><div class="adaptive-table">${table(['Источник','Состояние','Последняя успешная загрузка','Включён'],rows)}</div>
+   <ul class="adaptive-cards source-cards" role="list" aria-label="Подписки HOSTS">${cards}</ul></div>`:'<p class="empty">Здесь пока ничего нет</p>'}</section>${hostsUpdates()}`;
 }
 const hostsIntervals=[[10,'10 минут'],[30,'30 минут'],[60,'1 час'],[120,'2 часа'],[180,'3 часа'],[360,'6 часов'],[720,'12 часов'],[1440,'24 часа']];
 const hostsInterval=settings=>settings.interval_minutes??settings.interval_hours*60;
@@ -138,7 +147,9 @@ function editProfile(){
  const p=dnsDraft;
  modal('Изменить профиль DNS',`<form id="dns-profile-form">
   ${select('mode','Профиль',[['normal','Обычный DNS'],['gateway','Cloudflare Gateway']],p.mode)}
-  <div data-gateway-fields>${field('endpoint','Персональный Gateway URL',p.endpoint||'')}
+  <div data-gateway-fields>${select('gateway_selection','Выбор сервера Gateway',selectionModes,p.gateway_selection||'ordered')}
+   ${poolEditor('gateway_endpoints','Персональные адреса Gateway (DoH или DoT)',p.gateway_endpoints||(p.endpoint?[p.endpoint]:[]))}
+   <p class="muted">По одному адресу на строку. В режиме «По порядку» первым используется верхний адрес.</p>
    ${toggle('local','Сохранять локальные HOSTS в Gateway',p.local)}
    <p class="muted">Домены с отдельным DNS группы идут напрямую на её сервер. Политики Gateway действуют для остальных внешних запросов.</p>
    ${toggle('allow_fallback','При отказе разрешить обход фильтрации Gateway',p.allow_fallback)}</div>
@@ -154,7 +165,7 @@ async function dnsPage(){
  if(page!=='dns')return;
  dnsDraft=p;
  $('#content').innerHTML=`<section class="panel"><div class="panel-head"><div><h2>${p.mode==='gateway'?'Cloudflare Gateway':'Обычный DNS'}</h2>
-  <span class="muted">${p.mode==='gateway'&&!p.allow_fallback?'Фильтрация Gateway':(p.server_selection==='fastest'?'Авто по задержке':'Серверы используются сверху вниз')}</span></div>
+  <span class="muted">${(p.mode==='gateway'?p.gateway_selection:p.server_selection)==='fastest'?'Авто по задержке':'Серверы используются сверху вниз'}</span></div>
   <div class="actions">${ob('Каталог Smart DNS','dns-catalog-open')}${btn('Изменить профиль','edit-profile','primary')}</div></div>
   <div id="dns-server-status">${upstreamStatus(live)}</div></section><div id="catalog-host"></div>
   <details class="panel"><summary>Проверка DNS-службы</summary><div class="actions">${btn('Состояние DNS-службы','engine-status')}${btn('Проверить HOSTS','engine-hosts-check')}${link('Скачать активный HOSTS','hosts')}</div>
@@ -281,6 +292,9 @@ document.addEventListener('change',async e=>{
   const source=cfg.sources.find(s=>s.id===e.target.dataset.toggleSource),previous=source.enabled;
   source.enabled=e.target.checked;
   try{await save()}catch{e.target.checked=source.enabled=previous;return}
+  for(const control of document.querySelectorAll('[data-toggle-source]')){
+   if(control.dataset.toggleSource===source.id)control.checked=source.enabled;
+  }
   const cache=status.state.sources[source.id];
   if(source.enabled&&(!cache?.sha256||cache.url!==source.url)){
    try{await act('update',{id:source.id,apply:false})}catch(err){notice(err.message,true)}
@@ -313,10 +327,9 @@ document.addEventListener('submit',async e=>{const f=e.target;if(f.method==='dia
  }
  return await load()}if(f.getAttribute('id')==='record-form'){const domain=v.domain.trim().toLowerCase().replace(/\.$/,'');
  const next={...cfg,manual:{...cfg.manual,[domain]:v.ips.split(/[,\s]+/).filter(Boolean)},rule_groups:{...cfg.rule_groups}};
- assignRecordGroup(next,domain,v.group);f.inert=true;try{await save(next)}finally{f.inert=false}$('#modal').close();return await render()}if(f.getAttribute('id')==='provider-form'){cfg.selected[f.dataset.domain]=v.provider;delete cfg.pinned[f.dataset.domain];delete cfg.manual[f.dataset.domain];await save();$('#modal').close();return await render()}if(f.getAttribute('id')==='pin-form'){if(v.ip)cfg.pinned[f.dataset.domain]=v.ip;else delete cfg.pinned[f.dataset.domain];await save();$('#modal').close();return await render()}if(f.getAttribute('id')==='filters'){query=v.q;sourceFilter=v.source;stateFilter=v.state;groupFilter=v.group;offset=0;return await records()}if(f.getAttribute('id')==='update-form'){for(const k of ['auto_update','auto_apply','guard_changes'])cfg[k]=!!v[k];cfg.interval_minutes=Number(v.interval_minutes);delete cfg.interval_hours;cfg.keep_backups=Number(v.keep_backups);await save();return await load()}if(f.getAttribute('id')==='settings-form'){cfg.check_ips=!!v.check_ips;cfg.allow_special=!!v.allow_special;cfg.auto_select_ip=!!v.auto_select;cfg.diagnostic_retries=Number(v.retries);cfg.diagnostic_interval_seconds=Number(v.interval);cfg.sources.forEach(s=>{if(s.id===v.primary)s.priority=0;else if(s.priority===0)s.priority=10});return await save()}if(f.getAttribute('id')==='dns-profile-form'){if(v.mode==='gateway'&&v.allow_fallback&&!confirm('Разрешить DNS в обход фильтрации Gateway при его отказе?'))return;await busy(()=>api('dns-profile',{method:'PUT',body:JSON.stringify({mode:v.mode,server_selection:v.server_selection,endpoint:v.endpoint.trim(),local:!!v.local,allow_fallback:!!v.allow_fallback,upstreams:v.upstreams.split(/\s+/).filter(Boolean),fallbacks:v.fallbacks.split(/\s+/).filter(Boolean)})}));$('#modal').close();notice('Профиль применён, DNS проверен.');return await load()}if(f.getAttribute('id')==='upstream-form'){const output=$('#engine-output');output.textContent='Проверяем…';try{output.textContent=await act('engine',{command:'test',argument:v.url})}catch(err){output.textContent=err.message}return}if(f.getAttribute('id')==='diagnostic-form'){const r=await act('diagnose',{domain:v.domain,public:v.public});showDiagnostic(r);return}if(f.getAttribute('id')==='restore-form'){const file=f.elements.file.files[0];if(file.size>20*1024*1024)throw Error('Файл больше 20 МиБ');const data=JSON.parse(await file.text());if(!confirm('Восстановить данные выбранного файла?'))return;if(data.schema){cfg=data;await save()}else await act('restore-upload',{snapshot:data});notice('Данные восстановлены.');return await load()}}catch(e){notice(e.message,true)}});
+ assignRecordGroup(next,domain,v.group);f.inert=true;try{await save(next)}finally{f.inert=false}$('#modal').close();return await render()}if(f.getAttribute('id')==='provider-form'){cfg.selected[f.dataset.domain]=v.provider;delete cfg.pinned[f.dataset.domain];delete cfg.manual[f.dataset.domain];await save();$('#modal').close();return await render()}if(f.getAttribute('id')==='pin-form'){if(v.ip)cfg.pinned[f.dataset.domain]=v.ip;else delete cfg.pinned[f.dataset.domain];await save();$('#modal').close();return await render()}if(f.getAttribute('id')==='filters'){query=v.q;sourceFilter=v.source;stateFilter=v.state;groupFilter=v.group;offset=0;return await records()}if(f.getAttribute('id')==='update-form'){for(const k of ['auto_update','auto_apply','guard_changes'])cfg[k]=!!v[k];cfg.interval_minutes=Number(v.interval_minutes);delete cfg.interval_hours;cfg.keep_backups=Number(v.keep_backups);await save();return await load()}if(f.getAttribute('id')==='settings-form'){cfg.check_ips=!!v.check_ips;cfg.allow_special=!!v.allow_special;cfg.auto_select_ip=!!v.auto_select;cfg.diagnostic_retries=Number(v.retries);cfg.diagnostic_interval_seconds=Number(v.interval);cfg.sources.forEach(s=>{if(s.id===v.primary)s.priority=0;else if(s.priority===0)s.priority=10});return await save()}if(f.getAttribute('id')==='dns-profile-form'){if(v.mode==='gateway'&&v.allow_fallback&&!confirm('Разрешить DNS в обход фильтрации Gateway при его отказе?'))return;await busy(()=>api('dns-profile',{method:'PUT',body:JSON.stringify({mode:v.mode,server_selection:v.server_selection,gateway_selection:v.gateway_selection,gateway_endpoints:v.gateway_endpoints.split(/\s+/).filter(Boolean),local:!!v.local,allow_fallback:!!v.allow_fallback,upstreams:v.upstreams.split(/\s+/).filter(Boolean),fallbacks:v.fallbacks.split(/\s+/).filter(Boolean)})}));$('#modal').close();notice('Профиль применён, DNS проверен.');return await load()}if(f.getAttribute('id')==='upstream-form'){const output=$('#engine-output');output.textContent='Проверяем…';try{output.textContent=await act('engine',{command:'test',argument:v.url})}catch(err){output.textContent=err.message}return}if(f.getAttribute('id')==='diagnostic-form'){const r=await act('diagnose',{domain:v.domain,public:v.public});showDiagnostic(r);return}if(f.getAttribute('id')==='restore-form'){const file=f.elements.file.files[0];if(file.size>20*1024*1024)throw Error('Файл больше 20 МиБ');const data=JSON.parse(await file.text());if(!confirm('Восстановить данные выбранного файла?'))return;if(data.schema){cfg=data;await save()}else await act('restore-upload',{snapshot:data});notice('Данные восстановлены.');return await load()}}catch(e){notice(e.message,true)}});
 function setNav(open){document.body.classList.toggle('nav-open',open);$('#menu').setAttribute('aria-expanded',String(open));$('#nav-backdrop').hidden=!open}
 $('#menu').addEventListener('click',()=>setNav(true));$('#close-nav').addEventListener('click',()=>setNav(false));$('#nav-backdrop').addEventListener('click',()=>setNav(false));document.addEventListener('keydown',e=>{if(e.key==='Escape')setNav(false)});
-$('#refresh').addEventListener('click',()=>load());
 window.addEventListener('hashchange',load);load();
 let statusPolling=false;
 setInterval(async()=>{if(document.hidden||statusPolling||working||$('#modal').open)return;statusPolling=true;try{const requested=page, latest=await api('status?summary=1');if(requested!==page||!status)return;status={...status,...latest,state:{...status.state,...latest.state}};$('#connection').className='badge '+(status.dns_ok?'ok':'error');$('#connection').textContent=status.dns_ok?'● DNS работает':'● DNS требует проверки'}catch{$('#connection').textContent='Нет связи с менеджером'}finally{statusPolling=false}},30000);

@@ -205,6 +205,28 @@ func TestNativeGatewayPolicyAndNTP(t *testing.T) {
 		return server
 	}
 	gateway, fallback := newServer(false), newServer(true)
+	dotSocket, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dotFailed atomic.Bool
+	dot := &dns.Server{Listener: tls.NewListener(dotSocket, &tls.Config{Certificates: []tls.Certificate{pair}}),
+		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+			if dotFailed.Load() {
+				w.Close()
+				return
+			}
+			answer := new(dns.Msg).SetReply(q)
+			if q.Question[0].Qtype == dns.TypeA {
+				answer.Answer = []dns.RR{&dns.A{
+					Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("203.0.113.51"),
+				}}
+			}
+			w.WriteMsg(answer)
+		})}
+	go dot.ActivateAndServe()
+	defer dot.Shutdown()
 	bootstrapSocket, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -244,11 +266,13 @@ func TestNativeGatewayPolicyAndNTP(t *testing.T) {
 	hosts, config := filepath.Join(dir, "hosts"), filepath.Join(dir, "dns.conf")
 	os.WriteFile(hosts, []byte("1.1.1.1 local.test\n"), 0600)
 	_, gatewayPort, _ := net.SplitHostPort(strings.TrimPrefix(gateway.URL, "https://"))
+	dotPort := dotSocket.Addr().(*net.TCPAddr).Port
+	var extraGateway string
 	writeConfig := func(allowFallback, local bool) {
 		text := fmt.Sprintf("listen %s\nhosts %s\nupstream %s/dns-query\nbootstrap %s\n"+
 			"dns_profile gateway\ngateway_endpoint https://location.cloudflare-gateway.com:%s/dns-query\n"+
 			"gateway_local %t\ngateway_fallback %t\nntp_bootstrap off\nntp_bootstrap clock.example.org\nca_file %s\n",
-			address, hosts, fallback.URL, bootstrapSocket.LocalAddr(), gatewayPort, local, allowFallback, ca)
+			address, hosts, fallback.URL, bootstrapSocket.LocalAddr(), gatewayPort, local, allowFallback, ca) + extraGateway
 		if err := os.WriteFile(config, []byte(text), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -287,6 +311,48 @@ func TestNativeGatewayPolicyAndNTP(t *testing.T) {
 		t.Fatalf("incorrect native counters: %+v, %v", state, err)
 	}
 	stop()
+
+	extraGateway = fmt.Sprintf("gateway_endpoint tls://location.cloudflare-gateway.com:%d\n", dotPort)
+	failed.Store(false)
+	fallbackCount := fallbackCalls.Load()
+	writeConfig(false, false)
+	_, stop = launchNative(t, binary, config)
+	query("ordered.test.", dns.RcodeSuccess, "203.0.113.50")
+	query("blocked.test.", dns.RcodeNameError, "")
+	failed.Store(true)
+	query("next-gateway.test.", dns.RcodeSuccess, "203.0.113.51")
+	dotFailed.Store(true)
+	query("all-down.test.", dns.RcodeServerFailure, "")
+	if fallbackCalls.Load() != fallbackCount {
+		t.Fatal("strict Gateway list fell back to the ordinary pool")
+	}
+	stop()
+
+	dotFailed.Store(false)
+	extraGateway += "gateway_selection fastest\n"
+	writeConfig(false, false)
+	control, stop = launchNative(t, binary, config)
+	query("auto-gateway.test.", dns.RcodeSuccess, "203.0.113.51")
+	response, err = control.Get("http://localhost/snapshot?summary=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pool struct {
+		Upstreams []struct {
+			Server          string
+			Gateway         bool
+			PreferredReason string `json:"preferred_reason"`
+		}
+	}
+	err = json.NewDecoder(response.Body).Decode(&pool)
+	response.Body.Close()
+	if err != nil || len(pool.Upstreams) != 2 || !pool.Upstreams[0].Gateway || !pool.Upstreams[1].Gateway ||
+		!strings.HasPrefix(pool.Upstreams[1].Server, "tls://") || pool.Upstreams[1].PreferredReason != "failure" {
+		t.Fatalf("incorrect preferred Gateway server: %+v, %v", pool, err)
+	}
+	stop()
+
+	extraGateway = ""
 	writeConfig(true, true)
 	_, stop = launchNative(t, binary, config)
 	query("local.test.", dns.RcodeSuccess, "1.1.1.1")

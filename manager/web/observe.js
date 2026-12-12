@@ -51,7 +51,61 @@ function rowTest(server){
  return ob('Проверить','test-server','data-url="'+esc(server)+'"','small')+
   '<output aria-live="polite" class="muted">'+esc(serverTestResults.get(server)||'')+'</output>';
 }
-function upstreamTable(data){return table(['Сервер / протокол','Список','Доступность','Последний отклик','Последняя проверка','Ошибок / обменов'],(data.upstreams||[]).map(s=>`<tr><td class="mono server-name">${esc(s.server)}${s.transport?`<div class="muted">${esc(dnsTransportNames[s.transport]||s.transport)}</div>`:''}</td><td>${s.pool==='group'?'Группы':s.pool==='reserve'?'Резерв':'Основной'}${s.preferred_reason?'<div class="muted">Выбран · '+({order:'по порядку',latency:'быстрее по проверкам',failure:'после сбоя'}[s.preferred_reason]||'автоматически')+'</div>':''}</td><td><span class="badge ${s.state==='up'?'ok':s.state==='down'?'error':'warn'}">${s.state==='up'?'● Доступен':s.state==='down'?'● Недоступен':'○ Ещё не проверен'}</span>${s.last_error?`<div class="error-text">${esc(s.last_error)}</div>`:''}<div class="actions">${rowTest(s.server)}</div></td><td class="mono">${s.last_success?.startsWith('0001')?'—':ms(s.latency_ms)}<div class="muted">Успех: ${date(s.last_success)}</div></td><td>${date(s.checked)}<div class="muted">Последний отказ: ${date(s.last_failure)}</div></td><td class="mono">${num(s.failures)} / ${num(s.checks)}${s.timeouts!==undefined?`<details class="muted"><summary>Подробности</summary>Успехов ${num(s.successes)} · тайм-аутов ${num(s.timeouts)}<br>TLS ${s.tls_verified?'подтверждён':'без подтверждения'}<br>${s.connected?'Соединение было открыто после обмена':'Открытое соединение не зафиксировано'}${s.reused?' · повторное использование':''}${s.connect_ms?'<br>Установка соединения '+ms(s.connect_ms):''}</details>`:''}</td></tr>`).join(''))}
+function upstreamLatency({state,latency_ms},compact=false){
+ const measured=state==='up' && Number.isFinite(latency_ms) && latency_ms>=0;
+ const width=measured?Math.min(latency_ms/300,1)*100:0;
+ const fill=measured?`<span class="${latency_ms>250?'slow':''}" style="width:${width}%"></span>`:'';
+ const value=measured?ms(latency_ms):'—';
+ const meter=`<div class="upstream-latency" aria-hidden="true">${fill}</div>`;
+ return compact?`<span class="upstream-reading"><span>Отклик</span><strong>${value}</strong></span>${meter}`:value+(state==='down'?'':meter);
+}
+function upstreamExchangeDetails(s){
+ if(s.timeouts===undefined)return '';
+ return `<div>Успехов ${num(s.successes)} · тайм-аутов ${num(s.timeouts)}</div>
+  <div>TLS ${s.tls_verified?'подтверждён':'без подтверждения'}</div>
+  <div>${s.connected?'Соединение было открыто после обмена':'Открытое соединение не зафиксировано'}${s.reused?' · повторное использование':''}</div>
+  ${s.connect_ms?`<div>Установка соединения ${ms(s.connect_ms)}</div>`:''}`;
+}
+function upstreamTable(data){
+ const headings=['Сервер / протокол','Список','Доступность','Последний отклик','Последняя проверка','Ошибок / обменов'];
+ const reason={order:'по порядку',latency:'быстрее по проверкам',failure:'после сбоя'};
+ const servers=data.upstreams||[];
+ if(!servers.length)return '<p class="empty">Здесь пока ничего нет</p>';
+ const items=servers.map(s=>{
+  const pool=s.gateway?'Gateway':s.pool==='group'?'Группы':s.pool==='reserve'?'Резерв':'Основной';
+  const [tone,state]=s.state==='up'?['ok','● Доступен']:s.state==='down'?['error','● Недоступен']:['warn','○ Не проверен'];
+  return {s,pool,transport:esc(dnsTransportNames[s.transport]||s.transport||''),
+   badge:`<span class="badge ${tone}">${state}</span>`,test:rowTest(s.server),
+   error:s.last_error?`<div class="error-text">${esc(s.last_error)}</div>`:'',
+   preferred:s.preferred_reason?`<div class="muted">Выбран · ${reason[s.preferred_reason]||'автоматически'}</div>`:'',
+   details:upstreamExchangeDetails(s)};
+ });
+ const rows=items.map(({s,pool,transport,badge,test,error,preferred,details})=>`<tr>
+  <td class="mono server-name">${esc(s.server)}${transport?`<div class="muted">${transport}</div>`:''}</td>
+  <td>${pool}${preferred}</td>
+  <td>${badge}${error}<div class="actions">${test}</div></td>
+  <td>${upstreamLatency(s)}<div class="muted">Успех: ${date(s.last_success)}</div></td>
+  <td>${date(s.checked)}<div class="muted">Последний отказ: ${date(s.last_failure)}</div></td>
+  <td>${num(s.failures)} / ${num(s.checks)}${details?`<details class="muted"><summary>Подробности</summary>${details}</details>`:''}</td>
+ </tr>`).join('');
+ const cards=items.map(({s,pool,transport,badge,test,error,preferred,details})=>`<li class="adaptive-card upstream-card">
+  <strong class="upstream-address">${esc(s.server)}</strong>
+  <div class="upstream-card-meta"><span>${[transport,pool].filter(Boolean).join(' · ')}</span>${badge}</div>
+  ${error}
+  <div class="upstream-card-actions"><div>${upstreamLatency(s,true)}</div>${test}</div>
+  <details class="adaptive-details upstream-details">
+   <summary><span>Подробности</span><span class="muted">Ошибок: ${num(s.failures)}</span></summary>
+   ${preferred}<dl>
+    <dt>Проверен</dt><dd>${date(s.checked)}</dd>
+    <dt>Последний успех</dt><dd>${date(s.last_success)}</dd>
+    <dt>Последний отказ</dt><dd>${date(s.last_failure)}</dd>
+    <dt>Ошибок / обменов</dt><dd>${num(s.failures)} / ${num(s.checks)}</dd>
+   </dl>${details?`<div class="muted upstream-exchanges">${details}</div>`:''}
+  </details>
+ </li>`).join('');
+ return `<div class="adaptive-list upstream-list"><div class="adaptive-table upstream-table">${table(headings,rows)}</div>
+  <ul class="adaptive-cards upstream-cards" role="list" aria-label="DNS-серверы">${cards}</ul></div>`;
+}
 function queryRows(rows,compact=false){return rows.map(r=>`<tr><td class="mono">${new Date(r.time).toLocaleTimeString('ru-RU',{hour12:false})}${r.diagnostic?'<div class="muted">Проверка из панели</div>':''}</td><td><strong class="mono">${esc(r.domain)}</strong><div class="muted">${esc(r.type)}${!compact?' · '+esc(r.peer||'Локальная проверка'):''}</div></td><td>${pathBadge(r.path,r.origin)}<div class="muted mono">${esc(r.rule||r.upstream||r.exclusion||'')}</div>${r.group?`<div class="muted">${esc(groupName(r.group))}</div>`:''}</td><td class="mono">${esc((r.answers||[]).join(', ')||r.rcode)}${r.error?`<div class="error-text">${esc(r.error)}</div>`:''}</td><td class="mono">${ms(r.milliseconds)}</td><td>${ob('Разобрать','explain',`data-domain="${esc(r.domain)}" data-type="${esc(r.type)}"`,'small')}</td></tr>`).join('')}
 const chartData=new WeakMap();
 const chartObserver=new ResizeObserver(entries=>{for(const {target} of entries)drawActivityChart(target)});
@@ -187,7 +241,7 @@ async function journalPage(refresh=false){
  if(refresh&&(logPaused||document.activeElement?.closest('#journal-filters')))return;
  logRecording=data.logging;
  if(refresh){updateJournal(data);return}
- $('#content').innerHTML=`<section class="panel"><div class="panel-head"><div><h2>Журнал DNS-запросов</h2><p class="muted">Последние ${data.capacity} записей · в памяти · очищаются при перезапуске DNS</p></div><div class="actions">${ob('<span class="switch-track" aria-hidden="true"></span>Автообновление','pause-log',`role="switch" aria-checked="${!logPaused}"`)}${ob('<span class="switch-track" aria-hidden="true"></span>Запись','toggle-log',`role="switch" aria-checked="${!!data.logging}"`)}${ob('Очистить журнал','clear-log','','danger')}</div></div><form id="journal-filters" class="filters"><input name="q" aria-label="Поиск в журнале" placeholder="Домен, отправитель, IP или CNAME…" value="${esc(logSearch)}"><select name="path" aria-label="Способ обработки"><option value="">Все способы обработки</option>${Object.entries(pathNames).map(([k,v])=>`<option value="${k}" ${logPath===k?'selected':''}>${v}</option>`).join('')}</select><button>Найти</button></form><div id="journal-live"></div><p class="note">В схеме через штатный DNS роутера адрес отправителя может принадлежать самому роутеру. Это журнал запросов, дошедших до SmartDNS, а не полный список действий устройств.</p></section>`;
+ $('#content').innerHTML=`<section class="panel"><div class="panel-head"><div><h2>Журнал DNS-запросов</h2><p class="muted">Последние ${data.capacity} записей · в памяти · очищаются при перезапуске DNS</p></div><div class="actions">${ob('<span class="switch-track" aria-hidden="true"></span>Автообновление','pause-log',`role="switch" aria-checked="${!logPaused}"`)}${ob('<span class="switch-track" aria-hidden="true"></span>Запись','toggle-log',`role="switch" aria-checked="${!!data.logging}"`)}${link('Скачать журнал','journal')}${ob('Очистить журнал','clear-log','','danger')}</div></div><form id="journal-filters" class="filters"><input name="q" aria-label="Поиск в журнале" placeholder="Домен, отправитель, IP или CNAME…" value="${esc(logSearch)}"><select name="path" aria-label="Способ обработки"><option value="">Все способы обработки</option>${Object.entries(pathNames).map(([k,v])=>`<option value="${k}" ${logPath===k?'selected':''}>${v}</option>`).join('')}</select><button>Найти</button></form><div id="journal-live"></div><p class="note">В схеме через штатный DNS роутера адрес отправителя может принадлежать самому роутеру. Это журнал запросов, дошедших до SmartDNS, а не полный список действий устройств.</p></section>`;
  updateJournal(data)
 }
 function updateJournal(data){const el=$('#journal-live');if(!el)return;
@@ -293,6 +347,15 @@ function groupMark(id){
  const symbol=brand ? 'brand-'+brand : 'i-layers';
  return `<span class="group-mark" data-brand="${brand}" aria-hidden="true"><svg width="20" height="20"><use href="#${symbol}"/></svg></span>`;
 }
+function alignGroupSummaries(grid){
+ const summaries=Array.from(grid.querySelectorAll('.rule-group-summary'));
+ const observer=new ResizeObserver(()=>{
+  if(!grid.isConnected){observer.disconnect();return}
+  const height=Math.max(...summaries.map(summary=>summary.offsetHeight));
+  grid.style.setProperty('--group-summary-height',height+'px');
+ });
+ for(const summary of summaries)observer.observe(summary);
+}
 async function groupsPage(){
  const groups=cfg.groups||[],assignments=cfg.rule_groups||{},changes=await api('group-changes');
  if(page!=='groups')return;
@@ -311,9 +374,9 @@ async function groupsPage(){
  const cards=groups.map(g=>{
   const state=groupState(g,changes),id=esc(g.id);
   const {count,preview}=summaries.get(g.id)||{count:0,preview:[]};
-  return `<section class="panel"><div class="panel-head"><h2 class="group-heading">${groupMark(g.id)}${esc(g.name)}</h2><input type="checkbox" data-group-toggle="${id}" aria-label="Включить группу ${esc(g.name)}" ${g.enabled?'checked':''}></div>
+  return `<section class="panel"><div class="rule-group-summary"><div class="panel-head"><h2 class="group-heading">${groupMark(g.id)}${esc(g.name)}</h2><input type="checkbox" data-group-toggle="${id}" aria-label="Включить группу ${esc(g.name)}" ${g.enabled?'checked':''}></div>
    ${groupCount(count)}
-   <p${g.ai_dns?' data-ai-group="'+id+'" data-group-state="'+esc(state)+'"':''}>${esc(state)}</p>
+   <p${g.ai_dns?' data-ai-group="'+id+'" data-group-state="'+esc(state)+'"':''}>${esc(state)}</p></div>
    <details data-group-details="${id}"><summary>Подробности</summary>
     <p class="muted">${g.ai_dns?'Умный DNS-AI':esc(g.dns||'Общий DNS')}</p>
     ${g.ai_dns?`<div data-ai-detail="${id}"><div></div></div>`:''}
@@ -321,10 +384,11 @@ async function groupsPage(){
     ${ob('Удалить','delete-group','data-id="'+id+'"','small danger')}</details>
    <div class="actions">${ob('Изменить','edit-group','data-id="'+id+'"','small')}</div></section>`;
  }).join('');
- $('#content').innerHTML=`<section class="panel"><div class="panel-head"><h2>Готовые группы</h2>${applyButton()}</div>
+ $('#content').innerHTML=`<section class="panel group-presets"><div class="panel-head"><h2>Готовые группы</h2>${applyButton()}</div>
   <div class="actions">${presets}</div></section>${hostsModeForm()}
   <div class="panel-head"><h2>Мои группы</h2>${ob('＋ Создать группу','new-group')}</div><div class="group-grid rule-group-grid">${cards}</div>
   <details class="panel" id="imported-group-panel"><summary>Группы из источников</summary><div id="imported-groups" class="group-grid"></div></details>`;
+ alignGroupSummaries(document.querySelector('.rule-group-grid'));
  await refreshAiGroups();
 }
 document.addEventListener('toggle',event=>{
@@ -657,8 +721,7 @@ setInterval(async()=>{if(typeof page==='undefined'||runtimeBusy||working||$('#mo
 function updateHeader(){
  document.body.dataset.page=page;if(page!=='home'){delete document.body.dataset.dashboard;chartObserver.disconnect()}
  const home=page==='home';$('#title').textContent=home?(status.dns_ok?'DNS работает под вашим контролем':status.dns_running===false?'DNS-служба остановлена':'DNS требует внимания'):titles[page];
- if(home)$('#subtitle').textContent=`${status.platform} / ${status.architecture} · ${status.dns_profile==='gateway'?'Cloudflare Gateway':'Обычный DNS · DoH3 / DoH / DoQ / DoT'}`;
- $('#header-actions').innerHTML=home?btn('＋ Правило','add-record'):'';
+ if(home)$('#subtitle').textContent=`${status.platform} / ${status.architecture}${status.dns_profile==='gateway'?' · Cloudflare Gateway':''}`;
 }
 
 function resourcePanel(data){

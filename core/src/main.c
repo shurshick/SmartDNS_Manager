@@ -51,19 +51,19 @@ struct configuration {
     char bootstrap[16][320];
     const char *bootstrap_addresses[16];
     size_t bootstrap_count;
-    struct upstream *upstreams, *fallbacks, gateway;
+    struct upstream *upstreams, *fallbacks, *gateways;
     struct upstream *route_server;
     struct group_health *group_servers; /* Owned by the root configuration. */
     size_t group_server_count;
     uint64_t group_revision, next_group_instance;
-    size_t upstream_count, fallback_count;
-    bool prefer_fast;
-    struct pool_choice choices[2];
+    size_t upstream_count, fallback_count, gateway_count;
+    bool prefer_fast, gateway_prefer_fast;
+    struct pool_choice choices[3];
     /* Root only, protected by health_lock. */
     uint64_t retry_after;
     size_t recovery_cursor;
     bool recovery_inflight, previous_profile_failure;
-    bool gateway_mode, gateway_local, gateway_fallback, has_gateway;
+    bool gateway_mode, gateway_local, gateway_fallback;
     struct dns_cache cache;
     size_t cache_size;
     struct telemetry *telemetry; /* Owned by the root configuration. */
@@ -95,9 +95,9 @@ static void config_free(struct configuration *c) {
     cache_free(&c->cache);
     for (size_t i=0; i<c->upstream_count; i++) upstream_free(&c->upstreams[i]);
     for (size_t i=0; i<c->fallback_count; i++) upstream_free(&c->fallbacks[i]);
-    if (c->has_gateway) upstream_free(&c->gateway);
+    for (size_t i=0; i<c->gateway_count; i++) upstream_free(&c->gateways[i]);
     free_group_servers(c->group_servers,c->group_server_count);
-    free(c->upstreams); free(c->fallbacks);
+    free(c->upstreams); free(c->fallbacks); free(c->gateways);
 }
 static int copy_value(char *to, size_t capacity, const char *from) {
     if (!*from || strlen(from) >= capacity) return -1;
@@ -154,21 +154,20 @@ static int config_read(const char *path, struct configuration *c) {
                 copy_value(c->bootstrap[c->bootstrap_count],sizeof(c->bootstrap[0]),value)) goto done;
             c->bootstrap_addresses[c->bootstrap_count]=c->bootstrap[c->bootstrap_count];
             c->bootstrap_count++;
-        } else if (!strcmp(key,"upstream") || !strcmp(key,"fallback")) {
-            size_t *count=!strcmp(key,"upstream") ? &c->upstream_count : &c->fallback_count;
-            struct upstream **servers=!strcmp(key,"upstream") ? &c->upstreams : &c->fallbacks;
+        } else if (!strcmp(key,"upstream") || !strcmp(key,"fallback") || !strcmp(key,"gateway_endpoint")) {
+            bool primary=!strcmp(key,"upstream"), gateway=!strcmp(key,"gateway_endpoint");
+            size_t *count=gateway ? &c->gateway_count : primary ? &c->upstream_count : &c->fallback_count;
+            struct upstream **servers=gateway ? &c->gateways : primary ? &c->upstreams : &c->fallbacks;
             if (*count==64) goto done;
             void *grown=realloc(*servers,(*count+1)*sizeof(**servers));
             if (!grown) goto done;
             *servers=grown;
             if (upstream_init(&(*servers)[*count],value)) goto done;
             (*count)++;
-        } else if (!strcmp(key,"server_selection")) {
+        } else if (!strcmp(key,"server_selection") || !strcmp(key,"gateway_selection")) {
             if (strcmp(value,"ordered") && strcmp(value,"fastest")) goto done;
-            c->prefer_fast=!strcmp(value,"fastest");
-        } else if (!strcmp(key,"gateway_endpoint")) {
-            if (c->has_gateway || upstream_init(&c->gateway,value)) goto done;
-            c->has_gateway=true;
+            if (!strcmp(key,"gateway_selection")) c->gateway_prefer_fast=!strcmp(value,"fastest");
+            else c->prefer_fast=!strcmp(value,"fastest");
         } else if (!strcmp(key,"dns_profile")) {
             if (strcmp(value,"normal") && strcmp(value,"gateway")) goto done;
             c->gateway_mode=!strcmp(value,"gateway");
@@ -213,15 +212,18 @@ static int config_read(const char *path, struct configuration *c) {
         }
     }
     if (ferror(file) ||
-        (c->gateway_mode && !c->has_gateway)) goto done;
+        (c->gateway_mode && !c->gateway_count)) goto done;
     if (c->gateway_mode) {
-        size_t n=strlen(c->gateway.host);
         const char *suffix=".cloudflare-gateway.com";
         size_t suffix_size=strlen(suffix);
-        if (n<=suffix_size || strcmp(c->gateway.host+n-suffix_size,suffix) ||
-            !strcmp(c->gateway.host,"dns.cloudflare-gateway.com") ||
-            (c->gateway.protocol!=DNS_DOT && c->gateway.protocol!=DNS_DOH) ||
-            (c->gateway.protocol==DNS_DOH && strcmp(c->gateway.path,"/dns-query"))) goto done;
+        for (size_t i=0;i<c->gateway_count;i++) {
+            const struct upstream *server=&c->gateways[i];
+            size_t n=strlen(server->host);
+            if (n<=suffix_size || strcmp(server->host+n-suffix_size,suffix) ||
+                !strcmp(server->host,"dns.cloudflare-gateway.com") ||
+                (server->protocol!=DNS_DOT && server->protocol!=DNS_DOH) ||
+                (server->protocol==DNS_DOH && strcmp(server->path,"/dns-query"))) goto done;
+        }
     }
     if (!c->bootstrap_count) {
         const char *defaults[]={"1.1.1.1","8.8.8.8","[2606:4700:4700::1111]:53","[2001:4860:4860::8888]:53"};
@@ -449,11 +451,15 @@ static int group_server_exchange(struct configuration *c,struct upstream *server
     return result;
 }
 
+static bool pool_prefers_fast(const struct configuration *c,unsigned pool) {
+    return pool==2 ? c->gateway_prefer_fast : c->prefer_fast;
+}
+
 /* The caller holds health_lock while updating samples and selecting a server. */
 static void select_server(struct configuration *root,unsigned pool,size_t measured,uint64_t now) {
-    if (!root->prefer_fast || pool>1) return;
-    struct upstream *servers=pool ? root->fallbacks : root->upstreams;
-    size_t count=pool ? root->fallback_count : root->upstream_count;
+    if (!pool_prefers_fast(root,pool)) return;
+    struct upstream *servers=pool==2 ? root->gateways : pool ? root->fallbacks : root->upstreams;
+    size_t count=pool==2 ? root->gateway_count : pool ? root->fallback_count : root->upstream_count;
     upstream_select(&root->choices[pool],servers,count,measured,now);
 }
 
@@ -464,13 +470,12 @@ static int group_exchange(struct configuration *c, struct upstream *servers, siz
     if (c->request_deadline && deadline>c->request_deadline) deadline=c->request_deadline;
     size_t order[64];
     struct configuration *shared=shared_config(c);
-    struct upstream *health=servers==c->upstreams ? shared->upstreams :
-                            servers==c->fallbacks ? shared->fallbacks : &shared->gateway;
+    unsigned pool=servers==c->upstreams ? 0 : servers==c->fallbacks ? 1 : 2;
+    struct upstream *health=pool==0 ? shared->upstreams : pool==1 ? shared->fallbacks : shared->gateways;
     pthread_mutex_lock(&health_lock);
     for (size_t i=0;i<count;i++) servers[i].health.failed=health[i].health.failed;
     size_t preferred=0;
-    if (shared->prefer_fast && servers!=&c->gateway)
-        preferred=shared->choices[servers==c->fallbacks].index;
+    if (pool_prefers_fast(shared,pool)) preferred=shared->choices[pool].index;
     pthread_mutex_unlock(&health_lock);
     for (size_t i=0;i<count;i++) order[i]=i;
     if (preferred<count && preferred) {
@@ -502,13 +507,10 @@ static int group_exchange(struct configuration *c, struct upstream *servers, siz
             json_number(attempt,"milliseconds",servers[i].health.latency_ms);
             json_object_array_add(c->attempts,attempt);
         }
-        struct upstream *status=servers==c->upstreams ? &shared->upstreams[i] :
-                                servers==c->fallbacks ? &shared->fallbacks[i] : &shared->gateway;
         if (shared!=c) {
             pthread_mutex_lock(&health_lock);
-            record_health(&status->health,&servers[i].health);
-            if (servers!=&c->gateway && servers[i].health.failed)
-                select_server(shared,servers==c->fallbacks,SIZE_MAX,dns_now_ms());
+            record_health(&health[i].health,&servers[i].health);
+            if (servers[i].health.failed) select_server(shared,pool,SIZE_MAX,dns_now_ms());
             pthread_mutex_unlock(&health_lock);
         }
         c->last_upstream=servers[i].url;
@@ -533,7 +535,7 @@ static int profile_exchange(struct configuration *c,uint8_t *query,size_t size,u
         size_t count;
         const char *path;
     } pools[]={
-        {&c->gateway,&root->gateway,c->gateway_mode ? 1U : 0U,"gateway"},
+        {c->gateways,root->gateways,c->gateway_mode ? c->gateway_count : 0,"gateway"},
         {c->upstreams,root->upstreams,ordinary ? c->upstream_count : 0,c->gateway_mode ? "gateway_fallback" : "upstream"},
         {c->fallbacks,root->fallbacks,ordinary ? c->fallback_count : 0,c->gateway_mode ? "gateway_fallback" : "fallback"}
     };
@@ -899,12 +901,13 @@ static void add_upstreams(struct json_object *result,struct configuration *c) {
     pthread_mutex_lock(&health_lock);
     for (unsigned pool=0;pool<3;pool++) {
         if (pool<2 && c->gateway_mode && !c->gateway_fallback) continue;
-        struct upstream *list=pool==2 ? &c->gateway : pool ? c->fallbacks : c->upstreams;
-        size_t count=pool==2 ? (c->gateway_mode ? 1 : 0) : pool ? c->fallback_count : c->upstream_count;
+        struct upstream *list=pool==2 ? c->gateways : pool ? c->fallbacks : c->upstreams;
+        size_t count=pool==2 ? (c->gateway_mode ? c->gateway_count : 0) : pool ? c->fallback_count : c->upstream_count;
         for (size_t i=0;i<count;i++) {
             append_server_health(servers,list[i].url,pool==1 ? "reserve" : "primary",&list[i].health);
-            if (pool<2 && c->prefer_fast && i==c->choices[pool].index && !list[i].health.failed) {
-                struct json_object *row=json_object_array_get_idx(servers,json_object_array_length(servers)-1);
+            struct json_object *row=json_object_array_get_idx(servers,json_object_array_length(servers)-1);
+            if (pool==2) json_object_object_add(row,"gateway",json_object_new_boolean(true));
+            if (pool_prefers_fast(c,pool) && i==c->choices[pool].index && !list[i].health.failed) {
                 json_string(row,"preferred_reason",c->choices[pool].reason ? c->choices[pool].reason : "order");
             }
         }
@@ -949,7 +952,12 @@ static void handle_control(int listener,struct configuration *c,struct configura
     if (sscanf(request,"%7s %2047s",method,target)!=2) { close(fd); return; }
     struct json_object *result=NULL;
     int status=200;
-    if (!strcmp(method,"GET") && (!strncmp(target,"/runtime?",9) || !strcmp(target,"/runtime") ||
+    bool journal_export=!strcmp(method,"GET") && !strcmp(target,"/journal");
+    if (journal_export) {
+        pthread_mutex_lock(&telemetry_lock);
+        result=telemetry_journal_rows(c->telemetry);
+        pthread_mutex_unlock(&telemetry_lock);
+    } else if (!strcmp(method,"GET") && (!strncmp(target,"/runtime?",9) || !strcmp(target,"/runtime") ||
                                  !strncmp(target,"/snapshot?",10) || !strcmp(target,"/snapshot"))) {
         char limit[16],offset_text[16],search[256],path[64],summary[8];
         query_parameter(target,"limit",limit,sizeof(limit));
@@ -1110,7 +1118,10 @@ static void handle_control(int listener,struct configuration *c,struct configura
         status,status==200 ? "OK" : "Error",strlen(text));
     if (n>0 && n<(int)sizeof(header) && !socket_io(fd,(uint8_t *)header,(size_t)n,true))
         socket_io(fd,(uint8_t *)text,strlen(text),true);
-    json_object_put(result); close(fd);
+    if (journal_export) pthread_mutex_lock(&telemetry_lock);
+    json_object_put(result);
+    if (journal_export) pthread_mutex_unlock(&telemetry_lock);
+    close(fd);
 }
 
 struct dns_job {
@@ -1229,16 +1240,18 @@ static struct configuration *clone_config(struct configuration *root) {
     copy->group_servers=NULL; copy->group_server_count=0;
     copy->upstreams=malloc(root->upstream_count*sizeof(*copy->upstreams));
     copy->fallbacks=root->fallback_count ? malloc(root->fallback_count*sizeof(*copy->fallbacks)) : NULL;
-    if (!copy->upstreams || (root->fallback_count && !copy->fallbacks)) {
-        free(copy->upstreams); free(copy->fallbacks); free(copy); return NULL;
+    copy->gateways=root->gateway_count ? malloc(root->gateway_count*sizeof(*copy->gateways)) : NULL;
+    if (!copy->upstreams || (root->fallback_count && !copy->fallbacks) || (root->gateway_count && !copy->gateways)) {
+        free(copy->upstreams); free(copy->fallbacks); free(copy->gateways); free(copy); return NULL;
     }
     memcpy(copy->upstreams,root->upstreams,root->upstream_count*sizeof(*copy->upstreams));
     if (root->fallback_count) memcpy(copy->fallbacks,root->fallbacks,root->fallback_count*sizeof(*copy->fallbacks));
+    if (root->gateway_count) memcpy(copy->gateways,root->gateways,root->gateway_count*sizeof(*copy->gateways));
     for (size_t i=0;i<copy->bootstrap_count;i++) copy->bootstrap_addresses[i]=copy->bootstrap[i];
     /* Each worker owns its sessions. The HOSTS, cache and journal are shared. */
     for (unsigned pool=0;pool<3;pool++) {
-        struct upstream *list=pool==0 ? copy->upstreams : pool==1 ? copy->fallbacks : &copy->gateway;
-        size_t count=pool==0 ? copy->upstream_count : pool==1 ? copy->fallback_count : copy->has_gateway;
+        struct upstream *list=pool==0 ? copy->upstreams : pool==1 ? copy->fallbacks : copy->gateways;
+        size_t count=pool==0 ? copy->upstream_count : pool==1 ? copy->fallback_count : copy->gateway_count;
         if (!list) continue;
         for (size_t i=0;i<count;i++) {
             list[i].tls=NULL; list[i].quic=NULL; list[i].fd=-1;
@@ -1251,12 +1264,12 @@ static void free_clone(struct configuration *copy) {
     if (copy->attempts) json_object_put(copy->attempts);
     for (size_t i=0;i<copy->upstream_count;i++) upstream_free(&copy->upstreams[i]);
     for (size_t i=0;i<copy->fallback_count;i++) upstream_free(&copy->fallbacks[i]);
-    if (copy->has_gateway) upstream_free(&copy->gateway);
+    for (size_t i=0;i<copy->gateway_count;i++) upstream_free(&copy->gateways[i]);
     if (copy->route_server) {
         upstream_free(copy->route_server);
         free(copy->route_server);
     }
-    free(copy->upstreams); free(copy->fallbacks);
+    free(copy->upstreams); free(copy->fallbacks); free(copy->gateways);
     free(copy);
 }
 static void maintain_connections(struct configuration *config) {
@@ -1272,8 +1285,8 @@ static void maintain_connections(struct configuration *config) {
         }
     }
     for (unsigned pool=0;pool<3;pool++) {
-        struct upstream *list=pool==0 ? config->upstreams : pool==1 ? config->fallbacks : &config->gateway;
-        size_t count=pool==0 ? config->upstream_count : pool==1 ? config->fallback_count : config->has_gateway;
+        struct upstream *list=pool==0 ? config->upstreams : pool==1 ? config->fallbacks : config->gateways;
+        size_t count=pool==0 ? config->upstream_count : pool==1 ? config->fallback_count : config->gateway_count;
         for (size_t i=0;i<count;i++) {
             if (list[i].last_used && now-list[i].last_used>(list[i].short_idle ? 12000U : 90000U))
                 upstream_disconnect(&list[i]);
@@ -1301,7 +1314,7 @@ static bool enqueue(struct worker_pool *pool,struct dns_job job) {
 }
 static void publish_probe(struct configuration *c,struct upstream *server,unsigned pool,size_t index) {
     struct configuration *root=shared_config(c);
-    struct upstream *target=pool==0 ? &root->upstreams[index] : pool==1 ? &root->fallbacks[index] : &root->gateway;
+    struct upstream *target=pool==0 ? &root->upstreams[index] : pool==1 ? &root->fallbacks[index] : &root->gateways[index];
     pthread_mutex_lock(&health_lock);
     record_health(&target->health,&server->health);
     if (!server->health.failed) {
@@ -1309,9 +1322,7 @@ static void publish_probe(struct configuration *c,struct upstream *server,unsign
         root->recovery_cursor=0;
         root->previous_profile_failure=false;
     }
-    if (root->prefer_fast && pool<2) {
-        select_server(root,pool,index,dns_now_ms());
-    }
+    select_server(root,pool,index,dns_now_ms());
     pthread_mutex_unlock(&health_lock);
 }
 static void *worker_run(void *opaque) {
@@ -1359,8 +1370,7 @@ static void *worker_run(void *opaque) {
         pthread_mutex_unlock(&pool->mutex);
         if (job.probe) {
             struct upstream group;
-            struct upstream *server=job.pool==0 ? &config->upstreams[job.index] :
-                                    job.pool==1 ? &config->fallbacks[job.index] : &config->gateway;
+            struct upstream *server;
             if (job.group_revision) {
                 pthread_mutex_lock(&health_lock);
                 bool ready=root->group_revision==job.group_revision && job.index<root->group_server_count &&
@@ -1369,7 +1379,8 @@ static void *worker_run(void *opaque) {
                 pthread_mutex_unlock(&health_lock);
                 if (!ready) continue;
                 server=&group;
-            }
+            } else server=job.pool==0 ? &config->upstreams[job.index] :
+                          job.pool==1 ? &config->fallbacks[job.index] : &config->gateways[job.index];
             uint8_t question[512]; size_t size=dns_make_question(question,"example.com",1,0),length=0;
             if (job.group_revision) {
                 group_server_exchange(config,server,job.group_revision,question,size,answer,&length,dns_now_ms()+3000,NULL,false);
@@ -1576,7 +1587,7 @@ int main(int argc,char **argv) {
         if (dns_now_ms()>=next_probe) {
             size_t counts[]={config->gateway_mode && !config->gateway_fallback ? 0 : config->upstream_count,
                              config->gateway_mode && !config->gateway_fallback ? 0 : config->fallback_count,
-                             config->gateway_mode ? 1 : 0,config->group_server_count};
+                             config->gateway_mode ? config->gateway_count : 0,config->group_server_count};
             while (probe_pool<4 && probe_index>=counts[probe_pool]) { probe_pool++; probe_index=0; }
             if (probe_pool<4) {
                 struct dns_job job={0}; job.probe=true; job.pool=probe_pool; job.index=probe_index++;

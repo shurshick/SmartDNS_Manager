@@ -13,7 +13,6 @@
   --action-fill:linear-gradient(112deg,#6049dc,#414fb6 50%,#087e91);
   --hero-fill:linear-gradient(118deg,#634bdb 0%,#4a56b8 50%,#087e91 100%);
 }
-body {font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
 .shell {max-width:1640px;margin-inline:auto}
 #sidebar {background:var(--bg);border:0}
 .logo,nav a.active,button.primary,.button.primary {background:var(--action-fill);color:#fff;border-color:transparent}
@@ -73,8 +72,8 @@ body[data-dashboard=ready] .overview-metrics .card:nth-child(2) .value {
 }
 .overview-metrics .card:nth-child(2) :is(.label,.sub,.metric-icon) {color:white}
 .overview-metrics .card:nth-child(2) .metric-icon {background:#ffffff20}
-body[data-dashboard=ready] .overview-metrics .label {font-size:12px}
-body[data-dashboard=ready] .overview-metrics .sub {font-size:11px}
+body[data-dashboard=ready] .overview-metrics .label {font-size:var(--type-sub)}
+body[data-dashboard=ready] .overview-metrics .sub {font-size:var(--type-sub)}
 @media(min-width:1200px) and (min-height:720px) {
   body[data-dashboard=ready] #content {grid-template-rows:auto auto auto minmax(min-content,1fr)}
   body[data-dashboard=ready] .chart-panel .chart-canvas {flex:1 1 0;min-height:100px}
@@ -119,9 +118,9 @@ body[data-dashboard=ready] .overview-metrics .sub {font-size:11px}
   body[data-dashboard=ready] .dashboard-grid {grid-template-columns:minmax(0,1fr)}
 }
 @media(max-width:900px) {
-  .shell {max-width:760px;padding:0 14px}
+  .shell {position:relative;max-width:760px;padding:0 14px}
   #sidebar {position:static;inset:auto;transform:none;width:auto;height:auto;overflow:visible;padding:14px 0 6px}
-  #sidebar .brand {padding:0 0 10px;width:max-content;font-size:18px;letter-spacing:-.03em}
+  #sidebar .brand {padding:0 0 10px;width:max-content;max-width:calc(100% - 52px);font-size:18px;letter-spacing:-.03em}
   #sidebar .brand b {display:inline;font-size:inherit}
   #sidebar .brand small {margin-top:2px}
   #sidebar .logo {width:39px;height:39px}
@@ -132,10 +131,16 @@ body[data-dashboard=ready] .overview-metrics .sub {font-size:11px}
   .workspace {margin:0;min-width:0}
   .topbar {background:transparent;padding:10px 0 14px;min-height:0;flex-wrap:wrap}
   main,body[data-dashboard=ready] main {padding:0 0 24px}
-  .top-actions {flex-wrap:wrap}
+  .top-actions {display:contents}
+  #theme {position:absolute;z-index:3;top:14px;right:14px;width:44px!important;height:44px}
+  body[data-dashboard=ready] .overview-metrics .value {font-size:clamp(23px,6vw,32px)}
+  body[data-dashboard=ready] .overview-metrics .card:nth-child(2) .value {font-size:clamp(34px,10vw,50px)}
 }
 @media(max-width:640px) {
   .shell {padding:0 12px}
+  #theme {right:12px}
+  .group-presets .panel-head,.group-presets>.actions {display:grid;grid-template-columns:minmax(0,1fr)}
+  .group-presets button {width:100%;justify-content:center;text-align:center}
   body[data-dashboard=ready] .overview-metrics {
     grid-template-columns:repeat(2,minmax(0,1fr));
     grid-template-areas:"total total" "rate cache" "latency errors" "rules rules";

@@ -300,7 +300,17 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   backups=request(base,'/api/backups');assert backups
   snapshot=request(base,'/api/action','POST',{'action':'backup'})
   assert snapshot['config']['query_log_enabled'] is True,snapshot['config']['query_log_enabled']
+  export_journal='/api/export?kind=journal'
+  # Fill and wrap the ring before exporting with recording switched off.
+  for _ in range(1025):
+   query(('127.0.0.1',dns_port),'manual.test')
   request(base,'/api/journal','POST',{'enabled':False})
+  with OPENER.open(base+export_journal,timeout=10) as download:
+   assert download.headers.get_filename()=='smartdns-journal.json'
+   rows=json.load(download)
+  ids=[row['id'] for row in rows]
+  assert len(ids)==1024 and ids==sorted(set(ids),reverse=True)
+  assert rows[:50]==request(base,'/api/runtime?limit=50')['rows']
   archive=request(base,'/api/export?kind=archive',raw=True)
   with tarfile.open(fileobj=io.BytesIO(archive),mode='r:gz') as tar:assert set(tar.getnames())=={'snapshot.json','config.json','active.hosts'}
   cfg=request(base,'/api/config');cfg['disabled_imported_groups']=[gid];request(base,'/api/config','PUT',cfg)
@@ -313,9 +323,28 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   assert query(('127.0.0.1',dns_port),'dual.test')[-4:]==socket.inet_aton('1.1.1.1')
   profile=request(base,'/api/dns-profile')
   assert profile['server_selection']=='ordered'
+  assert profile['gateway_selection']=='ordered' and profile['gateway_endpoints']==[]
+  saved_conf=conf.read_bytes()
+  gateway=['https://location.cloudflare-gateway.com/dns-query','tls://location.cloudflare-gateway.com']
+  try:
+   conf.write_bytes(saved_conf+f'gateway_endpoint {gateway[0]}\n'.encode())
+   legacy=request(base,'/api/dns-profile')
+   assert legacy['gateway_endpoints']==gateway[:1] and legacy['endpoint']==gateway[0]
+   conf.write_bytes(saved_conf+('gateway_selection fastest\n'+''.join(f'gateway_endpoint {url}\n' for url in gateway)).encode())
+   mixed=request(base,'/api/dns-profile')
+   assert mixed['gateway_endpoints']==gateway and mixed['gateway_selection']=='fastest'
+   assert mixed['server_selection']=='ordered' and mixed['endpoint']==gateway[0]
+  finally:
+   conf.write_bytes(saved_conf)
+  for changes in ({'gateway_endpoints':[]},{'gateway_endpoints':[gateway[0],42]},
+                  {'gateway_endpoints':[gateway[0],'tls://dns.example.com']},
+                  {'gateway_selection':'invalid','gateway_endpoints':gateway}):
+   request(base,'/api/dns-profile','PUT',{**profile,'mode':'gateway',**changes},expected=400)
+  assert request(base,'/api/dns-profile')==profile
   request(base,'/api/dns-profile','PUT',{**profile,'server_selection':'invalid'},expected=400)
   bad=copy.deepcopy(profile);bad['upstreams']=['https://127.0.0.1:9/dns-query'];request(base,'/api/dns-profile','PUT',bad,expected=400);assert request(base,'/api/dns-profile')==profile
   request(base,'/api/journal','POST',{'enabled':False,'clear':True});request(base,'/api/cache','POST',{})
+  assert request(base,export_journal)==[]
   request(base,'/api/action','POST',{'action':'engine','command':'stop'});assert request(base,'/api/status')['dns_running'] is False
   request(base,'/api/action','POST',{'action':'engine','command':'start'});assert request(base,'/api/status')['dns_ok']
   assert request(base,'/api/runtime?summary=1')['logging'] is False

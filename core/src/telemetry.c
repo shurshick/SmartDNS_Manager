@@ -152,6 +152,21 @@ void telemetry_record(struct telemetry *t,struct json_object *event) {
     }
 }
 
+struct json_object *telemetry_journal_rows(const struct telemetry *t) {
+    struct json_object *rows=json_object_new_array_ext((int)t->used);
+    if (!rows) return NULL;
+    for (size_t i=0;i<t->used;i++) {
+        size_t index=(t->next+DNS_JOURNAL_CAPACITY-1-i)%DNS_JOURNAL_CAPACITY;
+        struct json_object *entry=json_object_get(t->events[index]);
+        if (json_object_array_add(rows,entry)) {
+            json_object_put(entry);
+            json_object_put(rows);
+            return NULL;
+        }
+    }
+    return rows;
+}
+
 static bool contains_search(const char *text,const char *search,size_t length) {
     for (; text && *text; text++)
         if (!strncasecmp(text,search,length)) return true;
