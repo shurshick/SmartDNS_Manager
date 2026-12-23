@@ -5,7 +5,6 @@ tls://api.magicinfo.art
 tls://dns.dagami.ru
 tls://luma.dagami.ru
 tls://doh.dagami.ru
-tls://dagami.best:853
 tls://lunemi.ru
 tls://dns.wlrus.cfd
 tls://dns.geodema.love
