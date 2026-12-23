@@ -30,6 +30,7 @@ https://xbox-dns.ru/dns-query
 h3://eu.geohide.ru/dns-query
 h3://dns.geohide.ru/dns-query
 h3://dns.meoww.cfd/dns-query
+quic://dagami.best:853
 quic://lunemi.ru:853
 quic://dns.bezmezhau.com:853
 quic://dns2.xrock.cc
@@ -41,6 +42,7 @@ tls://api.magicinfo.art
 tls://dns.dagami.ru
 tls://luma.dagami.ru
 tls://doh.dagami.ru
+tls://dagami.best:853
 tls://lunemi.ru
 tls://dns.wlrus.cfd
 tls://dns.geodema.love
