@@ -357,12 +357,12 @@
         {
           "protocol": "doh",
           "url": "https://dns.zapret.moe/dns-query",
-          "status": "unavailable",
+          "status": "confirmed",
           "services": [
             "chatgpt"
           ],
           "local_transport_ok": true,
-          "reachability": "unreachable"
+          "reachability": "reachable"
         }
       ]
     },
