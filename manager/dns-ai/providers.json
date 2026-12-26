@@ -24,31 +24,31 @@
         {
           "protocol": "doh3",
           "url": "h3://dns.dns-ai.ru/dns-query",
-          "status": "unavailable",
+          "status": "confirmed",
           "services": [
             "chatgpt",
             "claude"
           ],
           "local_transport_ok": true,
-          "reachability": "unreachable"
+          "reachability": "reachable"
         },
         {
           "protocol": "doh",
           "url": "https://dns.dns-ai.ru/dns-query",
-          "status": "unavailable",
-          "reachability": "unreachable"
+          "status": "experimental",
+          "reachability": "reachable"
         },
         {
           "protocol": "doq",
           "url": "quic://dns.dns-ai.ru:853",
-          "status": "unavailable",
-          "reachability": "unreachable"
+          "status": "experimental",
+          "reachability": "reachable"
         },
         {
           "protocol": "dot",
           "url": "tls://dns.dns-ai.ru",
-          "status": "unavailable",
-          "reachability": "unreachable"
+          "status": "experimental",
+          "reachability": "reachable"
         },
         {
           "protocol": "doh",

@@ -1,3 +1,4 @@
+quic://dns.dns-ai.ru:853
 quic://dagami.best:853
 quic://lunemi.ru:853
 quic://dns.bezmezhau.com:853
