@@ -35,8 +35,8 @@
         {
           "protocol": "doh",
           "url": "https://dns.dns-ai.ru/dns-query",
-          "status": "experimental",
-          "reachability": "reachable"
+          "status": "unavailable",
+          "reachability": "unreachable"
         },
         {
           "protocol": "doq",
