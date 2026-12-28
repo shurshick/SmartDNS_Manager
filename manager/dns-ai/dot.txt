@@ -1,4 +1,3 @@
-tls://dns.dns-ai.ru
 tls://free.pereval.top
 tls://pereval.portbuddy.tech
 tls://dns.magicdns.ru

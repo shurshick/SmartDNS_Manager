@@ -24,13 +24,13 @@
         {
           "protocol": "doh3",
           "url": "h3://dns.dns-ai.ru/dns-query",
-          "status": "confirmed",
+          "status": "unavailable",
           "services": [
             "chatgpt",
             "claude"
           ],
           "local_transport_ok": true,
-          "reachability": "reachable"
+          "reachability": "unreachable"
         },
         {
           "protocol": "doh",
@@ -41,14 +41,14 @@
         {
           "protocol": "doq",
           "url": "quic://dns.dns-ai.ru:853",
-          "status": "experimental",
-          "reachability": "reachable"
+          "status": "unavailable",
+          "reachability": "unreachable"
         },
         {
           "protocol": "dot",
           "url": "tls://dns.dns-ai.ru",
-          "status": "experimental",
-          "reachability": "reachable"
+          "status": "unavailable",
+          "reachability": "unreachable"
         },
         {
           "protocol": "doh",
@@ -95,7 +95,8 @@
             "grok",
             "openrouter"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
@@ -302,7 +303,8 @@
             "grok",
             "openrouter"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
@@ -334,7 +336,8 @@
             "grok",
             "openrouter"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
