@@ -30,7 +30,7 @@ version=$(cat "$here/VERSION")
 rel=packages/smartdns-manager-v$version-$platform-$arch.tar.gz
 archive=$here/$rel
 expected=$(awk -v f="$rel" '$2==f {print $1}' "$here/SHA256SUMS")
-[ "${#expected}" = 64 ] && [ -f "$archive" ] || { echo 'Нет пакета для этой платформы/архитектуры'; exit 1; }
+if [ "${#expected}" != 64 ] || [ ! -f "$archive" ]; then echo 'Нет пакета для этой платформы/архитектуры'; exit 1; fi
 actual=$(sha256sum "$archive" | awk '{print $1}')
 [ "$actual" = "$expected" ] || { echo 'Пакет повреждён'; exit 1; }
 temp=$(mktemp -d /tmp/smartdns-local.XXXXXX)

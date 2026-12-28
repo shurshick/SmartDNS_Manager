@@ -15,9 +15,11 @@
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
@@ -27,9 +29,11 @@
 
 static SSL_CTX *tls_context;
 static pthread_mutex_t tls_context_lock=PTHREAD_MUTEX_INITIALIZER;
+_Atomic bool stopping;
 static _Thread_local int cancellation_fd=-1;
 void dns_set_cancel_fd(int fd) { cancellation_fd=fd; }
 bool dns_cancelled(void) {
+    if (atomic_load(&stopping)) return true;
     if (cancellation_fd<0) return false;
     struct pollfd fd={cancellation_fd,POLLIN,0};
     return poll(&fd,1,0)>0;
@@ -43,11 +47,14 @@ uint64_t dns_now_ms(void) {
 }
 /* One-shot timer on the calling worker. Fast exchanges allocate no
  * helper, pipes or packet buffers. Always disarm before leaving the caller. */
-static _Thread_local struct {
-    uint64_t at;
-    void (*callback)(void *);
-    void *arg;
-} timer;
+static _Thread_local struct dns_task standalone;
+_Thread_local struct dns_task *dns_current;
+#define timer ((dns_current ? dns_current : &standalone)->alarm)
+
+int dns_poll(struct pollfd *set,nfds_t count,int ms) {
+    if (dns_current && ms>0) return dns_current->suspend(set,count,ms);
+    return poll(set,count,ms);
+}
 
 void dns_on_wait(uint64_t at,void (*callback)(void *),void *arg) {
     timer.at=at; timer.callback=callback; timer.arg=arg;
@@ -66,11 +73,14 @@ uint64_t dns_wait_slice(uint64_t now,uint64_t remaining) {
 int dns_wait(int fd, short events, uint64_t deadline) {
     for (;;) {
         uint64_t now = dns_now_ms();
-        if (now >= deadline) return -1;
+        if (now >= deadline || dns_cancelled()) return -1;
         struct pollfd ready[2] = {{fd, events, 0},{cancellation_fd,POLLIN,0}};
         uint64_t remaining = deadline - now;
         uint64_t slice=dns_wait_slice(now,remaining);
-        int result = poll(ready, 2, (int)(slice > 10000 ? 10000 : slice));
+        int result = dns_poll(ready, 2, (int)(slice > 10000 ? 10000 : slice));
+        if (dns_current && dns_current->flush) return -1;
+        if (dns_cancelled()) return -1;
+        if (dns_now_ms() >= deadline) return -1;
         if (!result && slice<remaining) continue;
         if (result < 0 && errno == EINTR) continue;
         return result > 0 && !(ready[1].revents&POLLIN) && (ready[0].revents & events) ? 0 : -1;
@@ -87,6 +97,7 @@ int transport_init(const char *cafile) {
     tls_context = SSL_CTX_new(TLS_client_method());
     if (!tls_context) return -1;
     SSL_CTX_set_verify(tls_context, SSL_VERIFY_PEER, NULL);
+    SSL_CTX_set_mode(tls_context,SSL_MODE_RELEASE_BUFFERS);
     SSL_CTX_set_min_proto_version(tls_context, TLS1_2_VERSION);
     SSL_CTX_set_session_cache_mode(tls_context, SSL_SESS_CACHE_OFF);
     SSL_CTX_set1_groups_list(tls_context, "X25519:P-256:P-384");
@@ -108,8 +119,11 @@ int transport_init(const char *cafile) {
     ERR_clear_error();
     return added ? 0 : -1;
 }
-void transport_cleanup(void) {
+void transport_release_client(void) {
     SSL_CTX_free(tls_context); tls_context = NULL;
+}
+void transport_cleanup(void) {
+    transport_release_client();
     ngtcp2_crypto_ossl_free();
 }
 SSL_CTX *transport_tls_context(void) {
@@ -196,7 +210,14 @@ int dns_mark_upstream(int fd, const char *ip, unsigned *applied_mark) {
     errno=saved;
     return -1;
 }
-static int open_numeric(const char *ip, const char *port, int type, uint64_t deadline, unsigned *mode) {
+static uint16_t socket_port(int fd) {
+    struct sockaddr_storage local;
+    socklen_t len=sizeof(local);
+    if (getsockname(fd,(struct sockaddr *)&local,&len)) return 0;
+    return ntohs(local.ss_family==AF_INET ? ((struct sockaddr_in *)&local)->sin_port :
+                 ((struct sockaddr_in6 *)&local)->sin6_port);
+}
+static int open_numeric(const char *ip, const char *port, int type, uint64_t deadline, unsigned *mode, struct address_timing *t) {
     struct addrinfo hints = {0}, *addr = NULL;
     hints.ai_socktype = type; hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
     if (getaddrinfo(ip, port, &hints, &addr)) return -1;
@@ -204,8 +225,11 @@ static int open_numeric(const char *ip, const char *port, int type, uint64_t dea
     if (fd < 0) { freeaddrinfo(addr); return -1; }
     if (dns_mark_upstream(fd,ip,mode)) goto failed;
     if (fcntl(fd, F_SETFL, O_NONBLOCK)) goto failed;
-    if (connect(fd, addr->ai_addr, addr->ai_addrlen)) {
-        if (errno != EINPROGRESS || dns_wait(fd, POLLOUT, deadline)) goto failed;
+    int rc=connect(fd, addr->ai_addr, addr->ai_addrlen);
+    int saved_errno=errno;
+    if (t) t->local_port=socket_port(fd);
+    if (rc) {
+        if (saved_errno != EINPROGRESS || dns_wait(fd, POLLOUT, deadline)) goto failed;
         int error = 0; socklen_t size = sizeof(error);
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) || error) goto failed;
     }
@@ -227,7 +251,7 @@ static int socket_exact(int fd, uint8_t *data, size_t length, bool write, uint64
     }
     return 0;
 }
-static bool matching_response(const uint8_t *q, size_t qsize, const uint8_t *r, size_t rsize) {
+bool matching_response(const uint8_t *q, size_t qsize, const uint8_t *r, size_t rsize) {
     struct dns_question a, b;
     return !dns_question(q, qsize, &a) && !dns_question(r, rsize, &b) && !dns_validate(r,rsize) &&
         dns_u16(q) == dns_u16(r) && (dns_u16(r+2) & 0x8000) &&
@@ -243,9 +267,10 @@ static bool valid_response(const uint8_t *q, size_t qsize, const uint8_t *r, siz
 }
 static int bootstrap_tcp(const char *server, const uint8_t *query, size_t length,
                          uint8_t *answer, size_t *size, uint64_t deadline) {
+    if (dns_cancelled()) return -1;
     char host[256], port[6];
     if (numeric_address(server,host,port,"53")) return -1;
-    int fd = open_numeric(host,port,SOCK_STREAM,deadline,NULL);
+    int fd = open_numeric(host,port,SOCK_STREAM,deadline,NULL,NULL);
     if (fd < 0) return -1;
     uint8_t header[2]; dns_put16(header,(uint16_t)length);
     int result = socket_exact(fd,header,2,true,deadline) ||
@@ -260,9 +285,10 @@ static int bootstrap_tcp(const char *server, const uint8_t *query, size_t length
 }
 static int bootstrap_udp_until(const char *server, const uint8_t *query, size_t length,
                        uint8_t answer[DNS_MAX_PACKET], size_t *answer_length, uint64_t deadline) {
+    if (dns_cancelled()) return -1;
     char host[256], port[6];
     if (numeric_address(server,host,port,"53")) return -1;
-    int fd = open_numeric(host,port,SOCK_DGRAM,deadline,NULL);
+    int fd = open_numeric(host,port,SOCK_DGRAM,deadline,NULL,NULL);
     if (fd < 0) return -1;
     ssize_t size = -1;
     if (send(fd,query,length,0) == (ssize_t)length && !dns_wait(fd,POLLIN,deadline))
@@ -293,12 +319,16 @@ void upstream_key(const struct upstream *server, char key[2048]) {
         inet_ntop(AF_INET6,address,host,sizeof(host));
     for (char *p=host;*p;p++) if (*p>='A' && *p<='Z') *p+=(char)('a'-'A');
     snprintf(key,2048,"%u:[%s]:%ld%s",(unsigned)server->protocol,host,
-             strtol(server->port,NULL,10),server->path);
+             strtol(server->port,NULL,10),upstream_path(server));
 }
+struct upstream_url {
+    atomic_uint refs;
+    char text[];
+};
 int upstream_init(struct upstream *s, const char *url) {
     memset(s,0,sizeof(*s)); s->fd = -1;
-    if (strlen(url) >= sizeof(s->url)) return -1;
-    strcpy(s->url,url);
+    size_t url_size=strlen(url);
+    if (url_size>=2048) return -1;
     const char *authority;
     if (!strncmp(url,"quic://",7)) { s->protocol=DNS_DOQ; authority=url+7; }
     else if (!strncmp(url,"tls://",6)) { s->protocol=DNS_DOT; authority=url+6; }
@@ -315,14 +345,19 @@ int upstream_init(struct upstream *s, const char *url) {
     bool http = s->protocol==DNS_DOH || s->protocol==DNS_DOH3;
     if (numeric_address(address,s->host,s->port,http ? "443" : "853")) return -1;
     if (http) {
-        if (!path || strlen(path)>=sizeof(s->path)) return -1;
+        if (!path || strlen(path)>=1536) return -1;
         if (s->protocol==DNS_DOH3) {
             if (path[1]==0) return -1;
             for (const unsigned char *p=(const unsigned char *)path; *p; p++)
                 if (*p<=0x20 || *p>=0x7f) return -1;
         }
-        strcpy(s->path,path);
     } else if (path) return -1;
+    s->url_storage=malloc(sizeof(*s->url_storage)+url_size+1);
+    if (!s->url_storage) return -1;
+    atomic_init(&s->url_storage->refs,1);
+    memcpy(s->url_storage->text,url,url_size+1);
+    s->url=s->url_storage->text;
+    s->path_offset=(uint16_t)(path ? (size_t)(path-url) : url_size);
     return 0;
 }
 void upstream_disconnect(struct upstream *s) {
@@ -335,7 +370,16 @@ void upstream_disconnect(struct upstream *s) {
     s->tls=NULL; s->fd=-1; s->quic=NULL;
     s->ai_tls_uses=0;
 }
-void upstream_free(struct upstream *s) { upstream_disconnect(s); }
+void upstream_retain_url(struct upstream *s) {
+    if (s->url_storage) atomic_fetch_add_explicit(&s->url_storage->refs,1,memory_order_relaxed);
+}
+void upstream_free(struct upstream *s) {
+    upstream_disconnect(s);
+    if (s->url_storage && atomic_fetch_sub_explicit(&s->url_storage->refs,1,memory_order_acq_rel)==1)
+        free(s->url_storage);
+    s->url_storage=NULL;
+    s->url=NULL;
+}
 
 /* OpenSSL's error queue is thread-local and can be overwritten by cleanup. */
 struct tls_failure tls_failure_capture(SSL *ssl,const char *stage,int category,int saved_errno,unsigned alert) {
@@ -374,7 +418,7 @@ static int ssl_wait(struct upstream *s,int result,uint64_t deadline,const char *
 }
 static int tls_connect(struct upstream *s, const char *ip, uint64_t deadline, struct address_timing *t) {
     uint64_t start=dns_now_ms();
-    s->fd = open_numeric(ip,s->port,SOCK_STREAM,deadline,&s->isolation_mark);
+    s->fd = open_numeric(ip,s->port,SOCK_STREAM,deadline,&s->isolation_mark,t);
     if (t) t->tcp_ms=(unsigned)(dns_now_ms()-start);
     if (s->fd<0) return -1;
     /* DoH headers and DoT length prefixes are sent before the DNS payload. */
@@ -488,7 +532,7 @@ static int doh_exchange(struct upstream *s,const uint8_t *query,size_t size,
         "POST %s HTTP/1.1\r\nHost: %s%s%s:%s\r\n"
         "Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n"
         "Accept-Encoding: identity\r\nContent-Length: %zu\r\nConnection: keep-alive\r\n\r\n",
-        s->path,ipv6 ? "[" : "",s->host,ipv6 ? "]" : "",s->port,size);
+        upstream_path(s),ipv6 ? "[" : "",s->host,ipv6 ? "]" : "",s->port,size);
     if (n<=0 || n>=(int)sizeof(header) ||
         tls_exact(s,(uint8_t *)header,(size_t)n,true,deadline) ||
         tls_exact(s,(uint8_t *)query,size,true,deadline)) return -1;
@@ -639,7 +683,7 @@ static int lookup_addresses(struct upstream *s,const struct bootstrap_servers *b
     }
     uint64_t now=dns_now_ms();
     if (s->address_count && now<s->address_expires) return 0;
-    struct pollfd fds[32];
+    struct pollfd fds[33];
     const char *servers[32];
     uint8_t questions[2][512]; size_t question_size[2];
     uint16_t id;
@@ -654,7 +698,7 @@ static int lookup_addresses(struct upstream *s,const struct bootstrap_servers *b
         char host[256],port[6];
         if (numeric_address(boot->addresses[i],host,port,"53")) continue;
         for (unsigned family=0;family<2;family++) {
-            int fd=open_numeric(host,port,SOCK_DGRAM,expires,NULL);
+            int fd=open_numeric(host,port,SOCK_DGRAM,expires,NULL,NULL);
             if (fd<0) continue;
             if (send(fd,questions[family],question_size[family],0)!=(ssize_t)question_size[family]) {
                 close(fd); continue;
@@ -667,10 +711,16 @@ static int lookup_addresses(struct upstream *s,const struct bootstrap_servers *b
     char found[16][INET6_ADDRSTRLEN]; size_t count=0;
     uint32_t ttl=300; bool answered[2]={false,false};
     size_t pending=used;
-    while (wire && pending) {
+    while (wire && pending && !dns_cancelled()) {
         uint64_t current=dns_now_ms();
         if (current>=expires) break;
-        int ready=poll(fds,(nfds_t)used,(int)(expires-current));
+        nfds_t nfds=(nfds_t)used;
+        if (cancellation_fd>=0) {
+            fds[used]=(struct pollfd){cancellation_fd,POLLIN,0};
+            nfds=(nfds_t)used+1;
+        }
+        int ready=dns_poll(fds,nfds,(int)(expires-current));
+        if (dns_cancelled()) break;
         if (ready<0 && errno==EINTR) continue;
         if (ready<=0) break;
         for (size_t i=0;i<used;i++) {
@@ -694,9 +744,9 @@ static int lookup_addresses(struct upstream *s,const struct bootstrap_servers *b
         if (count && expires>dns_now_ms()+200) expires=dns_now_ms()+200;
     }
     for (size_t i=0;i<used;i++) if (fds[i].fd>=0) close(fds[i].fd);
-    if (wire && !count) {
-        for (unsigned family=0;family<2 && dns_now_ms()<deadline;family++) {
-            for(size_t i=0;i<boot->count && dns_now_ms()<deadline;i++) {
+    if (wire && !count && !dns_cancelled()) {
+        for (unsigned family=0;family<2 && dns_now_ms()<deadline && !dns_cancelled();family++) {
+            for(size_t i=0;i<boot->count && dns_now_ms()<deadline && !dns_cancelled();i++) {
                 size_t size=0;
                 uint64_t current=dns_now_ms();if(current>=deadline)break;
                 uint64_t remaining=deadline-current;
@@ -727,23 +777,28 @@ struct race_result {
     const uint8_t *query;
     size_t query_size,answer_size,index;
     uint64_t deadline;
-    uint8_t answer[DNS_MAX_PACKET];
+    uint8_t *answer;
     int cancel[2],result;
     bool done,started;
     pthread_t thread;
 };
 struct address_race {
     pthread_mutex_t mutex;
-    pthread_cond_t changed;
+    int completed;
     struct race_result attempts[2];
+    uint8_t secondary[DNS_MAX_PACKET];
+    uint8_t extra[];
 };
 static struct address_timing *next_timing(struct upstream *s) {
     if (!s->trace || s->trace->count>=sizeof(s->trace->addresses)/sizeof(s->trace->addresses[0])) return NULL;
     return &s->trace->addresses[s->trace->count++];
 }
-static void begin_timing(struct address_timing *t,const char *ip,uint64_t start,uint64_t deadline,bool open) {
+static void begin_timing(struct address_timing *t,const struct upstream *s,const char *ip,uint64_t start,uint64_t deadline,bool open) {
     if (!t) return;
-    *t=(struct address_timing){0};
+    struct timespec wall={0};
+    clock_gettime(CLOCK_REALTIME,&wall);
+    *t=(struct address_timing){.started_unix_ms=(uint64_t)wall.tv_sec*1000+wall.tv_nsec/1000000,
+        .remote_port=(uint16_t)atoi(s->port),.local_port=open && s->tls ? socket_port(s->fd) : 0};
     snprintf(t->ip,sizeof(t->ip),"%s",ip);
     t->timeout_ms=deadline>start ? (unsigned)(deadline-start) : 0;
     t->open=open;
@@ -751,12 +806,14 @@ static void begin_timing(struct address_timing *t,const char *ip,uint64_t start,
 static int exchange_address(struct upstream *s,const char *ip,const uint8_t *query,size_t length,
                             uint8_t *answer,size_t *answer_length,uint64_t deadline,struct address_timing *t) {
     uint64_t start=dns_now_ms();
-    begin_timing(t,ip,start,deadline,false);
+    begin_timing(t,s,ip,start,deadline,false);
     /* Keep the reason from the current attempt, not a discarded idle socket. */
     s->health.tls_error=(struct tls_failure){0};
     if (s->protocol==DNS_DOQ || s->protocol==DNS_DOH3) {
         int rc=quic_exchange(s,ip,query,length,answer,answer_length,deadline);
         if (t) {
+            t->local_port=s->quic_port;
+            t->open=s->health.reused;
             t->tls_ms=s->health.connect_ms;
             t->exchange_ms=s->health.exchange_ms;
         }
@@ -792,7 +849,8 @@ static void *race_address(void *opaque) {
         attempt->result=-1;
     pthread_mutex_lock(&attempt->race->mutex);
     attempt->done=true;
-    pthread_cond_signal(&attempt->race->changed);
+    uint64_t tick=1;
+    while (write(attempt->race->completed,&tick,sizeof(tick))<0 && errno==EINTR) {}
     pthread_mutex_unlock(&attempt->race->mutex);
     return NULL;
 }
@@ -801,9 +859,13 @@ static bool address_replied(int result) {
 }
 static int race_families(struct upstream *server,size_t v4,size_t v6,const uint8_t *query,size_t size,
                           uint8_t *answer,size_t *answer_size,uint64_t deadline) {
-    struct address_race *race=calloc(1,sizeof(*race));
+    uintptr_t q=(uintptr_t)query,a=(uintptr_t)answer;
+    bool overlap=q<=a ? a-q<size : q-a<DNS_MAX_PACKET;
+    struct address_race *race=calloc(1,sizeof(*race)+(overlap ? DNS_MAX_PACKET : 0));
     if (!race) return -1;
-    pthread_mutex_init(&race->mutex,NULL); pthread_cond_init(&race->changed,NULL);
+    race->completed=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
+    if (race->completed<0) { free(race); return -1; }
+    pthread_mutex_init(&race->mutex,NULL);
     pthread_attr_t attributes;
     pthread_attr_init(&attributes); pthread_attr_setstacksize(&attributes,256*1024);
     int winner=-1;
@@ -811,25 +873,23 @@ static int race_families(struct upstream *server,size_t v4,size_t v6,const uint8
         struct race_result *attempt=&race->attempts[i];
         attempt->cancel[0]=attempt->cancel[1]=-1;
         attempt->race=race; attempt->connection=*server;
+        /* The caller and its immutable URL survive until both threads join. */
         attempt->connection.tls=NULL; attempt->connection.quic=NULL; attempt->connection.fd=-1;
         attempt->index=i ? v6 : v4;
         attempt->query=query; attempt->query_size=size; attempt->deadline=deadline;
+        attempt->answer=i ? race->secondary : overlap ? race->extra : answer;
         attempt->result=-1;
     }
     for (unsigned i=0;i<2;i++) if (pipe(race->attempts[i].cancel)) goto done;
     if (pthread_create(&race->attempts[0].thread,&attributes,race_address,&race->attempts[0])) goto done;
     race->attempts[0].started=true;
-    struct timespec wake;
-    clock_gettime(CLOCK_REALTIME,&wake);
-    wake.tv_nsec+=200000000;
-    if (wake.tv_nsec>=1000000000) { wake.tv_nsec-=1000000000; wake.tv_sec++; }
+    uint64_t now=dns_now_ms();
+    uint64_t stagger=now+family_delay(now,deadline);
+    dns_wait(race->completed,POLLIN,stagger<deadline ? stagger : deadline);
     pthread_mutex_lock(&race->mutex);
-    while (!race->attempts[0].done) {
-        if (pthread_cond_timedwait(&race->changed,&race->mutex,&wake)==ETIMEDOUT) break;
-    }
     if (race->attempts[0].done && address_replied(race->attempts[0].result)) winner=0;
     pthread_mutex_unlock(&race->mutex);
-    if (winner==0) goto done;
+    if (winner==0 || dns_cancelled() || dns_now_ms()>=deadline) goto done;
     if (pthread_create(&race->attempts[1].thread,&attributes,race_address,&race->attempts[1])) goto done;
     race->attempts[1].started=true;
     pthread_mutex_lock(&race->mutex);
@@ -838,16 +898,13 @@ static int race_families(struct upstream *server,size_t v4,size_t v6,const uint8
             if (race->attempts[i].done && address_replied(race->attempts[i].result) &&
                 (winner<0 || !race->attempts[i].result)) winner=(int)i;
         if (winner>=0 || (race->attempts[0].done && race->attempts[1].done)) break;
-        if (dns_cancelled()) break;
-        if (!timer.callback && cancellation_fd<0) {
-            pthread_cond_wait(&race->changed,&race->mutex);
-        } else {
-            uint64_t wait=dns_wait_slice(dns_now_ms(),50);
-            clock_gettime(CLOCK_REALTIME,&wake);
-            wake.tv_nsec+=(long)wait*1000000L;
-            if (wake.tv_nsec>=1000000000) { wake.tv_nsec-=1000000000; wake.tv_sec++; }
-            pthread_cond_timedwait(&race->changed,&race->mutex,&wake);
-        }
+        if (dns_cancelled() || dns_now_ms()>=deadline) break;
+        uint64_t tick;
+        while (read(race->completed,&tick,sizeof(tick))<0 && errno==EINTR) {}
+        pthread_mutex_unlock(&race->mutex);
+        int failed=dns_wait(race->completed,POLLIN,deadline);
+        pthread_mutex_lock(&race->mutex);
+        if (failed) break;
     }
     pthread_mutex_unlock(&race->mutex);
 done:
@@ -860,23 +917,41 @@ done:
     for (unsigned i=0;i<2;i++) {
         struct race_result *attempt=&race->attempts[i];
         if (attempt->started) pthread_join(attempt->thread,NULL);
+    }
+    for (unsigned i=0;i<2;i++) {
+        struct race_result *attempt=&race->attempts[i];
         if (attempt->started && server->trace) {
             struct address_timing *t=next_timing(server);
             if (t) *t=attempt->timing;
         }
+        /* Preserve one coherent sample. A failed IPv6 handshake must
+         * not overwrite a full IPv4 exchange (or vice versa). */
+        const struct upstream_health *leg=&attempt->connection.health;
+        if ((int)i==winner || (winner<0 && attempt->started &&
+            (!attempt->timing.cancelled || dns_now_ms()>=deadline) &&
+            (leg->exchange_ms>server->health.exchange_ms ||
+             (leg->exchange_ms==server->health.exchange_ms &&
+              (leg->wire.measured || leg->connect_ms>server->health.connect_ms))))) {
+            server->health.wire=leg->wire;
+            server->health.exchange_ms=leg->exchange_ms;
+            server->health.connect_ms=leg->connect_ms;
+        }
         if ((int)i==winner) {
             server->tls=attempt->connection.tls; server->fd=attempt->connection.fd;
             server->quic=attempt->connection.quic;
+            server->quic_port=attempt->connection.quic_port;
+            server->health.reused=attempt->connection.health.reused;
             server->isolation_mark=attempt->connection.isolation_mark;
-            server->health.connect_ms=attempt->connection.health.connect_ms;
             server->health.http_version=attempt->connection.health.http_version;
-            server->health.exchange_ms=attempt->connection.health.exchange_ms;
-            memcpy(answer,attempt->answer,attempt->answer_size); *answer_size=attempt->answer_size;
+            if (answer!=attempt->answer) memcpy(answer,attempt->answer,attempt->answer_size);
+            *answer_size=attempt->answer_size;
             if (attempt->index) {
                 char preferred[INET6_ADDRSTRLEN]; strcpy(preferred,server->addresses[attempt->index]);
                 strcpy(server->addresses[attempt->index],server->addresses[0]); strcpy(server->addresses[0],preferred);
             }
         } else {
+            if (winner<0 && !attempt->timing.cancelled)
+                server->health.timed_out|=attempt->connection.health.timed_out;
             if (winner<0 && attempt->connection.health.http_version)
                 server->health.http_version=attempt->connection.health.http_version;
             server->health.certificate_error |= attempt->connection.health.certificate_error;
@@ -889,7 +964,7 @@ done:
         if (attempt->cancel[1]>=0) close(attempt->cancel[1]);
     }
     pthread_attr_destroy(&attributes);
-    pthread_mutex_destroy(&race->mutex); pthread_cond_destroy(&race->changed);
+    pthread_mutex_destroy(&race->mutex); close(race->completed);
     int result=winner>=0 ? race->attempts[winner].result : -1;
     free(race); return result;
 }
@@ -910,6 +985,7 @@ static int exchange_impl(struct upstream *s,const struct bootstrap_servers *boot
     if (((s->tls || s->quic) && s->isolation_mark!=dns_isolation_mark(isolation_v6(s->addresses[0])) &&
          (s->isolation_mark || dns_public_address(s->addresses[0]))) ||
         (s->last_used && start-s->last_used>upstream_idle_ms(s,false))) upstream_disconnect(s);
+    s->health.wire=(struct quic_sample){0};
     bool persistent=s->tls || s->quic;
     if (s->trace) s->trace->timeout_ms=deadline>start ? (unsigned)(deadline-start) : 0;
     int result=-1;
@@ -921,7 +997,7 @@ static int exchange_impl(struct upstream *s,const struct bootstrap_servers *boot
     s->health.timed_out=false;
     if (persistent) {
         struct address_timing *t=next_timing(s);
-        begin_timing(t,s->addresses[0],start,deadline,true);
+        begin_timing(t,s,s->addresses[0],start,deadline,true);
         if (s->protocol==DNS_DOQ || s->protocol==DNS_DOH3)
             result=quic_exchange(s,s->addresses[0],query,length,answer,answer_length,deadline);
         else if (s->protocol==DNS_DOT) result=dot_exchange(s,query,length,answer,answer_length,deadline);
@@ -929,13 +1005,18 @@ static int exchange_impl(struct upstream *s,const struct bootstrap_servers *boot
         if (s->protocol==DNS_DOT || s->protocol==DNS_DOH)
             s->health.exchange_ms=(unsigned)(dns_now_ms()-start);
         if (t) {
+            if (s->protocol==DNS_DOQ || s->protocol==DNS_DOH3) {
+                t->local_port=s->quic_port;
+                t->open=s->health.reused;
+            }
             t->tls_ms=s->health.connect_ms;
             t->exchange_ms=s->health.exchange_ms;
         }
         if (result==UPSTREAM_STREAM_REJECTED || (!result && matching_response(query,length,answer,*answer_length))) {
-            s->health.reused=s->health.connect_ms==0;
+            if (s->protocol!=DNS_DOQ && s->protocol!=DNS_DOH3) s->health.reused=s->health.connect_ms==0;
             goto done;
         }
+        if (result && s->quic && s->health.timed_out && dns_now_ms()>=deadline) goto done;
         upstream_disconnect(s);
         result=-1;
     }
@@ -978,6 +1059,8 @@ static int exchange_impl(struct upstream *s,const struct bootstrap_servers *boot
 done:
     s->last_used=dns_now_ms(); s->health.checked=time(NULL); s->health.checks++;
     s->health.failed=result!=0; s->health.latency_ms=s->last_used-start;
+    if (s->health.wire.measured && s->health.exchange_ms<=3000)
+        s->health.wire.reply_ms=s->health.exchange_ms;
     s->health.connected=s->tls || s->quic;
     s->health.timed_out=result && result!=UPSTREAM_STREAM_REJECTED && (s->health.timed_out || s->last_used>=deadline) && !dns_cancelled();
     s->health.certificate_error=result && s->health.certificate_error;

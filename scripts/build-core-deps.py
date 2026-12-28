@@ -12,6 +12,8 @@ import tarfile
 import urllib.request
 
 SOURCES = {
+    "unbound": ("1.26.3", "https://nlnetlabs.nl/downloads/unbound/unbound-1.26.3.tar.gz",
+                "9a5d920d9bfbfda561a9e14fad286f3d76906d037c5a152c75c895539da5df04"),
     "openssl": ("3.5.10", "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
                 "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"),
     "ngtcp2": ("1.26.0", "https://github.com/ngtcp2/ngtcp2/releases/download/v1.26.0/ngtcp2-1.26.0.tar.gz",
@@ -67,6 +69,67 @@ def source(root, name):
                 run(["patch", "-p1", "-i", str(patch)], cwd=directory)
     return directory
 
+def build_validator(root, target, prefix, triple, env, jobs):
+    hook = pathlib.Path(__file__).resolve().parents[1] / "third_party/patches/unbound-sdm.inc"
+    stamp = prefix / "sdm-validator.stamp"
+    digest = hashlib.sha256(hook.read_bytes() + pathlib.Path(__file__).read_bytes()).hexdigest()
+    library = prefix / "lib/libsdm_unbound.a"
+    if library.exists() and stamp.exists() and stamp.read_text() == digest:
+        return
+    with (root / "unbound-source.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        src = source(root, "unbound")
+    directory = target / ("validator-" + digest[:12])
+    shutil.copytree(src, directory, dirs_exist_ok=True)
+    net = directory / "services/outside_network.c"
+    text = net.read_text()
+    start = text.index("/* perform first network action */", text.index("serviced_timer_cb(void* arg)"))
+    text = text[:start] + hook.read_text() + "\n" + text[text.index("delete:", start):]
+    net.write_text(text.replace("void\nserviced_timer_cb(void* arg)",
+        "static void serviced_encode(struct serviced_query*, sldns_buffer*, int);\nvoid\nserviced_timer_cb(void* arg)"))
+    worker = directory / "libunbound/libworker.c"
+    text = worker.read_text().replace("/* fg query is done; exit comm base */",
+        "extern void sdm_dnssec_result(int);\n    sdm_dnssec_result(s==sec_status_secure ? 1 : s==sec_status_insecure ? 2 : 0);")
+    # The Manager hook handles all network I/O, including TLS. Avoid
+    # a second SSL_CTX and a 64k-port scan on every synchronous lookup.
+    start = text.index("#ifdef HAVE_SSL\n\tw->sslctx = connect_sslctx_create")
+    text = text[:start] + text[text.index("#endif", start)+6:]
+    text = text.replace("numports = cfg_condense_ports(cfg, &ports);",
+                        "ports = calloc(1, sizeof(*ports)); numports = ports ? 1 : 0; if (ports) ports[0] = 53000;")
+    # Foreground workers are short-lived but their region pools persist
+    # per context. Additional regions are allocated on demand.
+    for file, old, new in [
+        ("util/alloc.c", "alloc->max_reg_blocks = 100;", "alloc->max_reg_blocks = 2;"),
+        # Never turn a failed DS/DNSKEY fetch into a cached failure for
+        # an entire zone. A bogus answer still fails this validation.
+        ("validator/val_kcache.c", "struct key_entry_key* k = key_entry_copy(kkey, copy_reason);",
+         "if(key_entry_isbad(kkey)) return;\n\tstruct key_entry_key* k = key_entry_copy(kkey, copy_reason);")
+    ]:
+        path = directory / file
+        original = path.read_text()
+        if original.count(old) != 1:
+            raise RuntimeError("Unexpected validator source: " + file)
+        path.write_text(original.replace(old, new))
+    worker.write_text(text.replace("edns->bits = EDNS_DO;",
+        "extern int sdm_dnssec_do(void);\n    edns->bits = sdm_dnssec_do() ? EDNS_DO : 0;"))
+    # libexpat is only linked into unbound-anchor, never built or used here.
+    configure = directory / "configure"
+    text = configure.read_text()
+    configure.write_text(text[:text.index("# check for libexpat")] + text[text.index("# hiredis (redis C client"):])
+    args = ["./configure", "--prefix=" + str(prefix), "--with-ssl=" + str(prefix),
+            "--without-libevent", "--disable-shared", "--enable-static",
+            "--disable-flto", "--with-libunbound-only", "--disable-gost"]
+    if triple:
+        args += ["--build=x86_64-pc-linux-gnu", "--host=" + triple]
+    flags = dict(env, CPPFLAGS="-I" + str(prefix / "include"),
+                 LDFLAGS="-L" + str(prefix / "lib") + (" -static" if triple else ""))
+    run(args, cwd=directory, env=flags, log=target / "validator-config.log")
+    run(["make", "-j" + str(jobs), "libunbound.la"], cwd=directory, env=flags,
+        log=target / "validator-build.log")
+    shutil.copyfile(directory / ".libs/libunbound.a", library)
+    shutil.copyfile(directory / "libunbound/unbound.h", prefix / "include/unbound.h")
+    stamp.write_text(digest)
+
 def build(root, architecture, jobs):
     native = architecture == "native"
     triple, openssl_target, flags = (None, "linux-x86_64", []) if native else TARGETS[architecture]
@@ -101,13 +164,17 @@ def build(root, architecture, jobs):
     env.update(CC=str(cc), AR=str(ar), RANLIB=str(ranlib), CFLAGS="-Os -ffunction-sections -fdata-sections",
                LDFLAGS="-static", PKG_CONFIG_LIBDIR=str(prefix / "lib/pkgconfig"),
                PKG_CONFIG_PATH=str(prefix / "lib/pkgconfig"))
+    if not native:
+        env["CFLAGS"]="-Oz -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables"
     openssl = source(root, "openssl")
-    build_ssl = target / openssl.name
+    build_ssl = target / (openssl.name + ("" if native else "-size"))
     thread_stamp=prefix / ("openssl-threads-locks-v2.stamp" if architecture in ('mips','mipsle') else "openssl-threads-v1.stamp")
-    thread_stamp = prefix / (openssl.name + "-" + thread_stamp.name)
+    thread_stamp = prefix / (build_ssl.name + "-" + thread_stamp.name)
     if not all((prefix / "lib" / lib).exists() for lib in ("libssl.a", "libcrypto.a")) or not thread_stamp.exists():
         build_ssl.mkdir(exist_ok=True)
         ssl_env=env.copy()
+        if not native:
+            ssl_env["CFLAGS"]+=" -DOPENSSL_SMALL_FOOTPRINT"
         # Configure treats LDFLAGS=-static as an instruction to disable threads.
         # no-shared builds static libraries; the final executable supplies -static.
         ssl_env['LDFLAGS']=''
@@ -124,20 +191,24 @@ def build(root, architecture, jobs):
         if '#  define OPENSSL_THREADS' not in (prefix / 'include/openssl/configuration.h').read_text():
             raise RuntimeError('OpenSSL threading support missing')
         thread_stamp.write_text('OpenSSL threads enabled\n')
+    build_validator(root, target, prefix, triple, env, jobs)
     for name in ("ngtcp2", "nghttp2", "nghttp3", "json-c"):
         src = source(root, name)
         directory = target / name
         archive_name = {"ngtcp2": "libngtcp2_crypto_ossl.a", "nghttp2": "libnghttp2.a", "nghttp3": "libnghttp3.a", "json-c": "libjson-c.a"}
         marker = prefix / "lib" / archive_name[name]
         fixed = prefix / "json-c-f291fa8.stamp"
-        if marker.exists() and (name != "json-c" or fixed.exists()):
+        lean_quic = prefix / "ngtcp2-nomempool.stamp"
+        if marker.exists() and (name != "json-c" or fixed.exists()) and (name != "ngtcp2" or lean_quic.exists()):
             continue
         args = ["cmake", "-S", str(src), "-B", str(directory), "-G", "Ninja",
                 "-DCMAKE_TOOLCHAIN_FILE=" + str(toolchain), "-DCMAKE_BUILD_TYPE=MinSizeRel",
                 "-DCMAKE_INSTALL_PREFIX=" + str(prefix), "-DCMAKE_INSTALL_LIBDIR=lib",
                 "-DBUILD_SHARED_LIBS=OFF", "-DBUILD_TESTING=OFF"]
         if name == "ngtcp2":
-            args += ["-DENABLE_LIB_ONLY=ON", "-DENABLE_STATIC_LIB=ON", "-DENABLE_SHARED_LIB=OFF",
+            # Each DNS session carries just one live exchange. Avoid retaining
+            # blocks of streams, frames and retransmit entries per idle socket.
+            args += ["-DCMAKE_C_FLAGS=-DNOMEMPOOL", "-DENABLE_LIB_ONLY=ON", "-DENABLE_STATIC_LIB=ON", "-DENABLE_SHARED_LIB=OFF",
                      "-DENABLE_OPENSSL=ON", "-DENABLE_GNUTLS=OFF", "-DENABLE_BORINGSSL=OFF",
                      "-DENABLE_PICOTLS=OFF", "-DOPENSSL_ROOT_DIR=" + str(prefix),
                      "-DOPENSSL_USE_STATIC_LIBS=TRUE"]
@@ -150,6 +221,8 @@ def build(root, architecture, jobs):
         run(args, env=env, log=target / f"{name}-config.log")
         run(["cmake", "--build", str(directory), "-j", str(jobs)], env=env, log=target / f"{name}-build.log")
         run(["cmake", "--install", str(directory)], env=env, log=target / f"{name}-install.log")
+        if name == "ngtcp2":
+            lean_quic.write_text("ngtcp2 NOMEMPOOL\n")
         if name == "json-c":
             fixed.write_text("json-c 0.19 + upstream f291fa8: release container free\n")
     print(f"{architecture}: dependencies ready at {prefix}", flush=True)

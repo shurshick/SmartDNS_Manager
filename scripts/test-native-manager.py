@@ -6,6 +6,18 @@ from project_version import VERSION
 
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 
+# diagnose() also uses libc's resolver. Keep it off the host network, even
+# when this script is invoked directly instead of through engineering.py.
+if os.name == 'posix' and pathlib.Path('/proc/self/ns/net').exists():
+ parent=os.environ.pop('SDM_PANEL_PARENT_NET',None)
+ current=os.readlink('/proc/self/ns/net')
+ if not parent:
+  import sys
+  os.environ['SDM_PANEL_PARENT_NET']=current
+  os.execvp('unshare',['unshare','-n' if os.geteuid()==0 else '-Urn',sys.executable,*sys.argv])
+ if parent==current: raise RuntimeError('panel test requires an isolated network')
+ subprocess.run(['ip','link','set','lo','up'],check=True)
+
 p=argparse.ArgumentParser();p.add_argument('--binary',default='work/build/amd64/smartdns-core');a=p.parse_args();BINARY=str((ROOT/a.binary).resolve());ENV=os.environ.copy();OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def port():
  s=socket.socket();s.bind(('127.0.0.1',0));n=s.getsockname()[1];s.close();return n
@@ -59,6 +71,16 @@ def test_background_reads():
     finally:
      os.kill(scan,signal.SIGKILL);scan=None
     assert write.result(timeout=5)['saved']
+   # No overview requests during two sampling periods. Both services must
+   # be measured without relying on the browser's polling interval.
+   assert 'resource_history' not in request(base,'/api/runtime?summary=1')
+   time.sleep(10.6)
+   history=request(base,'/api/runtime?summary=1&history=1')['resource_history']
+   assert 3<=len(history)<=61 and history[-1][0]-history[-3][0]==10,history
+   assert all(len(p)==13 for p in history)
+   assert all(0<=v<=1000000 for v in history[-1][1:4]),history
+   assert all(history[-1][i]>0 for i in [4,6,8,10]),history
+   print('Resource history collected without dashboard polling',flush=True)
    print('Panel reads and navigation stay available during a background DNS-AI scan',flush=True)
   finally:
    if scan:
@@ -116,10 +138,10 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   assert request(base,'/',raw=True,headers={'Accept-Encoding':'gzip;q=0, br'}) == page
   assert b'data-tab' not in page
   web=ROOT/'manager/web'
-  for name in ('winter-tree.webp','world-map.webp'):
+  for name,mime in [('world-map.webp','image/webp'),('onest-latin.woff2','font/woff2'),('onest-cyrillic.woff2','font/woff2')]:
    asset=web/name
    with OPENER.open(base+'/'+name,timeout=15) as image:
-    assert image.headers.get_content_type()=='image/webp' and image.read()==asset.read_bytes()
+    assert image.headers.get_content_type()==mime and image.read()==asset.read_bytes()
    assert gzip.decompress(request(base,'/'+name,raw=True,headers={'Accept-Encoding':'gzip'}))==asset.read_bytes()
   bundle=request(base,'/observe.js',raw=True)
   for asset in web.iterdir():
@@ -289,8 +311,8 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   gid='auto:'+hashlib.sha256(b'localtest\0games').hexdigest()[:32];assert next(g for g in groups if g['name']=='Games')['id']==gid
   # Text import uses the existing HOSTS parser and saves only after confirmation.
   original=request(base,'/api/config'); active_before=(data/'active.hosts').read_bytes()
-  def bulk(content,confirmation=None,expected=200):
-   body={'action':'import-manual-hosts','content':content}
+  def bulk(content,confirmation=None,expected=200,**options):
+   body={'action':'import-manual-hosts','content':content,**options}
    if confirmation is not None:body['confirmation']=confirmation
    return request(base,'/api/action','POST',body,expected=expected)
   rejected=bulk('1.1.1.1 safe.test\n\n192.168.1.10 nas.home.arpa',expected=400)
@@ -335,6 +357,49 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   config_bytes=(data/'config.json').read_bytes();config_mtime=(data/'config.json').stat().st_mtime_ns
   assert bulk(text,repeated['confirmation'])['saved']
   assert (data/'config.json').read_bytes()==config_bytes and (data/'config.json').stat().st_mtime_ns==config_mtime
+  # Replacement is opt-in and its confirmation cannot authorize an additive import.
+  for invalid in (None,1,'true'):
+   assert 'Ожидается переключатель замены ручных записей' in bulk(text,expected=400,replace_manual=invalid)['error']
+  assert 'Введите хотя бы одну запись HOSTS' in bulk('',expected=400)['error']
+  before=copy.deepcopy(saved)
+  before['pinned']['nas.home.arpa']='192.168.1.10'
+  before['selected']['dual.test']='localtest'
+  request(base,'/api/config','PUT',before)
+  before=request(base,'/api/config')
+  subset='# group: Дом\n192.168.1.10 printer.home.arpa\n\n192.168.1.30 plain.home.arpa'
+  keep={key:before['manual'][key] for key in ('printer.home.arpa','plain.home.arpa')}
+  additive=bulk(subset)
+  assert additive['removed']==0
+  config_path=data/'config.json'
+  snapshot=(config_path.read_bytes(),config_path.stat().st_mtime_ns)
+  replace=bulk(subset,additive['confirmation'],replace_manual=True)
+  assert not replace.get('saved') and replace['confirmation']!=additive['confirmation']
+  assert not bulk(subset,replace['confirmation'],replace_manual=False).get('saved')
+  assert replace['removed']==len(before['manual'])-2 and replace['unchanged']==2
+  deleted=next(row for row in replace['rows'] if row['domain']=='nas.home.arpa')
+  assert deleted['state']=='removed' and deleted['source']=='manual' and deleted['old_ip_count']==2
+  assert deleted['old_ips']==before['manual']['nas.home.arpa'] and deleted['old_group']==deleted['group']=='Дом'
+  assert request(base,'/api/config')==before and (data/'active.hosts').read_bytes()==active_before
+  assert (config_path.read_bytes(),config_path.stat().st_mtime_ns)==snapshot
+  assert bulk(subset,replace['confirmation'],replace_manual=True)['saved']
+  assert request(base,'/api/config')=={**before,'manual':keep}
+  snapshot=(config_path.read_bytes(),config_path.stat().st_mtime_ns)
+  same=bulk(subset,replace_manual=True)
+  assert same['unchanged']==2 and same['removed']==same['changed']==same['added']==0
+  assert bulk(subset,same['confirmation'],replace_manual=True)['saved']
+  assert (config_path.read_bytes(),config_path.stat().st_mtime_ns)==snapshot
+  edited='# group: Новая\n8.8.8.8 printer.home.arpa\n1.1.1.1 new.test\n1.1.1.1 new.test'
+  changes=bulk(edited,replace_manual=True)
+  assert changes['groups']==['Новая'] and changes['added']==changes['changed']==changes['removed']==1
+  assert changes['duplicates']==changes['conflicts']==1 and changes['warnings'][0]['domain']=='printer.home.arpa'
+  clear=bulk('',replace_manual=True)
+  assert clear['removed']==2 and all(row['state']=='removed' for row in clear['rows'])
+  assert request(base,'/api/config')=={**before,'manual':keep}
+  assert bulk('',clear['confirmation'],replace_manual=True)['saved']
+  assert request(base,'/api/config')=={**before,'manual':{}} and (data/'active.hosts').read_bytes()==active_before
+  assert 'Введите хотя бы одну запись HOSTS' in bulk('',expected=400,replace_manual=True)['error']
+  request(base,'/api/config','PUT',saved)
+  assert request(base,'/api/config')==saved
   local_preview=request(base,'/api/action','POST',{'action':'preview'})
   request(base,'/api/action','POST',{'action':'apply','hash':local_preview['hash']})
   assert query(('127.0.0.1',dns_port),'nas.home.arpa')[-4:]==socket.inet_aton('192.168.1.10')
@@ -596,7 +661,9 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   request(base,'/api/journal','POST',{'enabled':False})
   with OPENER.open(base+export_journal,timeout=10) as download:
    assert download.headers.get_filename()=='smartdns-journal.json'
-   rows=json.load(download)
+   raw=download.read()
+   assert len(raw)==int(download.headers['Content-Length'])
+   rows=json.loads(raw)
   ids=[row['id'] for row in rows]
   assert len(ids)==1024 and ids==sorted(set(ids),reverse=True)
   assert rows[:50]==request(base,'/api/runtime?limit=50')['rows']
@@ -610,6 +677,31 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   request(base,'/api/journal','POST',{'enabled':False})
   full=request(base,export_journal)
   assert len(full)==4096 and full[0]['id']>full[-1]['id']
+  # Small receive windows keep the three downloads busy while management stays live.
+  import http.client
+  slow=[]
+  try:
+   for _ in range(3):
+    client=http.client.HTTPConnection('127.0.0.1',web_port,timeout=6)
+    client.sock=socket.socket()
+    client.sock.settimeout(6)
+    client.sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4096)
+    client.sock.setsockopt(socket.IPPROTO_TCP,socket.TCP_MAXSEG,536)
+    client.sock.connect(('127.0.0.1',web_port))
+    client.request('GET',export_journal)
+    response=client.getresponse()
+    slow.append((client,response))
+    assert response.status==200 and response.read(1)==b'['
+   request(base,export_journal,expected=503,timeout=3)
+   assert request(base,'/api/runtime?summary=1',timeout=3)['capacity']==4096
+  finally:
+   for client,response in slow:
+    response.close()
+    client.close()
+  time.sleep(.2)
+  with OPENER.open(base+export_journal,timeout=10) as aborted:
+   assert aborted.read(1)==b'['
+  assert request(base,export_journal)==full
   page=request(base,'/api/runtime?q=manual.test&offset=4095&limit=1')
   assert page['filtered']==4096 and page['rows']==full[-1:]
   request(base,'/api/journal','POST',{'capacity':8192},expected=400)

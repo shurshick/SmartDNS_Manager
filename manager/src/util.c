@@ -156,7 +156,11 @@ static int atomic_open(const char *path, char tmp[4128]) {
   int fd = mkostemp(tmp, O_CLOEXEC);
   if (fd < 0)
     return -1;
-  fchmod(fd, 0600);
+  if (fchmod(fd, 0600)) {
+    close(fd);
+    unlink(tmp);
+    return -1;
+  }
   return fd;
 }
 static int atomic_finish(int fd, const char *tmp, const char *path, int r) {
@@ -183,7 +187,7 @@ static int atomic_finish(int fd, const char *tmp, const char *path, int r) {
   }
   return r;
 }
-int m_write(const char *path, const void *data, size_t n) {
+int m_write_file(const char *path, const void *data, size_t n, bool executable) {
   char tmp[4128];
   int fd = atomic_open(path, tmp);
   if (fd < 0) return -1;
@@ -201,7 +205,13 @@ int m_write(const char *path, const void *data, size_t n) {
     p += k;
     left -= (size_t)k;
   }
+  /* Install and rollback must publish an already executable inode. */
+  if (!r && executable && fchmod(fd, 0755))
+    r = -1;
   return atomic_finish(fd, tmp, path, r);
+}
+int m_write(const char *path, const void *data, size_t n) {
+  return m_write_file(path, data, n, false);
 }
 /* Persist only JSON that the same binary can read back during recovery. */
 #define MANAGER_JSON_LIMIT (32U << 20)

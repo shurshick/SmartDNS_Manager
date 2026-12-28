@@ -3,95 +3,131 @@ const selectionModes=[['ordered','По порядку'],['fastest','Авто п�
 const dnsTransportNames={doh3:'DoH3',doh:'DoH',doq:'DoQ',dot:'DoT'};
 const serverTestResults=new Map();
 function rowTest(server){
- return ob('Проверить','test-server','data-url="'+esc(server)+'"','small')+
+ return ob('Проверить','test-server','aria-label="Проверить '+esc(server)+'" data-url="'+esc(server)+'"','small')+
   '<output aria-live="polite" class="muted">'+esc(serverTestResults.get(server)||'')+'</output>';
-}
-function upstreamLatency({state,latency_ms},compact=false){
- const measured=state==='up' && Number.isFinite(latency_ms) && latency_ms>=0;
- const width=measured?Math.min(latency_ms/300,1)*100:0;
- const fill=measured?`<span class="${latency_ms>250?'slow':''}" style="width:${width}%"></span>`:'';
- const value=measured?ms(latency_ms):'—';
- const meter=`<div class="upstream-latency" aria-hidden="true">${fill}</div>`;
- return compact?`<span class="upstream-reading"><span>Отклик</span><strong>${value}</strong></span>${meter}`:value+(state==='down'?'':meter);
 }
 function probeFailure(s){
  if(!s.last_probe_tls_error)return '';
  return `<div class="tls-detail"><div class="muted">${s.probe_tls_failed?'Ошибка последней фоновой проверки':'Предыдущая ошибка TLS'} · ${date(s.last_probe_tls_at)}</div>
   <code>${esc(s.last_probe_tls_error)}</code></div>`;
 }
+function dnssecDetails(s){
+ if(!s.dnssec || s.dnssec==='local')return '';
+ if(s.dnssec==='local_validation')return '<div>DNSSEC проверяет ядро на роутере. Результат каждого запроса виден в журнале.</div>';
+ const tests=s.dnssec_tests;
+ const values=Object.values(tests||{});
+ const labels={valid:'подтверждено',no_ad:'неверная подпись отклонена, нет AD',bogus:'неверная подпись принята',
+  timeout:'тайм-аут',pending:'нет результата',inconclusive:'нет подтверждения'};
+ const status=s.dnssec==='rejected'?'неверная подпись принята':
+  s.dnssec==='validating'?'проверка пройдена':
+  values.includes('timeout')?'превышено время проверки':
+  values.length===3 && values.every(v=>v==='valid'||v==='no_ad') && values.includes('no_ad')?'неверные подписи отклонены, нет подтверждения AD':
+  s.dnssec==='pending' || (tests && values.every(v=>v==='pending'))?'ожидается проверка':'проверка не дала подтверждения';
+ return `<div${s.dnssec==='rejected'?' class="error-text"':''}>DNSSEC: ${status}</div>`+
+  (s.dnssec==='rejected'||s.dnssec==='unknown'?'<div>Только A и AAAA для зон, где проверенный DNS подтвердил отсутствие подписи.</div>':'')+
+  (tests?`<div>Последняя проверка DNSSEC${s.dnssec_extended?' · расширенная':''}</div>`+
+   ['ECDSA P-256','ECDSA P-384','Ed25519'].map((name,i)=>`<div>${name} · ${esc(labels[tests[13+i]]||labels.pending)}</div>`).join(''):'');
+}
 function upstreamExchangeDetails(s){
  if(s.timeouts===undefined)return '';
  return `<div>Успехов ${num(s.successes)} · тайм-аутов ${num(s.timeouts)}</div>
   ${s.probe_http_version?'<div>Фоновая проверка · '+esc(s.probe_http_version)+'</div>':''}
   <div>TLS ${s.tls_verified?'подтверждён':'без подтверждения'}</div>
-  ${s.dnssec==='rejected'?'<div class="error-text">DNSSEC: проверка не пройдена, исключён из DNS-профилей</div>':
-    s.dnssec==='validating'?'<div>DNSSEC: проверка пройдена</div>':
-    s.dnssec==='unknown'?'<div>DNSSEC: проверка не дала подтверждения</div>':''}
+  ${dnssecDetails(s)}
   <div>${s.connected?'Соединение было открыто после обмена':'Открытое соединение не зафиксировано'}${s.reused?' · повторное использование':''}</div>
   ${s.connect_ms?`<div>Установка соединения ${ms(s.connect_ms)}</div>`:''}${probeFailure(s)}`;
 }
-function upstreamTable(data){
- const headings=['Сервер / протокол','Список','Доступность','Последний отклик','Последняя проверка','Ошибок / обменов'];
+function serverLatency(s){
+ return s.state==='up' && Number.isFinite(s.latency_ms) && s.latency_ms>=0?s.latency_ms:Infinity;
+}
+function serverRow(s){
  const reason={order:'по порядку',latency:'быстрее по проверкам',failure:'после сбоя',dnssec:'по проверке DNSSEC'};
- const servers=data.upstreams||[];
- if(!servers.length)return '<p class="empty">Здесь пока ничего нет</p>';
- const items=servers.map(s=>{
-  const pool=s.gateway?'Gateway':s.pool==='group'?'Группы':s.pool==='reserve'?'Резерв':'Основной';
-  const [tone,state]=s.state==='up'?['ok','● Доступен']:s.state==='down'?['error','● Недоступен']:['warn','○ Не проверен'];
-  return {s,pool,transport:esc(dnsTransportNames[s.transport]||s.transport||''),
-   badge:`<span class="badge ${tone}">${state}</span>`,test:rowTest(s.server),
-   error:s.last_error?`<div class="error-text">${esc(s.last_error)}</div>`:'',
-   preferred:s.preferred_reason?`<div class="muted">Выбран · ${reason[s.preferred_reason]||'автоматически'}</div>`:'',
-   details:upstreamExchangeDetails(s)};
- });
- const rows=items.map(({s,pool,transport,badge,test,error,preferred,details})=>`<tr>
-  <td class="mono server-name">${esc(s.server)}${transport?`<div class="muted">${transport}</div>`:''}</td>
-  <td>${pool}${preferred}</td>
-  <td>${badge}${error}<div class="actions">${test}</div></td>
-  <td>${upstreamLatency(s)}<div class="muted">Успех: ${date(s.last_success)}</div></td>
-  <td>${date(s.checked)}<div class="muted">Последний отказ: ${date(s.last_failure)}</div></td>
-  <td>${num(s.failures)} / ${num(s.checks)}${details?`<details class="muted"><summary>Подробности</summary>${details}</details>`:''}</td>
- </tr>`).join('');
- const cards=items.map(({s,pool,transport,badge,test,error,preferred,details})=>`<li class="adaptive-card upstream-card">
-  <strong class="upstream-address">${esc(s.server)}</strong>
-  <div class="upstream-card-meta"><span>${[transport,pool].filter(Boolean).join(' · ')}</span>${badge}</div>
-  ${error}
-  <div class="upstream-card-actions"><div>${upstreamLatency(s,true)}</div>${test}</div>
-  <details class="adaptive-details upstream-details">
-   <summary><span>Подробности</span><span class="error-text">Ошибок: ${num(s.failures)}</span></summary>
-   ${preferred}<dl>
-    <dt>Проверен</dt><dd>${date(s.checked)}</dd>
-    <dt>Последний успех</dt><dd>${date(s.last_success)}</dd>
-    <dt>Последний отказ</dt><dd>${date(s.last_failure)}</dd>
-    <dt>Ошибок / обменов</dt><dd>${num(s.failures)} / ${num(s.checks)}</dd>
-   </dl>${details?`<div class="muted upstream-exchanges">${details}</div>`:''}
-  </details>
- </li>`).join('');
- return `<div class="adaptive-list upstream-list"><div class="adaptive-table upstream-table">${table(headings,rows)}</div>
-  <ul class="adaptive-cards upstream-cards" role="list" aria-label="DNS-серверы">${cards}</ul></div>`;
+ const pool=s.gateway?'Gateway':s.pool==='group'?'Группы':s.pool==='reserve'?'Резерв':'Основной';
+ const [tone,state]=s.state==='up'?['ok','Доступен']:s.state==='down'?['error','Недоступен']:['warn','Не проверен'];
+ const proto=dnsTransportNames[s.transport]||s.transport||'';
+ const latency=serverLatency(s);
+ const checked=date(s.checked);
+ const shortTime=checked==='Ещё не было'?'—':new Date(s.checked).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});
+ const count=`<b class="${s.failures?'srv-warn':''}">${num(s.failures)}</b> / ${num(s.checks)}`;
+ const name=s.server.replace(/^(?:quic|tls|https|h3):\/\//i,'').replace(/\/dns-query$/,'');
+ const key=esc(JSON.stringify([s.pool,s.server,s.gateway]));
+ return `<li data-server="${key}" class="srv-item${pool==='Основной'?' srv-primary':''}">
+  <div class="srv-grid">
+   <button type="button" class="srv-name" title="${esc(s.server)}" aria-expanded="false">
+    <strong>${esc(name)}</strong>${proto?`<span class="srv-proto" data-proto="${esc(proto)}">${esc(proto)}</span>`:''}
+    <span class="srv-pool">${pool}${s.preferred_reason?' · Выбран':''}<span class="srv-compact"> · Ошибок ${count}</span></span>
+   </button>
+   <div class="srv-meter" aria-label="Последний отклик"><span aria-hidden="true"><i style="width:${latency===Infinity?0:Math.min(100,latency/3)}%"></i></span><strong>${latency===Infinity?'—':ms(latency)}</strong></div>
+   <div class="srv-count">${count}</div>
+   <time title="${checked}">${shortTime}</time>
+   <div class="srv-action"><span class="srv-state srv-${tone}">${state}</span>${rowTest(s.server)}</div>
+   <button type="button" class="srv-expand" aria-expanded="false" aria-label="Подробности ${esc(s.server)}"></button>
+  </div>
+  <div class="error-text">${esc(s.last_error||'')}</div>
+  <div class="srv-details" hidden>
+   <div><small>Адрес</small><code>${esc(s.server)}</code></div>
+   <div><small>Последняя проверка</small>${checked}</div>
+   <div><small>Последний успех</small>${date(s.last_success)}</div>
+   <div><small>Последний отказ</small>${date(s.last_failure)}</div>
+   <div class="srv-extra">${s.preferred_reason?`<div>Выбран · ${reason[s.preferred_reason]||'автоматически'}</div>`:''}${upstreamExchangeDetails(s)}</div>
+  </div>
+ </li>`;
 }
 function statusFilter(){
  return new URLSearchParams(location.hash.split('?')[1]).get('profile')||'';
 }
-function upstreamStatus(data){
- if(data.error)return `<p class="error-text">${esc(data.error)}</p>`;
- const key=statusFilter();
- if(!key)return upstreamTable(data);
- const main=key==='main',p=main?dnsDraft:namedProfile(key.slice(8));
- if(!p)return '<p class="empty">Профиль не найден</p>';
- const addresses=new Set([...p.upstreams,...p.fallbacks]);
- const upstreams=(data.upstreams||[]).filter(s=>main?s.pool!=='group':s.pool==='group'&&addresses.has(s.server));
- return upstreams.length?upstreamTable({upstreams}):'<p class="empty">Нет активных серверов. Проверьте назначение групп и применение изменений.</p>';
+function setServerOpen(row,open){
+ row.querySelector('.srv-details').hidden=!open;
+ row.querySelectorAll('[aria-expanded]').forEach(b=>b.setAttribute('aria-expanded',String(open)));
+}
+function renderServers(container,data,stamp){
+ const key=statusFilter(),main=key==='main';
+ let servers=data.upstreams||[],error=data.error;
+ if(key&&!error){
+  const profile=main?dnsDraft:namedProfile(key.slice(8));
+  if(!profile)error='Профиль не найден';
+  else{
+   const addresses=new Set([...profile.upstreams,...profile.fallbacks]);
+   servers=servers.filter(s=>main?s.pool!=='group':s.pool==='group'&&addresses.has(s.server));
+  }
+ }
+ const bad=servers.filter(s=>s.state==='down'||s.failures>0);
+ const rows=container.querySelector('input').checked?bad:servers.slice();
+ const sort=container.querySelector('[name=status_order]').value;
+ if(sort==='fast')rows.sort((a,b)=>serverLatency(a)-serverLatency(b));
+ if(sort==='errors')rows.sort((a,b)=>(b.failures||0)-(a.failures||0));
+ const up=servers.filter(s=>s.state==='up').length;
+ const summary=container.querySelector('.srv-summary');
+ summary.textContent=error?'':`Доступны ${up} из ${servers.length}`;
+ summary.classList.toggle('srv-ok',up===servers.length&&up>0);
+ container.querySelector('.srv-badge').textContent=error?'—':bad.length;
+ container.querySelector('.srv-snapshot').textContent=error?'':'Снимок '+stamp;
+ container.querySelector('.srv-empty').textContent=error||(!servers.length?(key?'Нет активных серверов. Проверьте назначение групп и применение изменений.':'Здесь пока ничего нет'):!rows.length?'Проблемных серверов нет':'');
+ container.querySelector('.srv-total').textContent=error?'':`Показано ${rows.length} из ${servers.length}`;
+ const list=container.querySelector('ul');
+ const template=document.createElement('template');
+ template.innerHTML=error?'':rows.map(serverRow).join('');
+ // При сортировке фокус, подробности и результат проверки принадлежат серверу.
+ const old=new Map([...list.children].map(row=>[row.dataset.server,row]));
+ const focus=document.activeElement;
+ for(const [index,next] of [...template.content.children].entries()){
+  const row=old.get(next.dataset.server);
+  if(row){
+   old.delete(next.dataset.server);
+   if(!row.querySelector('.srv-details').hidden)setServerOpen(next,true);
+   patchLiveNode(row,next);
+  }
+  if(!row||row!==list.children[index])list.insertBefore(row||next,list.children[index]||null);
+ }
+ old.forEach(row=>row.remove());
+ if(list.contains(focus)&&focus!==document.activeElement)focus.focus({preventScroll:true});
 }
 async function refreshUpstreamStatus(){
  const container=$('#dns-server-status');
  if(!container)return;
  let data;
  try{data=await api('upstreams')}catch(e){data={error:e.message}}
- if(page!=='dns'||!container.isConnected)return;
- const template=document.createElement('template');
- template.innerHTML=upstreamStatus(data);
- patchLiveNode(container.firstElementChild,template.content.firstElementChild);
+ if(page==='dns'&&container.isConnected)container.dispatchEvent(new CustomEvent('snapshot',{detail:data}));
 }
 const dnsCatalogStates={confirmed:'Геообход проверен',experimental:'Экспериментальный',unavailable:'Временно недоступен'};
 let dnsCatalog,dnsSubscriptionStatuses={},dnsCatalogSubscription;
@@ -249,13 +285,39 @@ async function dnsPage(){
  const [p,live]=await Promise.all([pageRead('dns-profile'),pageRead('upstreams').catch(e=>({error:e.message}))]);
  if(page!=='dns'||location.hash!==hash)return;
  dnsDraft=p;
- $('#content').innerHTML=profileTabs()+`<section class="panel"><div class="panel-head"><h2>Состояние серверов</h2>
-  ${select('status_profile','Показать',[['','Все серверы'],['main','Основной DNS'],...profileOptions()],statusFilter())}</div>
-  <div id="dns-server-status">${upstreamStatus(live)}</div></section>
+ $('#content').innerHTML=profileTabs()+`<section class="panel" id="dns-server-status">
+  <h2>Состояние серверов</h2>
+  <div class="srv-info"><span class="srv-summary"></span><span class="srv-snapshot"></span></div>
+  <div class="srv-controls">
+   <label class="srv-filter"><input type="checkbox" role="switch">Только проблемные <span class="srv-badge"></span></label>
+   <span class="srv-hint">Недоступны сейчас или были ошибки за период</span>
+   ${select('status_profile','',[['','Все серверы'],['main','Основной DNS'],...profileOptions()],statusFilter())}
+   ${select('status_order','',[['','По списку'],['fast','Сначала быстрые'],['errors','Сначала с ошибками']],'')}
+  </div>
+  <div class="srv-grid srv-head"><span>Сервер / список</span><span>Последний отклик · 0–300 мс</span><span>Ошибок / обменов</span><span>Проверка</span><span>Доступность</span></div>
+  <p class="srv-empty" role="status"></p><ul aria-label="DNS-серверы"></ul><div class="srv-total"></div>
+  </section>
   <details class="panel"><summary>Проверка DNS-службы</summary><div class="actions">${btn('Состояние DNS-службы','engine-status')}${btn('Проверить HOSTS','engine-hosts-check')}${link('Скачать активный HOSTS','hosts')}</div>
   <form id="upstream-form">${field('url','Проверить другой сервер','','text','required placeholder="tls://dns.example.com"')}<button>Проверить</button></form>
   <output id="engine-output" aria-live="polite"></output></details>`;
- $('#content select[name=status_profile]').onchange=e=>{
-  location.hash=e.target.value?'dns?profile='+encodeURIComponent(e.target.value):'dns';
+ const container=$('#dns-server-status');
+ const profile=container.querySelector('[name=status_profile]');
+ profile.setAttribute('aria-label','Профиль DNS');
+ container.querySelector('[name=status_order]').setAttribute('aria-label','Сортировка');
+ let snapshot=live,stamp=date(new Date());
+ const draw=()=>renderServers(container,snapshot,stamp);
+ container.addEventListener('snapshot',e=>{
+  snapshot=e.detail;
+  stamp=date(new Date());
+  draw();
+ });
+ container.onchange=e=>{
+  if(e.target===profile)location.hash=profile.value?'dns?profile='+encodeURIComponent(profile.value):'dns';
+  else draw();
  };
+ container.onclick=e=>{
+  const button=e.target.closest('.srv-name,.srv-expand');
+  if(button)setServerOpen(button.closest('li'),button.getAttribute('aria-expanded')!=='true');
+ };
+ draw();
 }

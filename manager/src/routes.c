@@ -406,16 +406,24 @@ static J *import_manual_hosts(struct manager *m, J *request) {
   }
   const char *text = json_object_get_string(content);
   size_t size = (size_t)json_object_get_string_len(content);
-  J *draft = NULL, *result = m_manual_import(m, text, size, &draft);
+  J *option = NULL;
+  if (json_object_object_get_ex(request, "replace_manual", &option) &&
+      !json_object_is_type(option, json_type_boolean)) {
+    m_error(m, "Ожидается переключатель замены ручных записей");
+    return NULL;
+  }
+  bool replace = m_bool(request, "replace_manual");
+  J *draft = NULL, *result = m_manual_import(m, text, size, replace, &draft);
   if (!result) return NULL;
 
   /* Confirm against the same settings, source snapshots and pasted text. */
   const char *config = json_object_to_json_string_ext(m->config, JSON_C_TO_STRING_PLAIN);
   const char *sources = json_object_to_json_string_ext(m_get(m->state, "sources"), JSON_C_TO_STRING_PLAIN);
-  char hashes[3][65], confirmation[65];
+  char hashes[4][65], confirmation[65];
   m_hash(config, strlen(config), hashes[0]);
   m_hash(sources, strlen(sources), hashes[1]);
   m_hash(text, size, hashes[2]);
+  m_hash(replace ? "1" : "0", 1, hashes[3]);
   m_hash(hashes, sizeof(hashes), confirmation);
   if (strcmp(m_str(request, "confirmation"), confirmation)) {
     m_text(result, "confirmation", confirmation);
@@ -499,7 +507,7 @@ fail:
 static J *engine_action(struct manager *m, J *a) {
   const char *command = m_str(a, "command"), *argument = m_str(a, "argument");
   if (!strcmp(command, "verify")) {
-    if (m_verify(m, NULL))
+    if (m_verify_current(m))
       return NULL;
     return json_object_new_string("DNS и активный HOSTS проверены");
   }
@@ -1221,13 +1229,15 @@ void m_route(struct manager *m, const char *method, const char *target,
       m_add(data, "manager_uptime_seconds",
             json_object_new_double((double)(dns_now_ms() - m->started) / 1000));
       m_add(data, "manager_resources", resources);
-      m_add(data, "router_resources", m_router_resources());
+      m_add(data, "router_resources", m_router_resources(false));
       /* The DNS snapshot is already JSON. Parsing its history every poll keeps
          allocator pages resident in the long-lived panel process. */
       const char *metadata =
           json_object_to_json_string_ext(data, JSON_C_TO_STRING_PLAIN);
+      char history[8];
+      m_query_parameter(target, "history", history, sizeof(history));
       snapshot.size--;
-      if (!metadata || (snapshot.size > 1 && m_buffer(&snapshot, ",", 1)) ||
+      if ((!strcmp(history,"1") && m_resource_history(&snapshot)) || !metadata || (snapshot.size > 1 && m_buffer(&snapshot, ",", 1)) ||
           m_buffer(&snapshot, metadata + 1, strlen(metadata) - 1)) {
         free(snapshot.data);
         json_object_put(data);

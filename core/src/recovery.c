@@ -6,10 +6,9 @@
 atomic_bool recovery_pending;
 static uint64_t sequence;
 
-uint64_t attempt_budget(const struct upstream *s,unsigned latency,uint64_t left,size_t count,bool probing) {
+uint64_t attempt_budget(bool warm,unsigned latency,uint64_t left,size_t count,bool probing) {
     if (!count) return 0;
     if (!probing && count==1) return left;
-    bool warm=s->tls || s->quic;
     uint64_t fair=left/count;
     uint64_t target=latency ? (uint64_t)latency*3+(warm ? 40 : 160) : fair;
     uint64_t floor=warm ? 120 : PROFILE_COLD_FLOOR_MS;
@@ -53,7 +52,7 @@ static bool datagram(const char *s) {
     return !strncmp(s,"quic://",7) || !strncmp(s,"h3://",5);
 }
 void recovery_clear(struct recovery *s) {
-    s->down=s->previous=false;
+    s->down=s->previous=s->waiting=s->incomplete=false;
     s->token=s->due=s->prefer_until=0;
     s->count=s->next=s->busy=0;
 }
@@ -62,9 +61,10 @@ void recovery_clear(struct recovery *s) {
  * A later config reload discards the token, including for reused group IDs. */
 void recovery_start(struct configuration *root,struct named_profile *p,uint64_t due) {
     struct recovery *s=p ? &p->search : &root->search;
+    bool down=s->down;
     recovery_clear(s);
     s->token=++sequence;
-    s->down=true;
+    s->down=down;
     s->due=due;
     time_t now=time(NULL);
     size_t n=endpoints(root,p);
@@ -148,18 +148,18 @@ bool recovery_step(struct configuration *c,uint8_t *answer) {
     bool ok=false,transport_ok=false;
     if (server) {
         struct bootstrap_servers boot={c->bootstrap_addresses,c->bootstrap_count};
-        bool shared=!*id && shared_dot(c,server);
-        if (shared) take_reserve_dot(server);
-        uint64_t until=dns_now_ms()+attempt_budget(server,latency,slice,1,true);
+        bool reserve=!*id && shared_dot(c,server);
+        struct upstream *idle=*id ? NULL : take_session(server,reserve);
+        uint64_t until=dns_now_ms()+attempt_budget(server->tls || server->quic,latency,slice,1,true);
         ok=transport_ok=upstream_recovery_probe(server,&boot,answer,until);
-        if (ok && profile_dnssec_status(c,server,*id!=0)==DNSSEC_REJECTED) ok=false;
-        if (shared) park_reserve_dot(server);
+        if (!*id) park_session(server,idle,reserve);
     }
     pthread_mutex_lock(&health_lock);
     p=*id ? named_find(root->profiles,id) : NULL;
     s=p ? &p->search : &root->search;
     if (s->token==token) {
         s->busy--;
+        if (!server) s->incomplete=true;
         if (server) {
             h=status(root,p,slot);
             record_health(h,&server->health);
@@ -179,6 +179,13 @@ bool recovery_step(struct configuration *c,uint8_t *answer) {
             s->prefer_until=dns_now_ms()+15000;
             if (!p) root->previous_profile_failure=false;
         } else if (s->next==s->count && !s->busy) {
+            /* Exhausting one client deadline says nothing about untried
+             * reserves. Require a completed, distinct probe for each URL. */
+            if (!s->down && !s->incomplete) {
+                s->down=true;
+                if (!p) network_pause(root);
+            }
+            s->waiting=false;
             s->token=0;
             s->due=dns_now_ms()+750;
         }

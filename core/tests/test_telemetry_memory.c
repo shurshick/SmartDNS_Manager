@@ -18,6 +18,13 @@ static long resident_kib(void) {
         if (sscanf(line, "VmRSS: %ld", &rss) == 1) break;
     fclose(file); return rss;
 }
+static bool peak_counts(struct json_object *peak,int independent,int coalesced,int group) {
+    return peak && json_object_object_get(peak,"coalesced") &&
+        json_object_get_int(json_object_object_get(peak,"independent"))==independent &&
+        json_object_get_int(json_object_object_get(peak,"coalesced"))==coalesced &&
+        json_object_get_int(json_object_object_get(peak,"max_group"))==group;
+}
+
 static int counters_match(void) {
     struct telemetry quiet, logged;
     telemetry_init(&quiet);
@@ -35,10 +42,15 @@ static int counters_match(void) {
         dns_put16(packet+2,(i%2 ? 0x8180 : 0x8080)|codes[i]);
         struct json_object *event = telemetry_event(packet,size,packet,size,paths[i],"","","","","",false,i);
         if (i==7) json_object_object_add(event,"dns_ai",json_object_new_boolean(true));
-        if (i==6 || i==7) json_object_object_add(event,"waited_for_reply",json_object_new_boolean(true));
+        bool joined=i==6 || i==7;
+        if (joined) {
+            json_object_object_add(event,"waited_for_reply",json_object_new_boolean(true));
+            json_object_object_add(event,"coalesced",json_object_new_boolean(true));
+            json_number(event,"coalesce_group",3);
+        }
         telemetry_record(&logged,event);
         json_object_put(event);
-        telemetry_count_reply(&quiet,&q,paths[i],packet,packet,size,i,i==7,NULL,i==6 || i==7,false);
+        telemetry_count_reply(&quiet,&q,paths[i],packet,packet,size,i,i==7,NULL,joined,false,false,joined,joined ? 3 : 1);
     }
     int ok = quiet.used == 0 && logged.used == 7 && quiet.sequence == logged.sequence &&
         quiet.rd0_replies[0]==1 && quiet.rd0_replies[1]==1 && quiet.rd0_replies[5]==1 && quiet.rd0_replies[2]==1 &&
@@ -55,10 +67,93 @@ static int counters_match(void) {
        json_object_get_int(json_object_object_get(peak,"ptr"))==1 &&
        json_object_get_int(json_object_object_get(peak,"dns_ai"))==1 &&
        json_object_get_int(json_object_object_get(peak,"total"))==7;
+    struct json_object *other=telemetry_snapshot(&logged,0,0,"","");
+    struct json_object *logged_peak=json_object_array_get_idx(json_object_object_get(other,"error_peaks"),0);
+    ok=ok && peak_counts(peak,3,2,3) && peak_counts(logged_peak,3,2,3) &&
+       json_object_is_type(json_object_object_get(peak,"failures"),json_type_array) &&
+       !json_object_array_length(json_object_object_get(peak,"failures"));
+    json_object_put(other);
     json_object_put(snap);
     telemetry_clear(&logged);
     return ok;
 }
+static bool error_burst(bool grouped) {
+    struct telemetry t;
+    telemetry_init(&t);
+    t.logging=true;
+    bool ok=true;
+    for (unsigned i=0;i<8;i++) {
+        struct json_object *event=json_tokener_parse(
+            "{\"domain\":\"burst.test\",\"type\":\"A\",\"path\":\"upstream\","
+            "\"rcode\":\"SERVFAIL\",\"upstream\":\"tls://two.test\"}");
+        if (!i) json_object_object_add(event,"attempts",json_tokener_parse(
+            "[{\"server\":\"tls://one.test\",\"error\":\"DNS exchange failed\",\"state\":\"failed\"},"
+            "{\"server\":\"\",\"failure\":\"timeout\"},{\"state\":\"success\"},{\"state\":\"cancelled\"}]"));
+        if (grouped) {
+            json_number(event,"coalesce_group",8);
+            if (i) json_object_object_add(event,"coalesced",json_object_new_boolean(true));
+        }
+        telemetry_record(&t,event);
+        json_object_put(event);
+        if (i==3 || i==4 || i==7) {
+            struct json_object *snap=telemetry_snapshot(&t,0,0,"","");
+            struct json_object *peaks=json_object_object_get(snap,"error_peaks");
+            ok=ok && json_object_array_length(peaks)==(i==3 ? 0u : 1u);
+            if (i==7 && ok) {
+                struct json_object *peak=json_object_array_get_idx(peaks,0);
+                struct json_object *expected=json_tokener_parse(grouped ?
+                    "[{\"server\":\"tls://one.test\",\"reason\":\"DNS exchange failed\",\"count\":1},"
+                    "{\"server\":\"tls://two.test\",\"reason\":\"timeout\",\"count\":1}]" :
+                    "[{\"server\":\"tls://two.test\",\"reason\":\"SERVFAIL\",\"count\":7},"
+                    "{\"server\":\"tls://one.test\",\"reason\":\"DNS exchange failed\",\"count\":1},"
+                    "{\"server\":\"tls://two.test\",\"reason\":\"timeout\",\"count\":1}]");
+                ok=peak_counts(peak,grouped ? 1 : 8,grouped ? 7 : 0,grouped ? 8 : 1) &&
+                    json_object_get_int(json_object_object_get(peak,"errors"))==8 &&
+                    json_object_equal(json_object_object_get(peak,"failures"),expected);
+                json_object_put(expected);
+            }
+            json_object_put(snap);
+        }
+    }
+    telemetry_clear(&t);
+    return ok;
+}
+
+static bool peak_limits(void) {
+    struct telemetry t;
+    telemetry_init(&t);
+    struct json_object *event=json_tokener_parse(
+        "{\"domain\":\"burst.test\",\"type\":\"A\",\"path\":\"upstream\",\"rcode\":\"SERVFAIL\"}");
+    json_number(event,"dnssec_ede",6);
+    telemetry_record(&t,event);
+    json_object_object_del(event,"dnssec_ede");
+    json_string(event,"path","truncated_query");
+    json_string(event,"rcode","FORMERR");
+    telemetry_record(&t,event);
+    json_string(event,"path","upstream");
+    json_string(event,"rcode","REFUSED");
+    for (unsigned i=0;i<8;i++) {
+        char server[16];
+        snprintf(server,sizeof(server),"dns%u",i<7 ? i : 6);
+        json_string(event,"upstream",server);
+        telemetry_record(&t,event);
+    }
+    json_object_object_add(event,"waited_for_reply",json_object_new_boolean(true));
+    telemetry_record(&t,event);
+    json_object_put(event);
+    struct json_object *snap=telemetry_snapshot(&t,0,0,"","");
+    struct json_object *peak=json_object_array_get_idx(json_object_object_get(snap,"error_peaks"),0);
+    struct json_object *failures=json_object_object_get(peak,"failures");
+    struct json_object *first=json_tokener_parse("{\"server\":\"dns6\",\"reason\":\"REFUSED\",\"count\":2}");
+    bool ok=t.errors==9 && peak_counts(peak,8,1,2) && json_object_is_type(failures,json_type_array) &&
+        json_object_array_length(failures)==6 &&
+        json_object_equal(json_object_array_get_idx(failures,0),first);
+    json_object_put(first);
+    json_object_put(snap);
+    telemetry_clear(&t);
+    return ok;
+}
+
 static bool search_match(struct telemetry *t, const char *text, const char *path,
                          int offset, int count, const char *domain) {
     struct json_object *snapshot = telemetry_snapshot(t,1,offset,text,path);
@@ -67,7 +162,7 @@ static bool search_match(struct telemetry *t, const char *text, const char *path
     const char *found = json_object_get_string(json_object_object_get(row,"domain"));
     bool ok = json_object_get_int(json_object_object_get(snapshot,"filtered")) == count &&
         json_object_get_int(json_object_object_get(snapshot,"capacity")) == 1024 &&
-        json_object_get_int(json_object_object_get(snapshot,"retained")) == 1024 &&
+        json_object_get_int(json_object_object_get(snapshot,"retained")) == (int)t->used &&
         (domain ? found && !strcmp(domain,found) : !row);
     bool filtered=*text || *path;
     struct journal_view *view=telemetry_pin(t,filtered ? 0 : (size_t)offset,filtered ? SIZE_MAX : 1);
@@ -81,8 +176,98 @@ static bool search_match(struct telemetry *t, const char *text, const char *path
     json_object_put(snapshot);
     return ok;
 }
+static bool journal_roundtrip(void) {
+    struct telemetry t;
+    telemetry_init(&t);
+    t.logging=true;
+    char large[4096];
+    memset(large,'x',sizeof(large)-1);
+    large[sizeof(large)-1]=0;
+    for (unsigned i=0;i<2;i++) {
+        struct json_object *row=json_tokener_parse(
+            "{\"time\":1,\"domain\":\"check.test\",\"type\":\"A\",\"path\":\"upstream\","
+            "\"diagnostic\":true,\"attempts\":[{\"server\":\"tls://resolver.test\","
+            "\"state\":\"success\",\"error\":\"\",\"milliseconds\":20,\"validation\":\"secure\","
+            "\"key_ms\":14,\"key_queries\":2,\"validation_wait_ms\":0,\"reused\":true}]}");
+        json_string(row,"detail",i ? large : "абв \n\001\" \x1f");
+        telemetry_record(&t,row);
+        struct journal_view *v=telemetry_pin(&t,0,1);
+        char *data=v ? telemetry_export_view(v) : NULL;
+        telemetry_unpin(v);
+        const char *want=json_object_to_json_string_ext(row,JSON_C_TO_STRING_PLAIN);
+        bool match=data && strlen(data)==strlen(want)+2 && !memcmp(data+1,want,strlen(want));
+        free(data);
+        json_object_put(row);
+        if (!match || !search_match(&t,"check.test","upstream",0,i+1,"check.test")) {
+            telemetry_clear(&t);
+            return false;
+        }
+    }
+    telemetry_clear(&t);
+    return true;
+}
+
+static bool uptime_survives_clock_jump(void) {
+    struct telemetry t;
+    telemetry_init(&t);
+    t.started-=2*24*60*60;
+    struct json_object *snap=telemetry_snapshot(&t,0,0,"","");
+    struct json_object *uptime=json_object_object_get(snap,"uptime_seconds");
+    bool ok=json_object_is_type(uptime,json_type_int) &&
+        json_object_get_int64(uptime)>=0 && json_object_get_int64(uptime)<60;
+    json_object_put(snap);
+    telemetry_clear(&t);
+    return ok;
+}
+
+static bool dnssec_history(void) {
+    struct telemetry t;
+    telemetry_init(&t);
+    t.logging=true;
+    struct json_object *e=json_tokener_parse(
+        "{\"domain\":\"burst.test\",\"type\":\"A\",\"path\":\"upstream\",\"rcode\":\"SERVFAIL\","
+        "\"local_refusal\":true,\"attempts\":[{\"server\":\"tls://one.test\",\"validation\":\"expired\","
+        "\"validation_reason\":\"signature expired\"},{\"server\":\"tls://two.test\",\"failure\":\"timeout\"}]}");
+    telemetry_timeout(&t);
+    telemetry_record(&t,e);
+    telemetry_record(&t,e);
+    json_number(e,"coalesced",1);
+    telemetry_record(&t,e);
+    json_object_put(e);
+    e=json_tokener_parse("{\"domain\":\"external.test\",\"type\":\"AAAA\",\"path\":\"upstream\","
+                         "\"rcode\":\"SERVFAIL\",\"dnssec_ede\":6,\"upstream\":\"tls://two.test\"}");
+    telemetry_record(&t,e);
+    json_object_object_del(e,"dnssec_ede");
+    telemetry_record(&t,e);
+    json_string(e,"rcode","NOERROR");
+    for (unsigned i=0;i<1100;i++) telemetry_record(&t,e);
+    json_object_put(e);
+    if (!telemetry_resize(&t,2048)) return false;
+    struct json_object *s=telemetry_snapshot(&t,1,0,"","");
+    struct json_object *h=json_object_array_get_idx(json_object_object_get(s,"dnssec_history"),0);
+    struct json_object *examples=json_object_object_get(h,"examples");
+    struct json_object *first=json_object_array_get_idx(examples,0);
+    bool ok=t.servfail==5 && t.errors==1 && t.dnssec_refusals==4 && t.dnssec_ede==1 &&
+        t.dnssec_joined==1 && t.dnssec_repeats==1 &&
+        json_object_get_int(json_object_object_get(s,"dnssec_primary"))==2 &&
+        json_object_get_int(json_object_object_get(s,"servfail_other"))==1 &&
+        json_object_get_int(json_object_object_get(first,"count"))==2 &&
+        !strcmp(json_object_get_string(json_object_object_get(first,"result")),"timeout") &&
+        !strcmp(json_object_get_string(json_object_object_get(first,"reason")),"signature expired");
+    json_object_put(s);
+    telemetry_clear(&t);
+    return ok && !t.refusals && t.dnssec_refusals==4;
+}
+
 int main(void) {
+    if (!dnssec_history()) return 13;
+    if (!uptime_survives_clock_jump()) {
+        fprintf(stderr,"DNS uptime changed after a wall clock jump\n");
+        return 13;
+    }
+    if (!journal_roundtrip()) return 11;
     if (!counters_match()) return 4;
+    if (!error_burst(true) || !error_burst(false) || !peak_limits()) return 12;
     struct telemetry t;
     telemetry_init(&t);
     t.logging = true;
@@ -101,7 +286,7 @@ int main(void) {
         }
         telemetry_record(&t,event); json_object_put(event);
     }
-    if (!search_match(&t,"domain-0.test","",0,0,NULL) ||
+    if (t.used!=1024 || !search_match(&t,"domain-0.test","",0,0,NULL) ||
         !search_match(&t,"DOMAIN-1.TEST","",0,1,"domain-1.test") ||
         !search_match(&t,"ALIAS.TEST","cache",1,2,"domain-1.test") ||
         !search_match(&t,"DB8::A","",1,2,"domain-1.test") ||

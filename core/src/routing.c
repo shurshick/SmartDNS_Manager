@@ -48,9 +48,9 @@ void apply_ai_state(struct host_table *hosts, J *state, bool load_routes) {
             }
             if (!load_routes) {
                 pthread_mutex_lock(&cache_lock);
-                struct ai_runtime *live=&circuits[i];
+                struct ai_runtime *live=&ai_states[i]->circuit;
                 bool changed=was_down!=hosts->ai_service_failed[i];
-                if (!was_down && hosts->ai_service_failed[i]) ai_stats[i].service++;
+                if (!was_down && hosts->ai_service_failed[i]) ai_states[i]->stats.service++;
                 for (unsigned j=0;j<AI_STANDBYS;j++) {
                     if (expires[j]!=hosts->ai_standby_until[i][j] ||
                         (copies[j] && (!hosts->ai_standby[i][j] || strcmp(copies[j],hosts->ai_standby[i][j]))))
@@ -95,6 +95,7 @@ static int register_group_server(struct group_health **list,size_t *count,size_t
     if (upstream_init(&parsed,url)) return -1;
     char key[2048];
     upstream_key(&parsed,key);
+    upstream_free(&parsed);
     struct group_health *entry=find_group_server(*list,*count,key);
     if (!entry) {
         if (*count==*capacity) {
@@ -117,14 +118,14 @@ struct named_profile *named_find(struct named_profile *p,const char *id) {
     for (;p;p=p->next) if (!strcmp(p->id,id)) return p;
     return NULL;
 }
-static int read_named_profile(const struct host_meta *meta,struct named_profile **profiles,
+static int read_named_profile(const char *name,const char *value,struct named_profile **profiles,
                               struct group_health **list,size_t *count,size_t *capacity) {
-    if (!m_id(meta->name) || named_find(*profiles,meta->name)) return -1;
+    if (!name || !*name || !m_id(name) || named_find(*profiles,name)) return -1;
     struct named_profile *p=calloc(1,sizeof(*p));
     if (!p) return -1;
-    strcpy(p->id,meta->name);
+    strcpy(p->id,name);
     p->next=*profiles; *profiles=p;
-    char *text=strdup(meta->value),*state=NULL;
+    char *text=strdup(value),*state=NULL;
     if (!text) return -1;
     char *mode=strtok_r(text," \t",&state),*n=strtok_r(NULL," \t",&state),*end;
     int result=-1;
@@ -171,6 +172,24 @@ void named_sample(struct configuration *root,size_t index,bool probe) {
     }
 }
 
+/* Stage allocations before publishing new HOSTS/route state. Existing
+ * profiles retain their counters even when the profile is removed. */
+static bool prepare_ai_states(struct dns_ai_profiles profiles) {
+    struct ai_profile_state *pending[DNS_AI_PROFILE_COUNT]={0};
+    pthread_mutex_lock(&cache_lock);
+    bool ok=true;
+    for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) {
+        if (ai_states[i] || !dns_ai_profiles_have(profiles,i)) continue;
+        pending[i]=calloc(1,sizeof(*pending[i]));
+        if (!pending[i]) { ok=false; break; }
+    }
+    for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) {
+        if (ok && pending[i]) ai_states[i]=pending[i];
+        else free(pending[i]);
+    }
+    pthread_mutex_unlock(&cache_lock);
+    return ok;
+}
 int update_group_servers(struct configuration *c,const struct host_table *hosts) {
     struct group_health *next=NULL;
     struct named_profile *profiles=NULL;
@@ -178,17 +197,23 @@ int update_group_servers(struct configuration *c,const struct host_table *hosts)
     if (hosts->has_group_routes) {
         for (size_t i=0;i<hosts->meta_count;i++) {
             const struct host_meta *meta=&hosts->meta[i];
+            const char *value=hosts->text+meta->value;
             if (meta->kind=='p') {
-                if (++profile_count>64 || read_named_profile(meta,&profiles,&next,&count,&capacity)) goto failed;
+                if (++profile_count>64 || read_named_profile(hosts->text+meta->name,value,&profiles,&next,&count,&capacity)) goto failed;
                 continue;
             }
-            const char *url = meta->kind == 'u' ? meta->value :
-                              meta->kind == 'a' ? hosts->ai_routes[dns_ai_profile(meta->value)] : NULL;
+            const char *url = meta->kind == 'u' ? value :
+                              meta->kind == 'a' ? hosts->ai_routes[dns_ai_profile(value)] : NULL;
             if (url && register_group_server(&next,&count,&capacity,url,meta->kind=='a',false)<0) goto failed;
         }
         for (size_t i=0;i<hosts->meta_count;i++)
-            if (hosts->meta[i].kind=='r' && !named_find(profiles,hosts->meta[i].value)) goto failed;
+            if (hosts->meta[i].kind=='r' && !named_find(profiles,hosts->text+hosts->meta[i].value)) goto failed;
     }
+    if (count && !next) {
+        free_named_profiles(profiles);
+        return -1;
+    }
+    if (!prepare_ai_states(hosts->ai_profiles)) goto failed;
     pthread_mutex_lock(&health_lock);
     bool changed=count!=c->group_server_count;
     for (struct named_profile *p=profiles;p;p=p->next) {
@@ -240,7 +265,7 @@ failed:
 /* Only the main loop publishes group servers. Borrow immutable HOSTS metadata,
  * stage replacement URLs, then invalidate only the owners that changed. */
 int refresh_ai_routes(struct configuration *c,struct host_table *hosts) {
-    J *state=read_ai_state(c->hosts);
+    J *state=read_ai_state(c->settings->hosts);
     if (!json_object_is_type(state,json_type_object)) {
         if (state) json_object_put(state);
         return -1;
@@ -268,10 +293,11 @@ int refresh_ai_routes(struct configuration *c,struct host_table *hosts) {
         hosts->ai_routes[i]=view.ai_routes[i];
         hosts->ai_service_failed[i]=false;
         hosts->ai_verified[i]=0;
-        circuits[i]=(struct ai_runtime){0};
-        free(ai_failures[i]); ai_failures[i]=NULL;
-        ai_stats[i].quality=(struct ai_quality){0};
-        ai_stats[i].wake_ms=0;
+        struct ai_profile_state *profile=ai_states[i];
+        profile->circuit=(struct ai_runtime){0};
+        free(profile->failure); profile->failure=NULL;
+        profile->stats.quality=(struct ai_quality){0};
+        profile->stats.wake_ms=0;
         cache_clear_ai(&c->cache,i);
     }
     if (changed && result>=0) c->generation++;

@@ -78,6 +78,9 @@ func TestParallelProfileRecovery(t *testing.T) {
 					if last == 3 {
 						delay = 150 * time.Millisecond
 					}
+					if last == 8 && name == "q10.media.test." {
+						delay = 360 * time.Millisecond // First client exchange may be slower than the probe.
+					}
 					time.Sleep(delay)
 					a := new(dns.Msg).SetReply(q)
 					a.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: 1, Ttl: 60}, A: net.IPv4(192, 0, 2, byte(n))}}
@@ -105,7 +108,7 @@ func TestParallelProfileRecovery(t *testing.T) {
 						conf += "fallback " + u + "\n"
 					}
 				}
-				addr, _ := testResolver(t, hosts, conf)
+				addr, control := testResolver(t, hosts, conf)
 				type sample struct {
 					code    int
 					elapsed time.Duration
@@ -126,6 +129,9 @@ func TestParallelProfileRecovery(t *testing.T) {
 					if ask(i).code != dns.RcodeServerFailure {
 						t.Fatal("cannot prime")
 					}
+				}
+				if !named && len(readNetwork(t, control)["network_history"].([]any)) != 0 {
+					t.Fatal("unconfirmed outage")
 				}
 				armed.Store(true)
 				start := make(chan struct{})
@@ -149,6 +155,16 @@ func TestParallelProfileRecovery(t *testing.T) {
 				}
 				if last == 21 {
 					time.Sleep(1300 * time.Millisecond)
+				}
+				if !named {
+					history := readNetwork(t, control)["network_history"].([]any)
+					if size == 0 {
+						if len(history) != 1 || history[0].(map[string]any)["reason"] != "profile_down" {
+							t.Fatal(history)
+						}
+					} else if len(history) != 0 {
+						t.Fatalf("false outage: %v", history)
+					}
 				}
 				var next sample
 				if size != 0 {

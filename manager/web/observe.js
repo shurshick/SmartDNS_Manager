@@ -23,7 +23,9 @@ const pathNames = {
   gateway_fallback: 'Обход Gateway',
   ntp: 'NTP bootstrap',
   group: 'DNS группы',
+  local_zone: 'Локальные имена',
   private_ptr: 'Локальный PTR',
+  local_ddr: 'Локальный DDR',
   truncated_query: 'Усечённый запрос клиента (TC=1)',
 };
 const pathTone = {
@@ -63,7 +65,7 @@ function ownerName(id) {
 async function runtimeRead(limit = 50, offset = logOffset) {
   const journal = page === 'logs';
   return api(
-    `${journal ? 'journal-page' : 'runtime'}?limit=${limit}&offset=${journal ? offset : 0}&q=${encodeURIComponent(journal ? logSearch : '')}&path=${encodeURIComponent(journal ? logPath : '')}&summary=${page === 'home' ? 1 : 0}`,
+    `${journal ? 'journal-page' : 'runtime'}?limit=${limit}&offset=${journal ? offset : 0}&q=${encodeURIComponent(journal ? logSearch : '')}&path=${encodeURIComponent(journal ? logPath : '')}&summary=${page === 'home' ? '1&history=1' : 0}`,
   );
 }
 function patchLiveNode(current, next) {
@@ -108,7 +110,10 @@ document.addEventListener('click', async (e) => {
         message = err.message;
       }
       serverTestResults.set(url, message);
-      output.textContent = message;
+      if (b.dataset.url === url) output.textContent = message;
+      document.querySelectorAll('#dns-server-status [data-observe="test-server"]').forEach(button => {
+        if (button.dataset.url === url) button.nextElementSibling.textContent = message;
+      });
       return;
     }
     if (a === 'dns-catalog-refresh') {
@@ -400,7 +405,7 @@ document.addEventListener('submit', async (e) => {
 });
 setInterval(async () => {
   if (typeof page === 'undefined' || runtimeBusy || working || $('#modal').open || document.hidden) return;
-  if (!['home', 'logs', 'diagnostics', 'dns', 'groups'].includes(page)) return;
+  if (!['home', 'logs', 'diagnostics', 'dns', 'groups', 'profiles'].includes(page)) return;
   if (page === 'logs' && logPaused) return;
   if (page === 'logs' && document.activeElement?.closest('#journal-filters')) return;
   runtimeBusy = true;
@@ -408,6 +413,7 @@ setInterval(async () => {
     if (page === 'home') await dashboard();
     else if (page === 'diagnostics') await refreshDiagnosticStatistics();
     else if (page === 'dns') await refreshUpstreamStatus();
+    else if (page === 'profiles') await refreshRoute();
     else if (page === 'groups') await refreshAiGroups();
     else await journalPage('refresh');
   } catch (err) {
@@ -420,6 +426,8 @@ setInterval(async () => {
 
 function updateHeader() {
   document.body.dataset.page = page;
+  $('#router-name').textContent = status.platform || 'Локальный DNS';
+  $('#router-info').textContent = [location.hostname,status.architecture].filter(Boolean).join(' · ');
   if (page !== 'home') {
     delete document.body.dataset.dashboard;
     chartObserver.disconnect();
@@ -427,7 +435,7 @@ function updateHeader() {
   const home = page === 'home';
   $('#title').textContent = home
     ? status.dns_ok
-      ? 'DNS работает под вашим контролем'
+      ? 'Обзор сети'
       : status.dns_running === false
         ? 'DNS-служба остановлена'
         : 'DNS требует внимания'

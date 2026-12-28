@@ -346,6 +346,7 @@ static int relay(const char *address) {
       !SSL_CTX_use_certificate_file(server_ctx,SDM_PRIORITY_PEM,SSL_FILETYPE_PEM) ||
       !SSL_CTX_use_PrivateKey_file(server_ctx,SDM_PRIORITY_PEM,SSL_FILETYPE_PEM) ||
       !SSL_CTX_check_private_key(server_ctx)) return -1;
+  SSL_CTX_set_mode(server_ctx,SSL_MODE_RELEASE_BUFFERS);
   int fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0),one=1;
   struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(DOT_PORT),.sin_addr={htonl(INADDR_LOOPBACK)}};
   if (fd<0 || setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one)) ||
@@ -374,6 +375,7 @@ static bool probe(const char *domain) {
   if (upstream_init(&upstream,"tls://" SDM_PRIORITY_ENDPOINT)) return false;
   uint8_t q[512],*a=malloc(DNS_MAX_PACKET);
   size_t n=dns_make_question(q,name,1,(uint16_t)dns_now_ms()),len=0;
+  n=dns_watchdog_tag(q,n);
   bool ok=a && n && !upstream_exchange(&upstream,NULL,NULL,q,n,a,&len,dns_now_ms()+3200) && m_recovery_answer(a,len);
   upstream_free(&upstream);free(a);return ok;
 }
@@ -382,6 +384,8 @@ static pid_t spawn_relay(const char *address) {
   if (!pid) {
     signal(SIGTERM,SIG_DFL);
     if (prctl(PR_SET_PDEATHSIG,SIGTERM) || getppid()!=parent) _exit(1);
+    /* The forked relay only terminates TLS; it never uses the probe client. */
+    transport_release_client();
     _exit(relay(address) ? 1 : 0);
   }
   return pid;

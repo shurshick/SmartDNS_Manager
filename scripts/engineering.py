@@ -75,6 +75,7 @@ def native_analysis(checks, prefix):
         "cmake", "-S", ROOT / "core", "-B", build, "-G", "Ninja",
         "-DCMAKE_C_COMPILER=clang", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
         "-DCMAKE_BUILD_TYPE=Debug", f"-DCMAKE_C_FLAGS={flags}",
+        f"-DCMAKE_PREFIX_PATH={prefix}",
         f"-DOPENSSL_ROOT_DIR={prefix}", "-DOPENSSL_USE_STATIC_LIBS=TRUE",
     ], env=env):
         return

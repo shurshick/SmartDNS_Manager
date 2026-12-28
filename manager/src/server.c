@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "manager.h"
+#include <sys/un.h>
 #include "priority.h"
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -36,12 +40,12 @@ static void manager_signal(int signal) {
 struct http_pool {
   struct manager *manager;
   int sockets[32];
-  size_t used;
+  size_t used, downloads;
   bool stop;
   pthread_mutex_t lock, body_lock;
   pthread_cond_t ready;
 };
-static int socket_send(int fd, const char *data, size_t n) {
+int m_socket_send(int fd, const char *data, size_t n) {
   while (n) {
     ssize_t k = send(fd, data, n, MSG_NOSIGNAL);
     if (k < 0 && errno == EINTR)
@@ -53,7 +57,7 @@ static int socket_send(int fd, const char *data, size_t n) {
   }
   return 0;
 }
-static void send_reply(int fd, const struct response *response, FILE *file) {
+int m_http_headers(int fd, const struct response *response) {
   struct buffer output = {0};
   m_printf(&output,
            "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: "
@@ -72,25 +76,29 @@ static void send_reply(int fd, const struct response *response, FILE *file) {
     m_printf(&output, "Content-Disposition: attachment; filename=%s\r\n",
              response->filename);
   m_buffer(&output, "\r\n", 2);
-  if (!socket_send(fd, output.data, output.size)) {
+  int rc = m_socket_send(fd, output.data, output.size);
+  free(output.data);
+  return rc;
+}
+static void send_reply(int fd, const struct response *response, FILE *file) {
+  if (!m_http_headers(fd, response)) {
     if (file) {
       char chunk[8192];
       size_t n;
       while (!m_manager_stopping() && (n = fread(chunk, 1, sizeof(chunk), file)) &&
-             !socket_send(fd, chunk, n)) {}
+             !m_socket_send(fd, chunk, n)) {}
     } else {
-      socket_send(fd, response->gzip_asset ? (const char *)response->gzip_asset : response->body.data,
+      m_socket_send(fd, response->gzip_asset ? (const char *)response->gzip_asset : response->body.data,
                   response->body.size);
     }
   }
-  free(output.data);
 }
 void m_http_reply(int fd, const struct response *response) {
   send_reply(fd, response, NULL);
 }
 /* Only the address reached by this connection may serve the management API. */
 static bool router_authority(int fd, const char *host, size_t size, bool allow_localhost) {
-  struct sockaddr_storage address;
+  struct sockaddr_storage address = {0};
   socklen_t len = sizeof(address);
   char ip[INET6_ADDRSTRLEN + IF_NAMESIZE + 1], port[sizeof("65535")];
   char authority[sizeof(ip) + sizeof(port) + 3];
@@ -225,7 +233,14 @@ static ssize_t read_request(struct manager *m, int fd, char *out, size_t size,
 }
 
 static void serve_client(struct http_pool *pool, int fd) {
-  char headers[16384];
+  enum { header_capacity = 16384 };
+  char *headers = malloc(header_capacity);
+  if (!headers) {
+    m_http_reply(fd, &(struct response){.status = 400,
+        .type = "application/json", .body = {"{\"error\":\"Bad request\"}", 23, 23}});
+    close(fd);
+    return;
+  }
   size_t used = 0, header_size = 0;
   struct timeval timeout = {5, 0};
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
@@ -236,8 +251,8 @@ static void serve_client(struct http_pool *pool, int fd) {
   struct response response = {.status = 200,
                               .type = "text/plain; charset=utf-8"};
   const uint64_t read_deadline = dns_now_ms() + 30000;
-  while (used + 1 < sizeof(headers)) {
-    ssize_t n = read_request(pool->manager, fd, headers + used, sizeof(headers) - used - 1, read_deadline);
+  while (used + 1 < header_capacity) {
+    ssize_t n = read_request(pool->manager, fd, headers + used, header_capacity - used - 1, read_deadline);
     if (n < 0 && errno == EINTR)
       continue;
     if (n <= 0)
@@ -377,6 +392,24 @@ static void serve_client(struct http_pool *pool, int fd) {
   if (!strcmp(method, "GET") && !strncmp(target, "/api/export?", 12)) {
     char kind[32], id[64];
     m_query_parameter(target, "kind", kind, sizeof(kind));
+    if (!strcmp(kind, "journal")) {
+      /* No RPC subprocess, manager locks or full response copy for downloads. */
+      pthread_mutex_lock(&pool->lock);
+      bool busy = pool->downloads >= JOURNAL_DOWNLOADS;
+      if (!busy) pool->downloads++;
+      pthread_mutex_unlock(&pool->lock);
+      if (busy) {
+        api_reject(&response, 503, "Уже идут три выгрузки журнала. Повторите позже.");
+        goto reply;
+      }
+      int rc = m_download_journal(pool->manager->conf, fd);
+      pthread_mutex_lock(&pool->lock);
+      pool->downloads--;
+      pthread_mutex_unlock(&pool->lock);
+      if (!rc) goto done;
+      api_reject(&response, 400, "Ответ DNS-службы не получен");
+      goto reply;
+    }
     if (!strcmp(kind, "backup")) {
       m_query_parameter(target, "id", id, sizeof(id));
       if (!*id || strlen(id) > 40 || strspn(id, "0123456789") != strlen(id)) {
@@ -435,6 +468,7 @@ reply:
   if (!response.deferred)
     m_http_reply(fd, &response);
 done:
+  free(headers);
   free(body);
   free(response.body.data);
   close(fd);
@@ -568,6 +602,101 @@ static J *empty_state(void) {
   m_text(state, "pending", "");
   return state;
 }
+/* Only the accept loop samples, independent of HTTP requests and long
+   scheduler jobs. No JSON objects or client data are kept in the ring. */
+enum { HISTORY_POINTS = 61, HISTORY_STEP = 5 };
+struct resource_point {
+  int64_t at;
+  int dns_cpu, panel_cpu, router_cpu;
+  unsigned dns_rss, dns_anon, panel_rss, panel_anon, total, available, cores;
+  unsigned update, task;
+};
+static struct resource_point history[HISTORY_POINTS];
+static size_t history_next, history_count;
+static pthread_mutex_t history_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Both platforms use the same local control socket, but different init
+   systems. Ask Linux for the listener PID once per socket incarnation. */
+static pid_t engine_pid(const char *conf) {
+  static pid_t pid;
+  static ino_t inode;
+  struct sockaddr_un addr = {.sun_family=AF_UNIX};
+  struct stat st;
+  size_t len = strlen(conf);
+  if (len + 6 > sizeof(addr.sun_path)) return 0;
+  memcpy(addr.sun_path, conf, len);
+  memcpy(addr.sun_path + len, ".sock", 6);
+  if (stat(addr.sun_path, &st) || !S_ISSOCK(st.st_mode)) {
+    pid = 0;
+    return 0;
+  }
+  if (pid > 0 && inode == st.st_ino && !kill(pid, 0)) return pid;
+  pid = 0;
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) return 0;
+  struct ucred peer;
+  socklen_t size = sizeof(peer);
+  if (!connect(fd, (struct sockaddr *)&addr, sizeof(addr)) &&
+      !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) && size == sizeof(peer)) {
+    inode = st.st_ino;
+    pid = peer.pid;
+  }
+  close(fd);
+  return pid;
+}
+
+static int cpu_units(double value) {
+  return value < 0 ? -1 : (int)(value * 10000 + 0.5);
+}
+
+static void sample_history(struct manager *m, int64_t at) {
+  static struct process_clock dns_clock, panel_clock;
+  static unsigned update, task;
+  struct process_sample dns = sample_process(engine_pid(m->conf), &dns_clock);
+  struct process_sample panel = sample_process(getpid(), &panel_clock);
+  J *router = m_router_resources(true);
+  J *cpu = m_get(router, "cpu_percent");
+  if (!pthread_mutex_trylock(&m->lock)) {
+    update = m_int(m->state, "last_update_peak_kib");
+    task = m_int(m->state, "last_task_peak_kib");
+    pthread_mutex_unlock(&m->lock);
+  }
+  struct resource_point point = {
+    at, cpu_units(dns.percent), cpu_units(panel.percent),
+    cpu ? cpu_units(json_object_get_double(cpu)) : -1,
+    dns.rss, dns.anonymous, panel.rss, panel.anonymous,
+    m_int(router, "total_kib"), m_int(router, "available_kib"),
+    m_int(router, "cores"), update, task
+  };
+  json_object_put(router);
+  pthread_mutex_lock(&history_lock);
+  if (history_count && at <= history[(history_next + HISTORY_POINTS - 1) % HISTORY_POINTS].at)
+    history_count = 0;
+  while (history_count &&
+         at - history[(history_next + HISTORY_POINTS - history_count) % HISTORY_POINTS].at > 300)
+    history_count--;
+  history[history_next] = point;
+  history_next = (history_next + 1) % HISTORY_POINTS;
+  if (history_count < HISTORY_POINTS) history_count++;
+  pthread_mutex_unlock(&history_lock);
+}
+
+/* Compact wire format decoded in dashboard.js. CPU in 0.0001%, -1 if unknown. */
+int m_resource_history(struct buffer *out) {
+  int rc = m_printf(out, "%s\"resource_history\":[", out->size > 1 ? "," : "");
+  pthread_mutex_lock(&history_lock);
+  for (size_t i = 0; !rc && i < history_count; i++) {
+    const struct resource_point *p =
+        &history[(history_next + HISTORY_POINTS - history_count + i) % HISTORY_POINTS];
+    rc = m_printf(out, "%s[%lld,%d,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%u]",
+                  i ? "," : "", (long long)p->at, p->dns_cpu, p->panel_cpu,
+                  p->router_cpu, p->dns_rss, p->dns_anon, p->panel_rss, p->panel_anon,
+                  p->total, p->available, p->cores, p->update, p->task);
+  }
+  pthread_mutex_unlock(&history_lock);
+  return rc || m_buffer(out, "]", 1);
+}
+
 static int serve(struct manager *m) {
   int recovery = m_recover(m);
   if (recovery) {
@@ -605,7 +734,18 @@ static int serve(struct manager *m) {
   pthread_attr_destroy(&attr);
   if (started != 4 || (!scheduler_started && !m->recovery_read_only))
     m->stop = true;
+  uint64_t next_sample = dns_now_ms();
+  int64_t stamp = time(NULL);
   while (!m->stop) {
+    uint64_t now = dns_now_ms();
+    if (now >= next_sample) {
+      int64_t wall = time(NULL);
+      if (wall < stamp - 1 || wall > stamp + 1) stamp = wall;
+      sample_history(m, stamp);
+      stamp += HISTORY_STEP;
+      next_sample += HISTORY_STEP * 1000;
+      if (next_sample <= now) next_sample = now + HISTORY_STEP * 1000;
+    }
     struct pollfd pollfd = {fd, POLLIN, 0};
     if (poll(&pollfd, 1, 200) <= 0)
       continue;
@@ -772,7 +912,7 @@ int manager_main(int argc, char **argv) {
   if (address)
     snprintf(m->address, sizeof(m->address), "%s", address);
   if (!strcmp(mode, "verify")) {
-    result = m_verify(m, address);
+    result = address ? m_verify(m, address) : m_verify_current(m);
     goto done;
   }
   if (!strcmp(mode, "dns-query")) {

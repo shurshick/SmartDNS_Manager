@@ -47,6 +47,8 @@ class Fixture(socketserver.ThreadingTCPServer):
         self.hits = collections.Counter()
         self.probe_mode = None
         self.probe_delay = 0
+        self.bad_delay = 0
+        self.ds = collections.Counter()
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
         self.thread.start()
 
@@ -68,19 +70,37 @@ class Fixture(socketserver.ThreadingTCPServer):
         flags, answers, authority, additional = 0x8180, [], [], []
         is_probe = name.endswith(".dnscheck.tools")
         mode = (self.probe_mode or self.mode) if is_probe else self.mode
+        if mode == "bad" and name.startswith("alias."):
+            return (q[:2] + struct.pack("!5H", flags, 1, 1, 0, 0) + q[12:end]
+                    + record(b"\xc0\x0c", 5, wire_name("signed.test")))
+        if mode == "bad" and name.startswith("signed"):
+            flags |= 0x20
+        if is_probe and mode == "bad-second":
+            mode = "bad" if ".test-alg14." in name else "good"
+        if is_probe and mode == "mixed":
+            if ".test-alg14." in name:
+                self.second_started.set()
+                assert self.release_second.wait(5)
+                mode = "silent" if self.drop_second else "good"
+            else:
+                mode = "bad" if ".test-alg13." in name else "good"
         if is_probe and self.probe_delay:
             time.sleep(self.probe_delay)
         bogus = "badsig" in name or name.startswith("bogus")
-        if mode == "silent":
+        if is_probe and bogus and self.bad_delay:
+            time.sleep(self.bad_delay)
+        if mode == "silent" or name == "timeout.test":
             return None
-        if name.startswith("ede-"):
+        if name.startswith("norecurse-") and not q[2] & 1:
+            flags = 0x8085
+        elif name.startswith("ede-"):
             flags |= 2
             codes = name.split(".")[0].split("-")[1:]
             options = b"".join(struct.pack("!HHH", 15, 2, int(code)) for code in codes)
             additional = [b"\0" + struct.pack("!HHIH", 41, 1232, 0, len(options)) + options]
-        elif mode == "opaque" or name == "opaque.test":
+        elif (mode == "opaque" and name.endswith("-opaque.test")) or name == "opaque.test":
             flags |= 2
-        elif mode == "good" and bogus and not q[3] & 16:
+        elif mode in ("good", "no-ad") and bogus and not q[3] & 16:
             flags |= 2
             additional = [b"\0" + struct.pack("!HHIHHHH", 41, 1232, 0, 6, 15, 2, 6)]
         elif mode == "policy" and is_probe and bogus:
@@ -89,10 +109,13 @@ class Fixture(socketserver.ThreadingTCPServer):
         elif is_probe and mode == "unknown":
             flags |= 5
         elif kind == 43:
+            self.ds[name] += 1
             if mode in ("good", "unknown") and name.startswith("unsigned"):
                 flags |= 0x20
                 # AD-signed exact delegation: NS present, DS and SOA absent.
                 authority = [record(b"\xc0\x0c", 47, wire_name("next.test") + b"\0\x01\x20")]
+                if name == "unsigned.short":
+                    authority[0] = authority[0][:6] + struct.pack("!I",2) + authority[0][10:]
         else:
             if (mode == "good" and (is_probe or name.startswith("signed"))) or (mode == "policy" and is_probe):
                 flags |= 0x20
@@ -160,7 +183,9 @@ def request(port, name, code=0, ip=None, ad=False, cd=False):
     assert struct.unpack_from("!H", reply, 6)[0] == bool(ip), (name, reply.hex())
     if ip:
         assert reply.endswith(socket.inet_aton(ip)), (name, ip, reply.hex())
-    if name.startswith("signed") and ip:
+    if name.startswith("signed") and ip and ip=="192.0.2.1":
+        assert not reply[3]&32, reply.hex()
+    elif name.startswith("signed") and ip:
         assert bool(reply[3] & 0x20) == ad, (name, "AD", reply.hex())
 
 def control(root, path):
@@ -181,6 +206,42 @@ def wait_status(root, url, expected, timeout=40):
                 return
         time.sleep(.1)
     raise AssertionError((url, expected, "background verdict missing"))
+
+
+def cold_start(binary, root, cert, good):
+    # A forwarding client retries a failed lookup, sending RD=0 between
+    # retries. The only configured upstream needs six DNSSEC checks.
+    before = os.times()
+    good.probe_delay = .035
+    def client(i):
+        with socket.socket(type=socket.SOCK_DGRAM) as sock:
+            sock.settimeout(4)
+            for attempt in range(32):
+                for rd in (True, False):
+                    name = ("cold-" if rd else "norecurse-") + str(i) + ".test"
+                    q = struct.pack("!6H", i, 256 if rd else 0, 1, 0, 0, 0) + wire_name(name) + struct.pack("!HH", 1, 1)
+                    sock.sendto(q, ("127.0.0.1", port))
+                    a = sock.recv(65535)
+                    if rd and a[3] & 15 == 0:
+                        assert a.endswith(socket.inet_aton("192.0.2.2"))
+                        return attempt
+                    assert a[3] & 15 == (2 if rd else 5), (name, a.hex())
+            return 32
+    try:
+        with concurrent.futures.ThreadPoolExecutor(16) as pool, core(binary, root, cert, [good.url]) as port:
+            start = time.monotonic()
+            retries = list(pool.map(client, range(16)))
+            stats = control(root, "/runtime?summary=1")
+            print("Cold start: 16 clients, retries", sum(retries), "elapsed", round(time.monotonic()-start,3),
+                  "RD=0", stats["rd0_replies"], flush=True)
+            assert not any(retries), retries
+            wait_status(root, good.url, "validating", 2)
+            request(port, "bogus-cold.test", 2)
+    finally:
+        good.probe_delay = 0
+        after = os.times()
+        cpu = after.children_user + after.children_system - before.children_user - before.children_system
+        print("Cold start child CPU seconds:", round(cpu, 3), flush=True)
 
 
 def cycles(binary, root, cert, primary, reserve, baseline):
@@ -237,7 +298,96 @@ def cycles(binary, root, cert, primary, reserve, baseline):
             assert any(n.startswith("load-") for n in primary.hits)
 
 
+def adaptive(binary,root,cert,server,baseline):
+    # Load through a validated primary while a BI.ZONE-like reserve takes
+    # longer than a standard round to reject each bogus signature.
+    good,slow=server("good"),server("no-ad")
+    slow.bad_delay=3.25
+    with core(binary,root,cert,[good.url],[slow.url]) as port:
+        wait_status(root,good.url,"validating")
+        start=time.monotonic()
+        while not any("badsig" in name for name in slow.hits):
+            assert time.monotonic()-start<8
+            time.sleep(.05)
+        samples=[]
+        start=time.monotonic()
+        def issue(i):
+            t=time.monotonic()
+            request(port,f"busy-{i}.test",ip="192.0.2.2")
+            return (time.monotonic()-t)*1000
+        with concurrent.futures.ThreadPoolExecutor(12) as clients:
+            for k in range(150):
+                samples.extend(clients.map(issue,range(12*k,12*k+12)))
+                time.sleep(max(0,start+(k+1)*.1-time.monotonic()))
+        stats=control(root,"/runtime?summary=1")
+        print("1800 cold queries, 12 clients, p50/p95/p99 ms",*[round(sorted(samples)[i],2) for i in (899,1709,1781)],
+              "errors",stats["errors"],"transport timeouts",stats["attempt_timeouts"],flush=True)
+        assert not stats["errors"] and not stats["attempt_timeouts"]
+        if baseline:
+            return
+        until=time.monotonic()+10
+        while True:
+            row=control(root,"/runtime?summary=1")["upstreams"][1]
+            assert row["dnssec"]=="unknown" and row["state"]=="up" and not row["timeouts"],row
+            if row["dnssec_extended"] and set(row["dnssec_tests"].values())=={"no_ad"}:
+                break
+            assert time.monotonic()<until,row
+            time.sleep(.1)
+        assert sum("badsig" in n for n in slow.hits)==4,slow.hits
+    limited=server("bad")
+    rules=(f"# smartdns-profile test ordered 1 {limited.url} {good.url}\n"
+           "# smartdns-group-profile named test\n# smartdns-group *.named.unsigned.test named\n")
+    with core(binary,root,cert,[limited.url],[good.url],rules=rules) as port:
+        wait_status(root,limited.url,"rejected")
+        wait_status(root,good.url,"validating")
+        def learn(name,zone):
+            time.sleep(.3)
+            before=good.ds[zone]
+            request(port,name,ip="192.0.2.2")
+            until=time.monotonic()+3
+            while good.ds[zone]==before:
+                assert time.monotonic()<until,(name,good.ds)
+                time.sleep(.02)
+            time.sleep(.1)
+        learn("one.unsigned.test","unsigned.test")
+        request(port,"two.unsigned.test",ip="192.0.2.1")
+        request(port,"signed-ad.unsigned.test",ip="192.0.2.1",ad=True)
+        request(port,"alias.unsigned.test",ip="192.0.2.2")
+        request(port,"fakeunsigned.test",ip="192.0.2.2")
+        request(port,"bogus-test.test",2)
+        assert not limited.hits["fakeunsigned.test"] and not limited.hits["bogus-test.test"]
+        learn("one.named.unsigned.test","unsigned.test")
+        request(port,"two.named.unsigned.test",ip="192.0.2.1")
+        assert good.ds["unsigned.test"]==2 and not limited.ds,good.ds
+        learn("a.unsigned.short","unsigned.short")
+        request(port,"b.unsigned.short",ip="192.0.2.1")
+        time.sleep(2.1)
+        request(port,"b.unsigned.short",ip="192.0.2.2")
+        assert limited.hits["b.unsigned.short"]==1 and good.hits["b.unsigned.short"]==1
+        def mixed(i):
+            t=time.monotonic()
+            restricted=i%2==0
+            name=f"load-{i}.unsigned.test" if restricted else f"signed-{i}.test"
+            request(port,name,ip="192.0.2.1" if restricted else "192.0.2.2")
+            return (time.monotonic()-t)*1000
+        with concurrent.futures.ThreadPoolExecutor(12) as clients:
+            samples=sorted(clients.map(mixed,range(600)))
+        print("Mixed 600 p50/p95/p99 ms",*[round(samples[i],2) for i in (299,569,593)],flush=True)
+        assert not any(n.startswith("signed-") and n.endswith(".test") and "unsigned" not in n for n in limited.hits)
+    with core(binary,root,cert,[slow.url]) as port:
+        request(port,"unproven.test",2)
+        t=time.monotonic()
+    assert time.monotonic()-t<2, "slow DNSSEC check blocked shutdown"
+    print("No false AD, profile and zone boundaries, cancellation: PASS",flush=True)
+
+
 def main():
+    # The historical suite models upstream AD-capability checks. Since 0.11
+    # the local validator needs signed records, including for cold starts.
+    if not any(flag in sys.argv for flag in ("--legacy","--baseline","--cycles","--adaptive")):
+        script=Path(__file__).with_name("test-local-validation.py")
+        subprocess.run([sys.executable, str(script), *sys.argv[1:], "--profiles"],check=True)
+        return
     long_test = "--cycles" in sys.argv or "--baseline" in sys.argv
     binary = [arg for arg in sys.argv[2:] if not arg.startswith("--")] + [str(Path(sys.argv[1]).resolve())]
     assert not subprocess.check_output(["ip", "route", "show", "default"]).strip(), "use an isolated network namespace"
@@ -261,9 +411,56 @@ def main():
         bad, good, silent, opaque = server("bad"), server("good"), server("silent"), server("opaque")
         unknown, local, policy = server("unknown"), server("bad", "127.0.0.1"), server("policy")
         good6 = server("good", "2001:4860:4860::8888")
+        if "--adaptive" in sys.argv:
+            adaptive(binary,root,cert,server,"--baseline" in sys.argv)
+            return
         if long_test:
             cycles(binary, root, cert, good, good6, "--baseline" in sys.argv)
             return
+        cold_start(binary, root, cert, good)
+        if "--cold" in sys.argv:
+            return
+        second = server("bad-second")
+        with core(binary, root, cert, [bad.url, second.url], [good.url]) as port:
+            wait_status(root, good.url, "validating")
+            for upstream, results in ((bad, ["bogus"] * 3), (second, ["valid", "bogus", "valid"])):
+                wait_status(root, upstream.url, "rejected")
+                until = time.monotonic() + 6
+                while True:
+                    rows = control(root, "/runtime?summary=1")["upstreams"]
+                    row = next(r for r in rows if r["server"] == upstream.url)
+                    assert row["dnssec"] == "rejected", row
+                    if row["dnssec_tests"] == dict(zip(("13", "14", "15"), results)):
+                        break
+                    assert time.monotonic() < until, row
+                    time.sleep(.05)
+        for dropped in (False, True):
+            mixed = server("mixed")
+            mixed.second_started, mixed.release_second = threading.Event(), threading.Event()
+            mixed.drop_second = dropped
+            with core(binary, root, cert, [good.url], [mixed.url]) as port:
+                try:
+                    assert mixed.second_started.wait(8), mixed.hits
+                    row = control(root, "/runtime?summary=1")["upstreams"][1]
+                    assert row["dnssec"] == "rejected" and row["dnssec_tests"] == {
+                        "13": "bogus", "14": "pending", "15": "pending"}, row
+                    request(port, "signed-early.test", ip="192.0.2.2")
+                    assert not mixed.hits["signed-early.test"] and good.hits["signed-early.test"]
+                finally:
+                    mixed.release_second.set()
+                until = time.monotonic() + 8
+                while True:
+                    row = control(root, "/runtime?summary=1")["upstreams"][1]
+                    assert row["dnssec"] == "rejected", row
+                    if row["dnssec_tests"]["15"] != "pending":
+                        break
+                    assert time.monotonic() < until, row
+                    time.sleep(.05)
+                assert row["dnssec_tests"] == {
+                    "13": "bogus", "14": "timeout" if dropped else "valid", "15": "valid"}, row
+                request(port, "signed-after.test", ip="192.0.2.2")
+                assert not mixed.hits["signed-after.test"]
+        print("Immediate rejection, failover during checks and after valid/timeout: OK", flush=True)
         for logging in (False, True):
             (root / "config.json").write_text(json.dumps({"query_log_enabled": logging}))
             with core(binary, root, cert, [good.url]) as port:
@@ -297,7 +494,8 @@ def main():
             request(port, "bogus-no-safe-reserve.test", 2)
             stats = control(root, "/runtime?summary=1")
             assert stats["errors"] == 1 and not stats["dnssec_refusals"], stats["error_counts"]
-        with core(binary, root, cert, [silent.url]) as port:
+        with core(binary, root, cert, [good.url]) as port:
+            wait_status(root, good.url, "validating")
             request(port, "timeout.test", 2)
             stats = control(root, "/runtime?summary=1")
             assert stats["attempt_timeouts"] and stats["errors"] == 1 and not stats["dnssec_refusals"]
@@ -316,6 +514,7 @@ def main():
         with core(binary, root, cert, [bad.url], rules=rules) as port:
             wait_status(root,bad.url,"rejected")
             request(port, "bogus-only.test", 2)
+            wait_status(root, good.url, "validating")
             request(port, "bogus.named.test", 2)
             request(port, "unsigned.named.test", ip="192.0.2.2")
             request(port, "bogus.manual.test", ip="192.0.2.1")
@@ -344,13 +543,19 @@ def main():
         with core(binary, root, cert, [local.url]) as port:
             request(port, "unsigned-local.test", ip="192.0.2.1")
         print("Named profile protected; manual Smart DNS and explicitly local DNS work", flush=True)
+        # Both endpoints must first be eligible for a protected lookup.
+        opaque.probe_mode = "good"
         with core(binary, root, cert, [opaque.url], [good.url]) as port:
+            wait_status(root,opaque.url,"validating")
+            wait_status(root,good.url,"validating")
             request(port, "signed-opaque.test", ip="192.0.2.2")
+            assert opaque.hits["signed-opaque.test"] and good.hits["signed-opaque.test"]
             request(port, "unsigned-opaque.test", ip="192.0.2.2")
             request(port, "unconfirmed-opaque.test", 2)
         with core(binary, root, cert, [unknown.url]) as port:
             request(port, "bogus-unknown.test", 2)
-            request(port, "unsigned-unknown.test", ip="192.0.2.1")
+            request(port, "unsigned-unknown.test", 2)
+            assert not unknown.hits["unsigned-unknown.test"]
         with core(binary, root, cert, [policy.url]) as port:
             request(port, "bogus-policy.test", 2)
         print("Opaque SERVFAIL and inconclusive probe: only authenticated answers or unsigned delegation accepted", flush=True)

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 package coretest
 
 import (
@@ -11,6 +12,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -22,6 +24,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -41,6 +44,34 @@ func TestNativeIPv6EncryptedDNS(t *testing.T) {
 	}
 	probe.Close()
 	testNativeEncryptedDNS(t, "::1")
+}
+
+// Hold both sockets through the panel probe. Its upstream traffic can otherwise
+// take the resolver's UDP port before the DNS process starts.
+func reserveDNSListener(t *testing.T, host string) (string, func()) {
+	t.Helper()
+	for i := 0; i < 10; i++ {
+		tcp, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		address := tcp.Addr().String()
+		udp, err := net.ListenPacket("udp", address)
+		if err == nil {
+			release := sync.OnceFunc(func() {
+				udp.Close()
+				tcp.Close()
+			})
+			t.Cleanup(release)
+			return address, release
+		}
+		tcp.Close()
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("no port available for both DNS transports")
+	return "", nil
 }
 
 func testNativeEncryptedDNS(t *testing.T, host string) {
@@ -221,12 +252,7 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 					})
 				}
 			}
-			probe, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			address := probe.Addr().String()
-			probe.Close()
+			address, release := reserveDNSListener(t, host)
 			hosts := filepath.Join(dir, "active.hosts")
 			config := filepath.Join(dir, "dns.conf")
 			if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"query_log_enabled":true}`), 0600); err != nil {
@@ -263,6 +289,7 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 			if err != nil || json.Unmarshal(first, &header) != nil || header.Status != 200 {
 				t.Fatalf("isolated %s panel probe: %v %s", protocol, err, output)
 			}
+			release()
 			command := exec.CommandContext(ctx, binaryPath, "-c", config)
 			command.Stderr = os.Stderr
 			if err := command.Start(); err != nil {

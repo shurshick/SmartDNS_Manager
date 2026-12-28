@@ -105,13 +105,13 @@ const sectionIcons = {
 const subtitles = {
   home: 'Всё важное — на одном экране.',
   records: 'Локальные правила разрешения доменов и подписки HOSTS.',
-  diagnostics: 'Проверка доменов и статистика DNS-запросов.',
+  diagnostics: 'Показатели с запуска DNS-службы',
   settings: 'Параметры и резервные копии.',
 };
 const titles = {
   home: 'Обзор',
   records: 'DNS-записи',
-  diagnostics: 'Диагностика и статистика',
+  diagnostics: 'Диагностика DNS',
   settings: 'Настройки',
 };
 Object.assign(titles, {
@@ -120,9 +120,9 @@ Object.assign(titles, {
   logs: 'Журнал DNS-запросов',
 });
 Object.assign(subtitles, {
-  profiles: 'Основные и резервные серверы для сети и отдельных групп.',
-  groups: 'Правила по назначению, общие переключатели и явное применение.',
-  logs: 'Реальные ответы и способы обработки, без записи на флешку.',
+  profiles: 'Основные и резервные серверы для сети и групп доменов.',
+  groups: 'Выбор DNS и правил для групп доменов.',
+  logs: 'Запросы и ответы хранятся в оперативной памяти роутера.',
 });
 Object.assign(sectionIcons, { profiles: 'globe', groups: 'layers', logs: 'list' });
 let navigation = new AbortController();
@@ -156,6 +156,12 @@ async function load() {
   $('#home-uptime').hidden = true;
   $('#section-icon use').setAttribute('href', '#i-' + sectionIcons[navPage]);
   setNav(false);
+  $('#quick-check').hidden = false;
+  for (const link of document.querySelectorAll('.dock a')) {
+    if (link.hash === '#' + navPage) link.setAttribute('aria-current','page');
+    else link.removeAttribute('aria-current');
+  }
+  $('#more-nav').classList.toggle('current', !$('.dock a[aria-current]'));
   const nav = $('#sidebar nav');
   for (const link of nav.querySelectorAll('a')) {
     const active = link.hash === '#' + navPage;
@@ -184,8 +190,7 @@ async function load() {
     if (current !== navigation) return;
     [cfg, status] = values;
     if (values[2]) aiDomains = values[2];
-    $('#connection').className = 'badge ' + (status.dns_ok ? 'ok' : 'error');
-    $('#connection').textContent = status.dns_ok ? '● DNS работает' : '● DNS требует проверки';
+    showConnection(true);
     updateHeader();
     await render(values[3]);
     if (current === navigation) animateSection(requested);
@@ -204,8 +209,6 @@ function animateSection(section) {
   )
     return;
   const cards = Array.from(document.querySelectorAll('#content .panel, #content .overview-metrics .card')).slice(0, 16);
-  const sideNote = $('#sidebar .side-note');
-  if (sideNote?.offsetWidth) cards.push(sideNote);
   for (const [index, card] of cards.entries()) {
     card.animate(
       [
@@ -330,21 +333,19 @@ async function updateIsolation(input, hint, repair) {
 async function settings(backups) {
   if (!backups) backups = await pageRead('backups');
   $('#content').innerHTML = `<div class="settings-panels">
-    <section class="panel"><h2>Интерфейс</h2>
+    <section class="panel"><h2 data-jump-icon="monitor">Интерфейс</h2>
   <label class="toggle"><input id="simple-view" type="checkbox" ${document.documentElement.hasAttribute('data-simple') ? 'checked' : ''}>Упрощённое оформление</label>
-  <p class="muted">Отключает анимацию, размытие и свечение в этом браузере. Удобно для удалённого рабочего стола.</p>
-  <label class="toggle"><input id="winter-view" type="checkbox" ${document.documentElement.hasAttribute('data-winter-off') ? '' : 'checked'}>Новогоднее оформление</label>
-  <p class="muted">С 20 декабря по 10 января включительно, по времени этого браузера.</p>
+  <p class="muted">Отключает анимацию, тени и размытие в этом браузере для работы через RDP.</p>
  <h3 class="panel-access-title">Доступ к панели</h3>${toggle('reverse_proxy', 'Разрешить доступ через обратный прокси', cfg.reverse_proxy === true)}<p class="muted">Для доступа по внешнему адресу настройте HTTPS и авторизацию на прокси. У панели собственного пароля нет.</p></section>
     ${managerUpdatePanel(cfg.manager_update)}
   </div>
-  <section class="panel"><h2>Резервные копии</h2><div class="actions">${btn('Создать копию', 'backup', 'primary')}${link('Экспорт архива', 'archive')}${link('Экспорт настроек', 'config')}${link('Экспорт HOSTS', 'hosts')}</div>${table(['Копия', 'Размер', 'Действия'], backups.map((b) => `<tr><td>${date(b.time)}</td><td>${Math.round(b.size / 1024)} КБ</td><td><div class="actions">${btn('Восстановить', 'restore:' + b.id, 'small')}${link('JSON', 'backup', b.id)}</div></td></tr>`).join(''))}<form id="restore-form"><label>Восстановить snapshot.json или экспорт настроек<input type="file" name="file" accept=".json" required></label><button>Проверить файл и восстановить</button></form><p class="muted">Архив содержит snapshot.json. Для восстановления сначала извлеките его.</p></section><details class="panel"><summary>Дополнительно</summary><section class="panel"><h2>Обслуживание</h2><div class="actions">${btn('Использовать встроенный DNS-список', 'builtin')}${btn('Сбросить настройки менеджера', 'reset', 'danger')}</div><p class="muted">Встроенный снимок становится отдельным локальным источником. Ручные правила и исключения сохраняются. Сброс не меняет настройки DNS роутера.</p><p class="muted">Адрес панели: ${esc(cfg.listen)}. Чтобы сменить порт, измените listen в экспортированном config.json, импортируйте его и перезапустите менеджер.</p></section>${managerRemovalPanel()}</details>`;
+  <section class="panel"><h2 data-jump-icon="database">Резервные копии</h2><div class="actions">${btn('Создать копию', 'backup', 'primary')}${link('Экспорт архива', 'archive')}${link('Экспорт настроек', 'config')}${link('Экспорт HOSTS', 'hosts')}</div>${table(['Копия', 'Размер', 'Действия'], backups.map((b) => `<tr><td>${date(b.time)}</td><td>${Math.round(b.size / 1024)} КБ</td><td><div class="actions">${btn('Восстановить', 'restore:' + b.id, 'small')}${link('JSON', 'backup', b.id)}</div></td></tr>`).join(''))}<form id="restore-form"><label>Восстановить snapshot.json или экспорт настроек<input type="file" name="file" accept=".json" required></label><button>Проверить файл и восстановить</button></form><p class="muted">Архив содержит snapshot.json. Для восстановления сначала извлеките его.</p></section><details class="panel"><summary>Дополнительно</summary><section class="panel"><h2 data-jump-icon="settings">Обслуживание</h2><div class="actions">${btn('Использовать встроенный DNS-список', 'builtin')}${btn('Сбросить настройки менеджера', 'reset', 'danger')}</div><p class="muted">Встроенный снимок становится отдельным локальным источником. Ручные правила и исключения сохраняются. Сброс не меняет настройки DNS роутера.</p><p class="muted">Адрес панели: ${esc(cfg.listen)}. Чтобы сменить порт, измените listen в экспортированном config.json, импортируйте его и перезапустите менеджер.</p></section>${managerRemovalPanel()}</details>`;
   refreshManagerUpdater();
   if (status.platform === 'Keenetic / Netcraze') {
     const section = document.createElement('section');
     section.className = 'panel';
     $('.settings-panels').prepend(section);
-    section.innerHTML = '<h2>Системный DNS роутера</h2>';
+    section.innerHTML = '<h2 data-jump-icon="router">Системный DNS роутера</h2>';
     try {
       const mode = await api('dns-priority');
       section.insertAdjacentHTML(
@@ -376,7 +377,7 @@ async function settings(backups) {
       const mode = await api('dns-priority');
       const section = document.createElement('section');
       section.className = 'panel';
-      section.innerHTML = '<h2>Системный DNS роутера</h2>';
+      section.innerHTML = '<h2 data-jump-icon="router">Системный DNS роутера</h2>';
       section.insertAdjacentHTML('beforeend', toggle('dns_priority', 'Включить режим «Приоритет SmartDNS»', mode.enabled));
       const hint = document.createElement('p');
       hint.className = 'muted';
@@ -391,6 +392,26 @@ async function settings(backups) {
       console.warn('D2K', err.message);
     }
   }
+  if (page !== 'settings') return;
+  const shortcuts = document.createElement('div');
+  shortcuts.className = 'settings-jump';
+  document.querySelectorAll('#content .panel > h2').forEach((heading) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = heading.textContent;
+    if (heading.dataset.jumpIcon) {
+      button.insertAdjacentHTML('afterbegin', icon(heading.dataset.jumpIcon));
+    }
+    button.onclick = () => {
+      const parent = heading.closest('details');
+      if (parent) parent.open = true;
+      heading.tabIndex = -1;
+      heading.focus();
+      heading.scrollIntoView({block:'start'});
+    };
+    shortcuts.append(button);
+  });
+  $('#content').prepend(shortcuts);
 }
 document.addEventListener('click', async (e) => {
   const b = e.target.closest('[data-action]');
@@ -445,10 +466,10 @@ document.addEventListener('click', async (e) => {
       notice('Источник проверен; рабочий DNS не изменён.');
       return await load();
     }
-    if (a === 'add-record') return await recordForm();
+    if (a === 'edit-records' || a === 'add-record') return await recordForm();
     if (a === 'edit-record') return await recordForm(id);
     if (a === 'diagnose-record') {
-      location.hash = 'diagnostics';
+      history.pushState(null, '', '#diagnostics?check');
       await load();
       $('#diagnostic-form [name=domain]').value = id.replace(/^\*\./, 'probe.');
       $('#diagnostic-form').requestSubmit();
@@ -811,33 +832,59 @@ document.addEventListener('submit', async (e) => {
     notice(e.message, true);
   }
 });
-function setNav(open) {
-  document.body.classList.toggle('nav-open', open);
-  $('#menu').setAttribute('aria-expanded', String(open));
-  $('#nav-backdrop').hidden = !open;
+function serverLabel(url,transport) {
+  let host = url;
+  try { host = new URL(url).hostname || url; } catch {}
+  const name = {'dns.quad9.net':'Quad9','one.one.one.one':'Cloudflare','dns.google':'Google'}[host];
+  const protocol = transport || {tls:'dot',quic:'doq',https:'doh',h3:'doh3'}[url.split(':')[0]];
+  return {name:esc(typeof name === 'string' ? name : host),protocol:esc(({doq:'DoQ',dot:'DoT',doh:'DoH',doh3:'DoH3'})[protocol] || protocol || 'DNS')};
 }
-$('#menu').addEventListener('click', () => setNav(true));
-$('#close-nav').addEventListener('click', () => setNav(false));
-$('#nav-backdrop').addEventListener('click', () => setNav(false));
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') setNav(false);
-});
+function incidentTitle(e) {
+  return e.reason === 'mixed_timeout' ? 'Тайм-ауты UDP и TCP' : 'Все серверы профиля недоступны';
+}
+function showConnection(connected) {
+  const badge = $('#connection');
+  $('#stale').hidden = connected;
+  badge.className = 'badge ' + (connected && status.dns_ok ? 'ok' : 'error');
+  badge.textContent = !connected ? 'Нет связи с менеджером' : status.dns_ok ? '● DNS работает' : '● DNS требует проверки';
+}
+$('#retry-status').onclick = () => status ? pollStatus() : load();
+const sheet = $('#nav-sheet');
+function setNav(open) {
+  if (sheet.open === open) return;
+  if (open) {
+    $('.sheet-head').after($('#sidebar'));
+    sheet.showModal();
+    $('#sidebar a[href="#records"]').focus();
+  } else {
+    sheet.close();
+    $('.top-actions').before($('#sidebar'));
+  }
+  for (const id of ['#more-nav', '#menu']) $(id).setAttribute('aria-expanded', String(open));
+}
+$('#more-nav').onclick = $('#menu').onclick = () => setNav(true);
+$('#close-nav').onclick = () => setNav(false);
+sheet.oncancel = event => { event.preventDefault(); setNav(false); };
+sheet.onclick = event => {
+  if (event.target.closest('a') || (event.target === sheet && event.clientY < sheet.getBoundingClientRect().top)) setNav(false);
+};
+matchMedia('(min-width:901px)').addEventListener('change', () => setNav(false));
 window.addEventListener('hashchange', load);
 load();
 let statusPolling = false;
-setInterval(async () => {
+async function pollStatus() {
   if (document.hidden || statusPolling || working || $('#modal').open) return;
   statusPolling = true;
+  const request = navigation;
   try {
-    const requested = page,
-      latest = await api('status?summary=1');
-    if (requested !== page || !status) return;
+    const latest = await api('status?summary=1');
+    if (request !== navigation || !status) return;
     status = { ...status, ...latest, state: { ...status.state, ...latest.state } };
-    $('#connection').className = 'badge ' + (status.dns_ok ? 'ok' : 'error');
-    $('#connection').textContent = status.dns_ok ? '● DNS работает' : '● DNS требует проверки';
+    showConnection(true);
   } catch {
-    $('#connection').textContent = 'Нет связи с менеджером';
+    if (request === navigation) showConnection(false);
   } finally {
     statusPolling = false;
   }
-}, 30000);
+}
+setInterval(pollStatus, 30000);

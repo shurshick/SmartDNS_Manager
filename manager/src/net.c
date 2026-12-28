@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "manager.h"
+#include "priority.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -133,7 +134,8 @@ static const char *header_value(char *headers, const char *key, char *out,
 }
 enum receive_mode { HTTP_FULL, HTTP_HEADERS, HTTP_PREFIX };
 static int http_receive(int fd, SSL *ssl, uint64_t end, struct buffer *body,
-                        J **meta, int *code, size_t limit, enum receive_mode mode) {
+                        J **meta, int *code, size_t limit, enum receive_mode mode,
+                        size_t *download_size) {
   struct buffer raw = {0};
   char block[8192];
   size_t offset = 0, content = SIZE_MAX;
@@ -179,6 +181,14 @@ static int http_receive(int fd, SSL *ssl, uint64_t end, struct buffer *body,
       header_value(raw.data, "Content-Encoding", value, sizeof(value));
       if (*value && strcasecmp(value, "identity"))
         goto done;
+      if (download_size) {
+        if (*code != 200 || chunked || content == SIZE_MAX || content < 2 ||
+            raw.size - offset > content)
+          goto done;
+        *download_size = content;
+        content = raw.size - offset; /* Return the prefix already read with the headers. */
+        break;
+      }
       header_value(raw.data, "ETag", value, sizeof(value));
       m_text(headers, "etag", value);
       header_value(raw.data, "Last-Modified", value, sizeof(value));
@@ -275,16 +285,15 @@ static SSL *tls_open(struct manager *m, const char *host, const char *port,
   struct addrinfo hints = {0}, *addresses = NULL;
   hints.ai_socktype = SOCK_STREAM;
   if (getaddrinfo(pinned && *pinned ? pinned : host, port, &hints,
-                  &addresses)) {
+                  &addresses) || !addresses) {
     m_error(m, "Не удалось разрешить имя HTTPS-сервера");
     return NULL;
   }
   if (!allow)
     for (struct addrinfo *a = addresses; a; a = a->ai_next) {
       char ip[INET6_ADDRSTRLEN];
-      getnameinfo(a->ai_addr, a->ai_addrlen, ip, sizeof(ip), NULL, 0,
-                  NI_NUMERICHOST);
-      if (!m_public(ip)) {
+      if (getnameinfo(a->ai_addr, a->ai_addrlen, ip, sizeof(ip), NULL, 0,
+                      NI_NUMERICHOST) || !m_public(ip)) {
         freeaddrinfo(addresses);
         m_error(m, "Источник разрешился в специальный IP");
         return NULL;
@@ -421,7 +430,7 @@ static int https_request(struct manager *m, const char *url, const char *pinned,
            "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: "
            "SmartDNS-Manager/" SMARTDNS_VERSION
            "\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-           u.path, authority);
+           upstream_path(&u), authority);
   if (!force && previous) {
     const char *etag = m_str(previous, "etag"),
                *modified = m_str(previous, "last_modified");
@@ -433,7 +442,7 @@ static int https_request(struct manager *m, const char *url, const char *pinned,
   m_buffer(&request, "\r\n", 2);
   J *meta = NULL;
   int result = io(fd, ssl, request.data, request.size, true, end) ||
-               http_receive(fd, ssl, end, body, &meta, status, limit, HTTP_FULL);
+               http_receive(fd, ssl, end, body, &meta, status, limit, HTTP_FULL, NULL);
   free(request.data);
   SSL_free(ssl);
   close(fd);
@@ -486,7 +495,7 @@ int m_https_probe(struct manager *m, const char *url, const char *ip,
   int failed = m_printf(&request, "%s %s HTTP/1.1\r\nHost: %s\r\n"
                                   "User-Agent: SmartDNS-Manager/" SMARTDNS_VERSION "\r\n"
                                   "Accept-Encoding: identity\r\nConnection: close\r\n",
-                        form ? "POST" : body ? "GET" : "HEAD", server.path, server.host) ||
+                        form ? "POST" : body ? "GET" : "HEAD", upstream_path(&server), server.host) ||
                (form && m_printf(&request,"Content-Type: application/x-www-form-urlencoded;charset=UTF-8\r\n"
                                            "Content-Length: %zu\r\n",strlen(form))) ||
                m_buffer(&request,"\r\n",2) ||
@@ -494,7 +503,7 @@ int m_https_probe(struct manager *m, const char *url, const char *ip,
                io(fd, ssl, request.data, request.size, true, end) ||
                http_receive(fd, ssl, end, body, challenge ? &meta : NULL, status,
                             prefix_limit ? prefix_limit : 64U << 10,
-                            !body ? HTTP_HEADERS : prefix_limit ? HTTP_PREFIX : HTTP_FULL);
+                            !body ? HTTP_HEADERS : prefix_limit ? HTTP_PREFIX : HTTP_FULL, NULL);
   if (!failed && body && *status >= 300 && *status < 400) {
     const char *location = m_str(meta, "location");
     failed = m_buffer(body, location, strlen(location));
@@ -551,18 +560,52 @@ int m_fetch(struct manager *m, const char *url, J *previous, bool force,
   m_flag(*metadata, "unchanged", !strcmp(hash, m_str(previous, "sha256")));
   return 0;
 }
-int m_ipc_raw(struct manager *m, const char *method, const char *target,
-              J *payload, struct buffer *response) {
+static int ipc_connect(const char *conf) {
   struct sockaddr_un a = {0};
   a.sun_family = AF_UNIX;
-  if (strlen(m->conf) + 5 >= sizeof(a.sun_path)) {
-    m_error(m, "Слишком длинный путь конфигурации DNS");
-    return -1;
+  if (strlen(conf) + 5 >= sizeof(a.sun_path)) return -1;
+  memcpy(a.sun_path, conf, strlen(conf));
+  memcpy(a.sun_path + strlen(conf), ".sock", 6);
+  return connect_addr((struct sockaddr *)&a, sizeof(a), SOCK_STREAM,
+                      dns_now_ms() + 1000, NULL);
+}
+
+enum { JOURNAL_LIMIT = (64U << 20) - 32768 };
+
+int m_download_journal(const char *conf, int client) {
+  int fd = ipc_connect(conf);
+  if (fd < 0) return -1;
+  char request[] = "GET /journal HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  struct buffer prefix = {0};
+  uint64_t end = dns_now_ms() + 12000;
+  int code = 0, rc = -1;
+  size_t length = 0;
+  if (io(fd, NULL, request, sizeof(request)-1, true, end) ||
+      http_receive(fd, NULL, end, &prefix, NULL, &code, JOURNAL_LIMIT, HTTP_FULL, &length))
+    goto done;
+  /* After headers, failures must end this response, never append an error page. */
+  rc = 0;
+  struct response reply = {.status = 200, .type = "application/json; charset=utf-8",
+                           .filename = "smartdns-journal.json", .body.size = length};
+  if (m_http_headers(client, &reply)) goto done;
+  if (m_socket_send(client, prefix.data, prefix.size)) goto done;
+  length -= prefix.size;
+  char block[8192];
+  while (length && !m_manager_stopping()) {
+    size_t count = length < sizeof(block) ? length : sizeof(block);
+    int n = read_some(fd, NULL, block, count, dns_now_ms() + 12000);
+    if (n <= 0 || m_socket_send(client, block, (size_t)n)) break;
+    length -= (size_t)n;
   }
-  memcpy(a.sun_path, m->conf, strlen(m->conf));
-  memcpy(a.sun_path + strlen(m->conf), ".sock", 6);
-  int fd = connect_addr((struct sockaddr *)&a, sizeof(a), SOCK_STREAM,
-                        dns_now_ms() + 1000, NULL);
+done:
+  free(prefix.data);
+  close(fd);
+  return rc;
+}
+
+int m_ipc_raw(struct manager *m, const char *method, const char *target,
+              J *payload, struct buffer *response) {
+  int fd = ipc_connect(m->conf);
   if (fd < 0) {
     m_error(m, "DNS-служба недоступна");
     return -1;
@@ -578,9 +621,9 @@ int m_ipc_raw(struct manager *m, const char *method, const char *target,
       method, target, strlen(body), body);
   uint64_t end = dns_now_ms() + 12000;
   int code = 0;
-  size_t limit=!strcmp(target,"/journal") && !strcmp(method,"GET") ? (64U << 20)-32768 : 8U << 20;
+  size_t limit=!strcmp(target,"/journal") && !strcmp(method,"GET") ? JOURNAL_LIMIT : 8U << 20;
   int error = io(fd, NULL, request.data, request.size, true, end) ||
-              http_receive(fd, NULL, end, response, NULL, &code, limit, HTTP_FULL);
+              http_receive(fd, NULL, end, response, NULL, &code, limit, HTTP_FULL, NULL);
   close(fd);
   free(request.data);
   if (error || code != 200 || !response->data) {
@@ -634,10 +677,11 @@ static int dns_endpoint(const char *address, struct addrinfo **result,
   hints.ai_socktype = type;
   return getaddrinfo(host, port, &hints, result);
 }
-int m_dns(const char *address, const char *domain, uint16_t type, bool tcp,
+static int dns_request(const char *address, const char *domain, uint16_t type, bool tcp,bool watchdog,
           uint8_t *answer, size_t *length) {
   uint8_t query[512];
   size_t n = dns_make_question(query, domain, type, (uint16_t)dns_now_ms());
+  if (watchdog) n=dns_watchdog_tag(query,n);
   if (!n)
     return -1;
   if (!tcp)
@@ -669,6 +713,12 @@ int m_dns(const char *address, const char *domain, uint16_t type, bool tcp,
   }
   close(fd);
   return result ? -1 : 0;
+}
+int m_dns(const char *address,const char *domain,uint16_t type,bool tcp,uint8_t *answer,size_t *length) {
+  return dns_request(address,domain,type,tcp,false,answer,length);
+}
+int m_watchdog_dns(const char *domain,bool tcp,uint8_t *answer,size_t *length) {
+  return dns_request("127.0.0.1:5354",domain,1,tcp,true,answer,length);
 }
 J *m_dns_result(const char *address, const char *domain, uint16_t type) {
   J *v = json_object_new_object(), *ips = json_object_new_array();
@@ -729,9 +779,9 @@ int m_verify(struct manager *m, const char *override) {
     return m_error(m, "Неверный активный HOSTS");
   char marker[DNS_MAX_NAME] = "";
   for (size_t i = 0; i < table.count; i++)
-    if (dns_service_marker(table.rows[i].name)) {
+    if (dns_service_marker(table.text+table.rows[i].name)) {
       snprintf(marker, sizeof(marker), "check-%llu.%s",
-               (unsigned long long)dns_now_ms(), table.rows[i].name);
+               (unsigned long long)dns_now_ms(), table.text+table.rows[i].name);
       break;
     }
   hosts_free(&table);
@@ -767,6 +817,28 @@ int m_verify(struct manager *m, const char *override) {
   free(answer);
   return m_error(m, "Не подтверждён активный HOSTS на %s. UDP — %s. TCP — %s.",
                  override ? override : m->address, status[0], status[1]);
+}
+/* Internal lifecycle checks intentionally run before dnsmasq is redirected.
+ * An explicit user check also verifies the installed system route. */
+int m_verify_current(struct manager *m) {
+  if (m_verify(m,NULL)) return -1;
+  if (strcmp(m->conf,"/etc/smartdns.conf") || access("/etc/openwrt_release",F_OK))
+    return 0;
+  size_t n=0;
+  char *route=m_read(SDM_WRT_STATE,32,&n);
+  bool mixed=route && !strcmp(route,"mixed");
+  bool active=route && !strcmp(route,"active");
+  free(route);
+  if ((!mixed && !active) || !access("/var/run/smartdns-dnsmasq-reload",F_OK))
+    return m_error(m,"Системный DNS ещё не переключён на SmartDNS");
+  if (mixed) {
+    J *reply=m_dns_result("127.0.0.1:53","example.com",1);
+    bool ok=reply && !strcmp(m_str(reply,"rcode"),"NOERROR") && m_get(reply,"ips") &&
+            json_object_array_length(m_get(reply,"ips"));
+    json_object_put(reply);
+    return ok ? 0 : m_error(m,"Системный DNS не отвечает в совместном режиме");
+  }
+  return m_verify(m,"127.0.0.1:53");
 }
 int m_reload(struct manager *m) {
   J *v = m_ipc(m, "POST", "/reload", NULL);
@@ -842,7 +914,7 @@ J *m_check_ip_until(struct manager *m, const char *domain, const char *ip, uint6
                domain);
       int code = 0;
       if (!io(fd, ssl, request.data, request.size, true, deadline) &&
-          !http_receive(fd, ssl, deadline, &body, NULL, &code, 8U << 20, HTTP_FULL)) {
+          !http_receive(fd, ssl, deadline, &body, NULL, &code, 8U << 20, HTTP_FULL, NULL)) {
         m_num(r, "http", code);
         if (code == 204) {
           m_flag(r, "service", true);

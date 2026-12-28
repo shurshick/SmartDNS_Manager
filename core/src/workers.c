@@ -1,5 +1,15 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "dns_internal.h"
+#include "receive.h"
+#include <sys/mman.h>
+
+/* One private demand-paged frame per worker. Transports may write the full
+ * wire packet, so never pass them a smaller buffer or retry a query to grow it. */
+enum { FRAME_SIZE=DNS_MAX_PACKET+2 };
+
 
 static void answer_udp(int fd,const struct sockaddr_storage *peer,socklen_t peer_size,
                        const uint8_t *query,size_t query_size,uint8_t *answer,size_t size) {
@@ -21,15 +31,19 @@ int pool_start(struct worker_pool *pool,unsigned i) {
     *w=(struct dns_worker){.number=i,.pool=pool};
     w->config=clone_config(pool->seed ? pool->seed : pool->root);
     if (!w->config) return -1;
-    w->frame=malloc(DNS_MAX_PACKET+2);
-    if (!w->frame) { free_clone(w->config); return -1; }
+    w->frame=mmap(NULL,FRAME_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (w->frame==MAP_FAILED) { free_clone(w->config); return -1; }
     w->config->shared=pool->root;
+    if (loop_add(w)) {
+        munmap(w->frame,FRAME_SIZE); free_clone(w->config); return -1;
+    }
+    if (i>=WORKER_COUNT) return 0;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     int rc=pthread_attr_setstacksize(&attr,256*1024);
-    if (!rc) rc=pthread_create(&w->thread,&attr,worker_run,w);
+    if (!rc) rc=pthread_create(&w->thread,&attr,loop_run,w);
     pthread_attr_destroy(&attr);
-    if (rc) { free(w->frame); free_clone(w->config); }
+    if (rc) { loop_drop(w); munmap(w->frame,FRAME_SIZE); free_clone(w->config); }
     return rc;
 }
 
@@ -83,8 +97,10 @@ void pool_snapshot(struct worker_pool *p,struct json_object *result) {
     json_number(o,"ptr_ready",d.ptr);
     json_number(o,"ptr_oldest_ms",d.ptr_age);
     json_number(o,"ptr_busy",p->active_ptr);
-    json_number(o,"workers",p->live);
-    json_number(o,"peak",p->peak);
+    json_number(o,"workers",WORKER_COUNT);
+    json_number(o,"operations",p->live);
+    json_number(o,"peak",WORKER_COUNT);
+    json_number(o,"peak_operations",p->peak);
     json_number(o,"busy",p->active_normal+p->active_ai);
     json_number(o,"expansions",p->expansions);
     if (p->expansions) {
@@ -119,7 +135,8 @@ static unsigned resource_limit(struct worker_pool *p) {
             if (sscanf(line,"MemAvailable: %lu",&available)==1) break;
         fclose(f);
     }
-    unsigned cap=available>=65536 ? WORKER_MAX : available>=32768 ? 8 : available>=16384 ? 6 : WORKER_COUNT;
+    unsigned cap=available>=131072 ? WORKER_MAX : available>=65536 ? 12 :
+                 available>=32768 ? 8 : available>=16384 ? 6 : WORKER_COUNT;
     f=fopen("/proc/stat","r");
     if (f) {
         unsigned long long user,nice,sys,idle,io,irq,soft,steal;
@@ -157,20 +174,22 @@ static int adjust_pool(struct worker_pool *p,int wait) {
             p->live--;
             p->normal_limit=p->live-p->reserve_ai;
             pthread_mutex_unlock(&p->mutex);
-            pthread_join(last->thread,NULL);
+            loop_drop(last);
             free_clone(last->config);
             return wait;
         } else if (!last->retire && !p->count && busy<WORKER_COUNT && now>=p->shrink_at) {
             last->retire=true;
-            pthread_cond_broadcast(&p->ready);
+            loop_notify(p);
         }
     }
     if (!ready || !p->seed || p->live>=WORKER_MAX || now<p->next_check ||
         atomic_load(&recovery_pending) || p->workers[p->live-1].retire) goto done;
-    unsigned target=ready>=16 || age>=50 ? WORKER_MAX : ready>=8 || age>=20 ? 8 :
-                    ready>=4 && age>=5 ? 6 : WORKER_COUNT;
+    unsigned target=busy+ready>=16 || age>=50 ? 16 :
+                    busy+ready>=10 || age>=20 ? 12 : ready>=4 ? 8 :
+                    age>=5 ? 6 : WORKER_COUNT;
     /* Avoid growing to twelve for one queued reverse lookup. */
     if (d.ptr==ready) {
+        if (target>12) target=12;
         unsigned needed=2*(p->active_ptr+ready);
         if (needed<busy+ready) needed=busy+ready;
         if (target>needed) target=needed;
@@ -199,7 +218,7 @@ static int adjust_pool(struct worker_pool *p,int wait) {
             p->last_growth_us=end_us-begin_us;
             if (p->last_growth_us>p->max_growth_us) p->max_growth_us=p->last_growth_us;
             network_pool_growth(end_us/1000,p->last_growth_us);
-            pthread_cond_broadcast(&p->ready);
+            loop_notify(p);
         }
     }
     if (p->live<WORKER_MAX && (!p->resource_at || p->live<p->resource_limit || now>=p->resource_at) && wait>5) wait=5;
@@ -254,7 +273,7 @@ bool enqueue(struct worker_pool *pool,struct dns_job job) {
         pool->bytes+=job.size;
         job.queued_at=dns_now_ms();
         pool->jobs[pool->count++]=job;
-        pthread_cond_broadcast(&pool->ready);
+        loop_enqueue(pool);
     } else if (!job.probe) pool->rejected++;
     pthread_mutex_unlock(&pool->mutex);
     return accepted;
@@ -265,14 +284,19 @@ static void release_slot(struct worker_pool *pool,struct dns_job *job,
     pthread_mutex_lock(&pool->mutex);
     if (job->owner) {
         pthread_mutex_lock(&cache_lock);
-        flight_finish(job->owner,answer,length,config->last_path,config->last_origin,config->last_upstream);
+        if (config) {
+            config->coalesced=false;
+            config->coalesce_group=flight_group_size(job->owner);
+            job->owner->validation_refused=config->validation_refused && length>=12 && (answer[3]&15)==2;
+            flight_finish(job->owner,answer,length,config->last_path,config->last_origin,config->last_upstream);
+        } else flight_finish(job->owner,NULL,0,"upstream","","");
         pthread_mutex_unlock(&cache_lock);
         job->owner=NULL;
     }
     if (job->priority==JOB_PTR) pool->active_ptr--;
     if (job->priority!=JOB_AI) pool->active_normal--;
     else pool->active_ai--;
-    pthread_cond_broadcast(&pool->ready);
+    if (pool->count) loop_enqueue(pool);
     pthread_mutex_unlock(&pool->mutex);
 }
 
@@ -287,6 +311,7 @@ static struct dns_job take_job(struct worker_pool *pool,size_t selected) {
     if (at<job.queued_at) at=job.queued_at;
     job.queue_ms+=now-at;
     job.deferred_ms+=at-job.queued_at;
+    if (job.validator_wait) job.validator_wait_ms+=at-job.queued_at;
     if (!job.probe) {
         pool->dispatched++;
         pool->wait_total+=now-at;
@@ -305,15 +330,19 @@ static struct dns_job take_job(struct worker_pool *pool,size_t selected) {
 
 static size_t next_job(struct worker_pool *pool,unsigned worker,uint64_t now,uint64_t *wait) {
     size_t selected=pool->count,probe=pool->count,ai=pool->count,borrow=pool->count;
-    /* Lend up to half of the live workers; the other half serves forward
+    /* Lend up to half of the live operations, capped at six; the other half serves forward
      * lookups, including the dedicated AI slot when enabled. */
-    unsigned ptr_limit=pool->live/2;
+    unsigned ptr_limit=pool->live>=12 ? 6 : pool->live/2;
     for (size_t i=0;i<pool->count;i++) {
         struct dns_job *job=&pool->jobs[i];
         if (job->waiting) {
             if (!atomic_load(&job->waiting->done)) continue;
             if (!ptr_variant(job)) return i;
         }
+        /* release_slot wakes the pool when the previous owner finishes.
+         * The timer also covers a background warm-up or a control request. */
+        if (job->validator_wait && job->resume_at>now &&
+            job->validator_ticket!=atomic_load(&validation_ticket)) job->resume_at=now;
         if (job->resume_at>now) {
             if (job->resume_at-now<*wait) *wait=job->resume_at-now;
             continue;
@@ -324,6 +353,9 @@ static size_t next_job(struct worker_pool *pool,unsigned worker,uint64_t now,uin
         }
         if (pool->active_normal>=pool->normal_limit) continue;
         if (job->probe) {
+            /* Only one startup check may take precedence over queued traffic. */
+            if (!worker && !job->pool && !job->index && now<pool->root->startup_probe_until)
+                return i;
             if (probe==pool->count && (job->pool*64+job->index)%WORKER_COUNT==worker &&
                 pool->active_normal+pool->active_ai+1<pool->live) probe=i;
             continue;
@@ -355,31 +387,6 @@ void tcp_remove(struct tcp_inputs *inputs,size_t i,bool handed_off) {
 /* 0 waits for more bytes, 1 hands a complete frame to the dispatcher. */
 /* For TCP use the timestamp of the read completing the length-prefixed
  * frame. Time spent waiting for the client to send its tail is not backlog. */
-static ssize_t receive_timestamped(int fd,void *buf,size_t size,int flags,
-                                   struct sockaddr_storage *peer,socklen_t *peer_size,uint64_t *received_us,uint64_t *socket_us) {
-    struct iovec vec={buf,size};
-    union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(struct timespec))]; } control;
-    struct msghdr msg={.msg_iov=&vec,.msg_iovlen=1,.msg_control=control.data,
-                       .msg_controllen=sizeof(control.data),.msg_name=peer,.msg_namelen=peer_size ? *peer_size : 0};
-    ssize_t n=recvmsg(fd,&msg,flags);
-    if (n<=0) return n;
-    if (peer_size) *peer_size=msg.msg_namelen;
-    *received_us=0;
-    struct cmsghdr *c=CMSG_FIRSTHDR(&msg);
-    if (c && c->cmsg_level==SOL_SOCKET && c->cmsg_type==SO_TIMESTAMPNS &&
-        c->cmsg_len>=CMSG_LEN(sizeof(struct timespec))) {
-        struct timespec ts;
-        memcpy(&ts,CMSG_DATA(c),sizeof(ts));
-        uint64_t stamp=(uint64_t)ts.tv_sec*1000000+ts.tv_nsec/1000;
-        uint64_t now=clock_us(CLOCK_REALTIME);
-        if (stamp && now>=stamp) {
-            *received_us=stamp;
-            *socket_us=now-stamp;
-        }
-    }
-    return n;
-}
-
 static int tcp_read_frame(struct tcp_inputs *inputs,struct tcp_input *in) {
     for (;;) {
         uint8_t *p=in->data ? in->data : in->header;
@@ -570,7 +577,7 @@ static void publish_probe(struct configuration *c,struct upstream *server,unsign
     observe_network(server,pool==2);
     bool report=record_probe(&target->health,&server->health);
     if (ok) {
-        if (pool<2 && positive && root->search.down) {
+        if (pool<2 && positive && (root->search.down || root->search.token)) {
             recovery_clear(&root->search);
             root->search.winner=pool ? root->upstream_count+index : index;
             root->search.prefer_until=dns_now_ms()+15000;
@@ -584,6 +591,7 @@ static void publish_probe(struct configuration *c,struct upstream *server,unsign
             struct group_health *entry=&root->group_servers[i];
             if (!entry->default_probe || strcmp(entry->url,server->url)) continue;
             record_health(&entry->status,&server->health);
+            entry->status.report=target->health.report;
             entry->status.dnssec=target->health.dnssec;
             entry->status.dnssec_until=target->health.dnssec_until;
             entry->status.dnssec_retry=target->health.dnssec_retry;
@@ -599,7 +607,7 @@ static void publish_probe(struct configuration *c,struct upstream *server,unsign
 /* Refresh one previously served stale question in place of the ordinary
  * scheduled probe. Never send it to another group or to the default pool. */
 static void probe_group(struct configuration *config,struct host_table *hosts,
-                        struct upstream *server,uint64_t revision,bool named,uint8_t *answer) {
+                        struct upstream *server,uint64_t revision,uint8_t *answer) {
     struct configuration *root=shared_config(config);
     uint8_t question[512];
     size_t size=0,length=0;
@@ -620,7 +628,6 @@ static void probe_group(struct configuration *config,struct host_table *hosts,
     if (!size) size=dns_make_question(question,"example.com",1,0);
     uint64_t deadline=dns_now_ms()+3000;
     int rc=group_server_exchange(config,server,revision,question,size,answer,&length,deadline,NULL,false,false);
-    if (!rc && named && !server->public_only) profile_dnssec_refresh(config,server,true,deadline);
     /* A transport-only outage with no spare can recover on the existing
      * health probe. A generic lookup must never clear a service verdict. */
     if (server->public_only && !rc && !(answer[3]&15) && dns_u16(answer+6)) {
@@ -633,10 +640,10 @@ static void probe_group(struct configuration *config,struct host_table *hosts,
                 bool spare=false;
                 for (unsigned j=0;j<AI_STANDBYS;j++)
                     if (hosts->ai_standby_until[i][j]>time(NULL) &&
-                        !ai_blocked(&circuits[i].reserve[j],dns_now_ms())) spare=true;
-                if (!spare && !ai_unstable(&circuits[i].recent,dns_now_ms())) {
-                    circuits[i].primary=(struct ai_circuit){0};
-                    circuits[i].retry_at=0;
+                         !ai_blocked(&ai_states[i]->circuit.reserve[j],dns_now_ms())) spare=true;
+                if (!spare && !ai_unstable(&ai_states[i]->circuit.recent,dns_now_ms())) {
+                    ai_states[i]->circuit.primary=(struct ai_circuit){0};
+                    ai_states[i]->circuit.retry_at=0;
                 }
             }
         }
@@ -687,26 +694,33 @@ void *worker_run(void *opaque) {
      * the payload waiting for a delayed ACK on a reused connection. */
     uint8_t *frame=worker->frame;
     uint8_t *answer=frame+2;
+    long page=sysconf(_SC_PAGESIZE);
+    uint64_t trim_at=0;
     uint64_t next_idle_check=dns_now_ms()+250,next_spare_check=0,next_recovery=0;
     for (;;) {
         pthread_mutex_lock(&pool->mutex);
         size_t selected=0;
         for (;;) {
             if (worker->retire) {
-                worker->exited=true;
                 pthread_mutex_unlock(&pool->mutex);
-                free(frame);
+                munmap(frame,FRAME_SIZE);
                 return NULL;
             }
             uint64_t now=dns_now_ms(),wait=250;
             /* Broadcasts can indefinitely postpone the normal idle wakeup.
-             * Only the owning worker frees expired sessions. Keep network
-             * maintenance off the busy path and outside the queue lock. */
-            if (now>=next_idle_check) {
+             * Keep session maintenance outside the queue lock. */
+            bool maintain=now>=next_idle_check;
+            bool trim=trim_at && now>=trim_at;
+            if (maintain || trim) {
                 pthread_mutex_unlock(&pool->mutex);
-                maintain_connections(config, false);
-                if (!worker->number) maintain_routes(false);
-                next_idle_check=now+250;
+                if (trim) {
+                    madvise(frame+page,FRAME_SIZE-page,MADV_DONTNEED);
+                    trim_at=0;
+                }
+                if (maintain) {
+                    if (!worker->number) maintain_routes(false);
+                    next_idle_check=now+250;
+                }
                 pthread_mutex_lock(&pool->mutex);
                 continue;
             }
@@ -722,7 +736,7 @@ void *worker_run(void *opaque) {
                     next_recovery=ran ? 0 : now+20;
                     pthread_mutex_lock(&pool->mutex);
                     pool->active_normal--;
-                    pthread_cond_broadcast(&pool->ready);
+                    loop_notify(pool);
                     continue;
                 }
                 if (wait>next_recovery-now) wait=next_recovery-now;
@@ -735,17 +749,12 @@ void *worker_run(void *opaque) {
                 next_spare_check=dns_now_ms()+500;
                 pthread_mutex_lock(&pool->mutex);
                 pool->active_normal--;
-                pthread_cond_broadcast(&pool->ready);
+                loop_notify(pool);
                 continue;
             }
-            struct timespec wake;
-            clock_gettime(CLOCK_MONOTONIC,&wake);
-            wake.tv_nsec+=(long)wait*1000000;
-            if (wake.tv_nsec>=1000000000) { wake.tv_nsec-=1000000000; wake.tv_sec++; }
-            int result=pthread_cond_timedwait(&pool->ready,&pool->mutex,&wake);
+            int result=loop_idle(wait);
             if (result==ETIMEDOUT) {
                 pthread_mutex_unlock(&pool->mutex);
-                maintain_connections(config, true);
                 if (!worker->number) maintain_routes(false);
                 next_idle_check=dns_now_ms()+250;
                 pthread_mutex_lock(&pool->mutex);
@@ -757,6 +766,23 @@ void *worker_run(void *opaque) {
         if (job.priority!=JOB_AI) pool->active_normal++;
         else pool->active_ai++;
         pthread_mutex_unlock(&pool->mutex);
+        if (job.refresh_id) {
+            size_t length=0;
+            config->refresh_id=job.refresh_id;
+            config->watchdog_query=false;
+            config->validator_wait_ms=0;
+            config->validator_deferred=false;
+            resolve(config,pool->hosts,job.query,job.size,answer,DNS_MAX_PACKET,&length,
+                    dns_now_ms(),0,NULL,false,NULL);
+            config->refresh_id=0;
+            pthread_mutex_lock(&cache_lock);
+            cache_refresh_done(&root->cache,job.query,job.size,job.refresh_id,cache_now(),config->refresh_saved);
+            pthread_mutex_unlock(&cache_lock);
+            free(job.query);
+            if (page>0 && page<FRAME_SIZE) trim_at=dns_now_ms()+1000;
+            release_slot(pool,&job,config,NULL,0);
+            continue;
+        }
         if (job.probe) {
             if (recovery_probe_busy(root,&job)) {
                 release_slot(pool,&job,config,NULL,0);
@@ -764,14 +790,12 @@ void *worker_run(void *opaque) {
             }
             if (job.group_revision) {
                 struct upstream group;
-                bool named=false;
                 pthread_mutex_lock(&health_lock);
                 bool ready=root->group_revision==job.group_revision && job.index<root->group_server_count &&
                            !upstream_init(&group,root->group_servers[job.index].url);
                 if (ready) {
                     group.public_only=root->group_servers[job.index].public_only;
-                    named=root->group_servers[job.index].named;
-                    group.short_idle=group.public_only || named;
+                    group.short_idle=true;
                 }
                 pthread_mutex_unlock(&health_lock);
                 if (!ready) {
@@ -779,46 +803,50 @@ void *worker_run(void *opaque) {
                     continue;
                 }
                 network_set_probe_start(worker->number,dns_now_ms());
-                struct upstream *server=&group;
-                if (group.short_idle && !group.public_only) {
-                    struct upstream *reuse=take_route(group.url,false);
-                    if (reuse) server=reuse;
-                }
-                probe_group(config,pool->hosts,server,job.group_revision,named,answer);
-                if (server!=&group) return_route(server);
-                else if (server->short_idle && (server->tls || server->quic)) {
+                struct upstream *idle=group.public_only ? NULL : take_session(&group,false);
+                probe_group(config,pool->hosts,&group,job.group_revision,answer);
+                if (!group.public_only) park_session(&group,idle,false);
+                else if (group.tls || group.quic) {
                     struct upstream *warm=malloc(sizeof(*warm));
                     if (warm) {
-                        *warm=*server;
-                        warm->short_idle=!server->public_only || ai_short_idle(server);
+                        *warm=group;
+                        upstream_retain_url(warm);
+                        group.tls=NULL; group.quic=NULL; group.fd=-1;
+                        warm->short_idle=ai_short_idle(warm);
                         return_route(warm);
-                    } else upstream_free(server);
-                } else upstream_free(server);
+                    }
+                }
+                upstream_free(&group);
             } else {
                 struct upstream *server=job.pool==0 ? &config->upstreams[job.index] :
                                         job.pool==1 ? &config->fallbacks[job.index] : &config->gateways[job.index];
                 network_set_probe_start(worker->number,dns_now_ms());
                 uint8_t question[512]; size_t size=dns_make_question(question,"example.com",1,0),length=0;
                 struct bootstrap_servers boot={config->bootstrap_addresses,config->bootstrap_count};
-                bool warm=job.pool==1 && shared_dot(config,server);
-                if (warm) take_reserve_dot(server);
+                bool reserve=shared_dot(config,server);
+                struct upstream *idle=take_session(server,reserve);
                 uint64_t deadline=dns_now_ms()+3000;
-                int rc=upstream_exchange(server,&boot,*config->cafile ? config->cafile : NULL,
+                int rc=upstream_exchange(server,&boot,*config->settings->cafile ? config->settings->cafile : NULL,
                                   question,size,answer,&length,deadline);
-                if (!rc && job.pool<2) profile_dnssec_refresh(config,server,false,deadline);
                 publish_probe(config,server,job.pool,job.index,rc==0,
                               !rc && length>=12 && !(answer[3]&15) && dns_u16(answer+6));
-                if (warm) park_reserve_dot(server);
+                park_session(server,idle,reserve);
             }
             network_set_probe_start(worker->number,0);
+            if (page>0 && page<FRAME_SIZE) trim_at=dns_now_ms()+1000;
             release_slot(pool,&job,config,NULL,0);
             continue;
         }
         size_t response_size=0;
         if (!job.started) job.started=dns_now_ms();
         bool logging=atomic_load(&root->telemetry->logging);
+        config->watchdog_query=job.watchdog;
+        config->validator_deferred=false;
+        config->validator_wait_ms=job.validator_wait_ms;
         int result=resolve(config,pool->hosts,job.query,job.size,answer,DNS_MAX_PACKET,&response_size,
                            job.started,job.queue_ms,&job.resume_at,logging,&job.waiting);
+        job.validator_wait=config->validator_deferred;
+        if (job.validator_wait) job.validator_ticket=config->validator_ticket;
         if (result==GROUP_DEFERRED && job.resume_at && enqueue(pool,job)) {
             job.owner=NULL; /* still owned by the queued job */
             release_slot(pool,&job,config,NULL,0);
@@ -829,6 +857,10 @@ void *worker_run(void *opaque) {
             (job.waiting && job.deferred_ms && !strcmp(config->last_path,"cache")));
         if (job.waiting) {
             pthread_mutex_lock(&cache_lock);
+            if (waited_for_reply) {
+                config->coalesced=true;
+                config->coalesce_group=flight_group_size(job.waiting);
+            }
             flight_release(job.waiting);
             job.waiting=NULL;
             pthread_mutex_unlock(&cache_lock);
@@ -867,27 +899,48 @@ void *worker_run(void *opaque) {
             if (event && config->ordinary_wait) json_string(event,"normal_note","recovery_timeout");
             if (event && config->stale_status) json_string(event,"stale_status",config->stale_status);
             pthread_mutex_lock(&telemetry_lock);
-            telemetry_record(root->telemetry,event);
+            if (job.watchdog) telemetry_watchdog(root->telemetry,event,answer);
+            else telemetry_record(root->telemetry,event);
             if (event) json_object_put(event);
             pthread_mutex_unlock(&telemetry_lock);
         } else {
             struct dns_question q;
             if (!dns_question(job.query,job.size,&q)) {
                 pthread_mutex_lock(&telemetry_lock);
-                telemetry_count_reply(root->telemetry,&q,config->last_path,job.query,answer,response_size,elapsed,
+                if (job.watchdog) telemetry_watchdog(root->telemetry,NULL,answer);
+                else telemetry_count_reply(root->telemetry,&q,config->last_path,job.query,answer,response_size,elapsed,
                                       config->ai_request,config->ai_note ? config->ai_note : config->ai_attempted ? "attempted" : NULL,
-                                      waited_for_reply,job.deferred_ms || !strcmp(config->last_origin,"stale"));
+                                      waited_for_reply,job.deferred_ms || !strcmp(config->last_origin,"stale"),config->validation_refused,
+                                      config->coalesced,config->coalesce_group);
                 pthread_mutex_unlock(&telemetry_lock);
             }
         }
+        /* Reuse large pages during bursts. The first page stays hot. */
+        if (page>0 && page<FRAME_SIZE && response_size+2>(size_t)page)
+            trim_at=dns_now_ms()+1000;
         if (job.tcp) {
             dns_put16(frame,(uint16_t)response_size);
-            int failed=socket_io(job.fd,frame,response_size+2,true);
+            uint64_t send_deadline=dns_now_ms()+2000;
+            if (job.tcp_deadline && job.tcp_deadline<send_deadline) send_deadline=job.tcp_deadline;
+            int failed=-1;
+            const uint8_t *out=frame;
+            size_t left=response_size+2;
+            while (left) {
+                ssize_t n=send(job.fd,out,left,MSG_NOSIGNAL|MSG_DONTWAIT);
+                if (n>0) { out+=n; left-=(size_t)n; continue; }
+                if (n<0 && errno==EINTR) continue;
+                if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {
+                    if (dns_wait(job.fd,POLLOUT,send_deadline)) break;
+                    continue;
+                }
+                break;
+            }
+            failed=left!=0;
             struct tcp_peer peer={job.fd,job.tcp_queries+1,job.tcp_deadline};
             if (failed || stopping || peer.queries>=16 || dns_now_ms()>=peer.deadline ||
                 send(pool->reuse[1],&peer,sizeof(peer),MSG_NOSIGNAL)!=sizeof(peer)) close(job.fd);
         } else answer_udp(job.fd,&job.peer,job.peer_size,job.query,job.size,answer,response_size);
         free(job.query);
     }
-    free(frame); return NULL;
+    munmap(frame,FRAME_SIZE); return NULL;
 }

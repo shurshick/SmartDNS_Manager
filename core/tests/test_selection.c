@@ -134,17 +134,23 @@ static void test_reserve_order(void) {
     struct configuration c={.upstreams=main,.upstream_count=2,.fallbacks=reserve,.fallback_count=2};
     main[0].protocol=DNS_DOH3;
     main[1].protocol=DNS_DOT;
-    main[0].health=(struct upstream_health){.failed=true,.timed_out=true,.last_failure=90};
-    reserve[1].health.last_success=80;
-    assert(!recent_reserve(&c,100)); /* Another primary remains untested. */
+    main[0].health=(struct upstream_health){.failed=true,.timed_out=true,.last_failure=107,.observed_ms=90000}; /* Wall clock moved back 7 s. */
+    reserve[1].health.last_success=1; /* Wall time also may jump forward. */
+    reserve[1].health.observed_ms=80000;
+    assert(!recent_reserve(&c,100000)); /* Another primary remains untested. */
     main[1].health=main[0].health;
-    assert(recent_reserve(&c,100)==2);
-    assert(!recent_reserve(&c,106)); /* Retry the primaries. */
+    assert(recent_reserve(&c,100000)==2);
+    assert(recent_reserve(&c,105000)==2);
+    assert(!recent_reserve(&c,105001)); /* Retry the primaries. */
+    reserve[1].health.observed_ms=39999;
+    assert(!recent_reserve(&c,100000)); /* Stale success. */
+    reserve[1].health.observed_ms=40000;
+    assert(recent_reserve(&c,100000)==2);
     reserve[1].health.failed=true;
-    assert(!recent_reserve(&c,100));
+    assert(!recent_reserve(&c,100000));
     reserve[1].health.failed=false;
     main[1].health.failed=false;
-    assert(!recent_reserve(&c,100)); /* Primary recovered. */
+    assert(!recent_reserve(&c,100000)); /* Primary recovered. */
 }
 
 int main(void) {

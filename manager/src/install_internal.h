@@ -77,6 +77,7 @@ int upgrade_installation(struct installation *i, const char *journal);
 
 /* install_recovery.c */
 int route_dns(struct installation *i, bool install);
+int flush_router_dns_cache(struct installation *i);
 unsigned recovery_probe(const char *address);
 int plain_probe(const char *address);
 bool resolver_answers(const char *endpoint);

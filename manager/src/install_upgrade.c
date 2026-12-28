@@ -12,9 +12,9 @@ static int upgrade_copy(const char *from, const char *to, bool executable) {
   char *data = m_read(from, 24 << 20, &size);
   if (!data)
     return -1;
-  int r = m_write(to, data, size);
+  int r = m_write_file(to, data, size, executable);
   free(data);
-  return r || (executable && chmod(to, 0755)) ? -1 : 0;
+  return r;
 }
 static int upgrade_finish(struct installation *i, const char *journal) {
   /* Removing the journal marks commit, or completion of rollback. */
@@ -106,7 +106,8 @@ int upgrade_installation(struct installation *i, const char *journal) {
     failed = copy_file(i, package_files[n], files[n]);
   m_add(i->owner, "files", hashes);
   m_text(i->owner, "version", SMARTDNS_VERSION);
-  if (!failed && !upgrade_start(i) && !m_verify(&i->m, NULL) &&
+  if (!failed && !upgrade_start(i) && !flush_router_dns_cache(i) &&
+      !m_verify(&i->m, NULL) &&
       (!verify_system || !m_verify(&i->m, system)) &&
       !m_json_save(i->owner_path, i->owner) && !upgrade_finish(i, journal)) {
     puts("SmartDNS Manager обновлён до " SMARTDNS_VERSION ". Настройки и правила сохранены.");

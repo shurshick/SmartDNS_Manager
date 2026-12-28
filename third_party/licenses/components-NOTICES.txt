@@ -128,3 +128,5 @@ PCG in ngtcp2 (MIT option, see ngtcp2-MIT.txt)
  * For additional information about the PCG random number generation scheme,
  * visit http://www.pcg-random.org/.
  */
+
+Unbound 1.26.3, NLnet Labs. See Unbound-BSD.txt. Modified libunbound transport, foreground worker setup, region allocation, bad key caching and validation result handling.

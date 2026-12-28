@@ -22,7 +22,47 @@ static size_t question(uint8_t *packet, const char *name, uint16_t type) {
     packet[pos++] = 0; dns_put16(packet+pos, type); dns_put16(packet+pos+2, 1);
     return pos+4;
 }
+static void shared_questions(void) {
+    uint8_t a[512],b[512],reply[512];
+    size_t n=question(a,"Name.test",1);
+    question(b,"nAME.test",1);
+    dns_put16(b,456);
+    bool lead;
+    struct dns_flight *f=flight_join(1,1,a,n,NULL,0,&lead);
+    assert(f && lead);
+    b[3]^=16;
+    assert(!flight_join(1,1,b,n,NULL,0,NULL));
+    b[3]^=16;
+    dns_put16(b+n-4,28);
+    assert(!flight_join(1,1,b,n,NULL,0,NULL));
+    dns_put16(b+n-4,1);
+    assert(flight_join(1,1,b,n,NULL,0,NULL)==f);
+    assert(flight_join(1,1,b,n,NULL,0,NULL)==f);
+    assert(flight_group_size(f)==3);
+    flight_release(f);
+    assert(flight_group_size(f)==3);
+    a[2]|=128;
+    flight_finish(f,a,n,"group","","");
+    assert(flight_group_size(f)==3);
+    assert(flight_copy(f,b,n,reply) && dns_u16(reply)==456 && !memcmp(reply+12,b+12,n-12));
+    f->reply[12]=0xc0;
+    assert(!flight_copy(f,b,n,reply));
+    flight_release(f);
+    a[2]&=127;
+    dns_put16(a+10,1);
+    dns_put16(b+10,1);
+    const uint8_t opt[]={0,0,41,4,208,0,0,0,0,0,4,0,12,0,0};
+    memcpy(a+n,opt,sizeof(opt));
+    memcpy(b+n,opt,sizeof(opt));
+    n+=sizeof(opt);
+    f=flight_join(1,1,a,n,NULL,0,&lead);
+    assert(f && lead && !flight_join(1,1,b,n,NULL,0,NULL));
+    assert(flight_group_size(f)==1);
+    flight_finish(f,NULL,0,"group","","");
+}
+
 int main(void) {
+    shared_questions();
     char path[] = "/tmp/smartdns-c11-test-XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0);
@@ -190,13 +230,131 @@ int main(void) {
     dns_put16(answer+pos+10, 4); memset(answer+pos+12, 1, 4);
     assert(cache_store(&cache, query, query_size, answer, pos+16, 100, 86400) == 1);
     {
+        uint8_t mixed[512],reply[512];
+        size_t got=0;
+        memcpy(mixed,query,query_size);
+        mixed[13]='C'; mixed[19]='T'; mixed[1]^=1;
+        assert(cache_get(&cache,mixed,query_size,reply,&got,105));
+        assert(!memcmp(reply+12,mixed+12,query_size-12) && reply[1]==mixed[1]);
+        assert(dns_u32(reply+pos+6)==55);
+        mixed[3]^=16;
+        assert(!cache_get(&cache,mixed,query_size,reply,&got,105));
+        mixed[3]^=16;
+        assert(!cache_get(&cache,mixed,query_size,reply,&got,160));
+        /* Only the UDP payload size of an empty EDNS(0) may differ. */
+        struct dns_cache optcache;
+        assert(!cache_init(&optcache,8));
+        const uint8_t opt[]={0,0,41,4,208,0,0,0,0,0,0};
+        size_t n=query_size+sizeof(opt);
+        mixed[11]=1;
+        memcpy(mixed+query_size,opt,sizeof(opt));
+        assert(cache_store(&optcache,mixed,n,answer,pos+16,100,10)==1);
+        cache_allow_refresh(&optcache,mixed,n,false);
+        dns_put16(mixed+query_size+3,4096);
+        mixed[13]='c';
+        struct dns_question q;
+        assert(!dns_question(mixed,n,&q));
+        assert(cache_lookup(&optcache,&q,mixed,n,reply,&got,103,NULL,NULL));
+        assert(reply[13]=='c' && reply[1]==mixed[1]);
+        mixed[n-4]=128;
+        assert(!cache_get(&optcache,mixed,n,reply,&got,104));
+        mixed[n-4]=0;
+        mixed[3]|=16;
+        assert(!cache_get(&optcache,mixed,n,reply,&got,104));
+        mixed[3]=0;
+        uint8_t *work=NULL;
+        size_t len=0;
+        assert(!cache_take_refresh(&optcache,108,&work,&len));
+        assert(cache_lookup(&optcache,&q,mixed,n,reply,&got,108,NULL,NULL));
+        uint64_t id=cache_take_refresh(&optcache,108,&work,&len);
+        assert(id && len==n && optcache.prefetch==1);
+        assert(cache_lookup(&optcache,&q,mixed,n,reply,&got,111,NULL,NULL));
+        assert(!dns_u32(reply+pos+6) && optcache.stale==1);
+        assert(!cache_take_refresh(&optcache,111,&work,&len));
+        cache_refresh_done(&optcache,work,len,id,111,false);
+        free(work);
+        assert(cache_lookup(&optcache,&q,mixed,n,reply,&got,116,NULL,NULL));
+        id=cache_take_refresh(&optcache,116,&work,&len);
+        assert(id && optcache.refreshes==2 && cache_refresh_current(&optcache,mixed,n,id));
+        assert(!cache_lookup(&optcache,&q,mixed,n,reply,&got,130,NULL,NULL));
+        cache_clear(&optcache);
+        assert(!cache_refresh_current(&optcache,mixed,n,id));
+        cache_refresh_done(&optcache,work,len,id,131,false);
+        free(work);
+        cache_free(&optcache);
+        /* Keenetic DoT: exact subnet, optional keepalive, padding to 128.
+         * A proxy may not contact us again until the first TTL expires. */
+        assert(!cache_init(&optcache,8));
+        memcpy(mixed,query,query_size);
+        mixed[11]=1;
+        memcpy(mixed+query_size,opt,sizeof(opt));
+        const uint8_t subnet[]={0,8,0,7,0,1,24,0,192,0,2,0,11,0,0,0,12};
+        memcpy(mixed+n,subnet,sizeof(subnet));
+        dns_put16(mixed+n-2,128-n);
+        dns_put16(mixed+n+17,128-n-19);
+        memset(mixed+n+19,0,128-n-19);
+        assert(cache_store(&optcache,mixed,128,answer,pos+16,100,10)==1);
+        cache_allow_refresh(&optcache,mixed,128,false);
+        assert(optcache.with_ecs==1 && optcache.with_padding==1);
+        assert(!cache_take_refresh(&optcache,108,&work,&len));
+        mixed[n+10]++;
+        assert(!cache_lookup(&optcache,&q,mixed,128,reply,&got,111,NULL,NULL));
+        mixed[n+10]--;
+        assert(cache_lookup(&optcache,&q,mixed,128,reply,&got,111,NULL,NULL));
+        assert(!dns_u32(reply+pos+6));
+        id=cache_take_refresh(&optcache,111,&work,&len);
+        assert(id && len==128 && !memcmp(work,mixed,len) && optcache.skip_cold==1);
+        assert(cache_refresh_demand(&optcache,mixed,128,id));
+        mixed[n+10]++;
+        assert(!cache_refresh_current(&optcache,mixed,128,id));
+        mixed[n+10]--;
+        assert(cache_store(&optcache,mixed,128,answer,pos+16,111,10)==1);
+        cache_allow_refresh(&optcache,mixed,128,true);
+        cache_refresh_done(&optcache,work,len,id,111,true);
+        free(work);
+        assert(!cache_take_refresh(&optcache,118,&work,&len));
+        id=cache_take_refresh(&optcache,119,&work,&len);
+        assert(id && optcache.prefetch==1 && optcache.recurrent==1);
+        assert(!cache_refresh_demand(&optcache,mixed,128,id));
+        assert(cache_store(&optcache,mixed,128,answer,pos+16,119,10)==1);
+        cache_allow_refresh(&optcache,mixed,128,false);
+        cache_refresh_done(&optcache,work,len,id,119,true);
+        free(work);
+        assert(!cache_take_refresh(&optcache,128,&work,&len));
+        /* Reject cookies, unknown options, invalid scope, trailing subnet bits,
+         * duplicate ECS, malformed lengths, DO, AD and CD. */
+        const unsigned offsets[]={1,1,7,6,12,3,18};
+        const uint8_t values[]={10,99,1,22,8,100,255};
+        for (size_t j=0;j<sizeof(values);j++) {
+            size_t k=n+offsets[j];
+            uint8_t saved=mixed[k];
+            mixed[k]=values[j];
+            assert(cache_store(&optcache,mixed,128,answer,pos+16,130,10)==1);
+            cache_allow_refresh(&optcache,mixed,128,false);
+            assert(optcache.skip_edns==j+1);
+            mixed[k]=saved;
+        }
+        mixed[n-4]=128;
+        assert(cache_store(&optcache,mixed,128,answer,pos+16,130,10)==1);
+        cache_allow_refresh(&optcache,mixed,128,false);
+        assert(optcache.skip_edns==8);
+        mixed[n-4]=0;
+        mixed[3]=16; cache_allow_refresh(&optcache,mixed,128,false);
+        mixed[3]=32; cache_allow_refresh(&optcache,mixed,128,false);
+        assert(optcache.skip_flags==2);
+        mixed[3]=0;
+        assert(cache_store(&optcache,mixed,128,answer,pos+16,130,4)==1);
+        cache_allow_refresh(&optcache,mixed,128,false);
+        assert(optcache.skip_ttl==1);
+        cache_free(&optcache);
         /* A full answer table cannot prevent failure coalescing, and
          * marker churn must not evict a valid answer or inflate its count. */
         struct dns_cache tiny;
         assert(!cache_init(&tiny,1));
         assert(cache_store(&tiny,query,query_size,answer,pos+16,100,86400)==1);
         uint8_t ptr[512],fail[512];
-        size_t len=question(ptr,"10.2.0.192.in-addr.arpa",12),out=0;
+        size_t out=0;
+        len=question(ptr,"10.2.0.192.in-addr.arpa",12);
         struct dns_question reverse;
         for (int i=0;i<32;i++) {
             ptr[13]='1'+i/10;

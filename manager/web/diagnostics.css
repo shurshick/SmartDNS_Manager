@@ -105,6 +105,7 @@ aside{overflow:hidden}aside>.brand,aside>.nav-label,aside>.side-note{flex-shrink
   .diagnostic-domains{grid-column:1/-1}
 }
 .diagnostic-stats-grid>.panel{min-width:0;margin:0}
+.diagnostic-stats-grid>.cache-report{grid-column:1/-1}
 .diagnostic-stats-grid .distribution-row{margin:10px 0}
 .diagnostic-stats-grid .distribution-row>div{margin-bottom:4px}
 .diagnostic-stats-grid .table-wrap{max-height:245px;overflow:auto}
@@ -112,6 +113,12 @@ aside{overflow:hidden}aside>.brand,aside>.nav-label,aside>.side-note{flex-shrink
 .diagnostic-stats-grid td,.diagnostic-stats-grid th{padding:7px 8px}
 .diagnostic-stats-grid td:first-child{overflow-wrap:anywhere}
 .diagnostic-stats-grid thead{position:sticky;top:0;background:var(--panel)}
+.dnssec-detail{overflow-wrap:anywhere}
+.dnssec-detail summary{cursor:pointer;padding:7px 0}
+.dnssec-detail details details{padding-left:12px;border-left:2px solid var(--border)}
+.dnssec-detail li{margin:8px 0}
+.dnssec-detail table{font-variant-numeric:tabular-nums}
+.dnssec-detail td:not(:first-child){text-align:right}
 .tls-history,.diagnostic-network{grid-column:1/-1}
 .tls-history>div{margin-top:12px}
 .tls-history,.tls-detail,.upstream-list .error-text,.upstream-list output{overflow-wrap:anywhere;white-space:normal;min-width:0}

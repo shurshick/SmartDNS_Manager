@@ -49,6 +49,51 @@ int route_dns(struct installation *i, bool install) {
   }
   return wrt_route(i,install);
 }
+
+static int read_opkg_override(struct installation *i, bool *enabled) {
+  struct buffer cfg = {0};
+  if (ndm(i, "show running-config", &cfg) || !cfg.data || !*cfg.data) {
+    free(cfg.data);
+    return m_error(&i->m, "Не удалось прочитать состояние opkg dns-override");
+  }
+  *enabled = false;
+  char *save = NULL;
+  for (char *line = strtok_r(cfg.data, "\r\n", &save); line;
+       line = strtok_r(NULL, "\r\n", &save)) {
+    line += strspn(line, " \t");
+    size_t len = strlen(line);
+    while (len && isspace((unsigned char)line[len - 1]))
+      line[--len] = 0;
+    if (!strcmp(line, "opkg dns-override")) {
+      *enabled = true;
+      break;
+    }
+  }
+  free(cfg.data);
+  return 0;
+}
+
+int flush_router_dns_cache(struct installation *i) {
+  if (!i->keenetic)
+    return run_command(i, "/etc/init.d/dnsmasq", "restart", NULL, NULL, NULL);
+
+  bool original = false, current = false;
+  if (read_opkg_override(i, &original))
+    return -1;
+  /* Restarting dns-proxy requires the opkg component used by Entware.
+     Restore the running setting without saving it to flash. */
+  const char *on = "opkg dns-override", *off = "no opkg dns-override";
+  const char *restore = original ? on : off;
+  int first = ndm(i, original ? off : on, NULL);
+  int second = ndm(i, restore, NULL);
+  if (first || second || read_opkg_override(i, &current) || current != original) {
+    if (ndm(i, restore, NULL))
+      return m_error(&i->m, "Не удалось восстановить исходное состояние opkg dns-override");
+    return m_error(&i->m, "Не удалось подтвердить перезапуск dns-proxy");
+  }
+  return 0;
+}
+
 static unsigned probe_domain(const char *address, const char *domain) {
   uint8_t *wire = malloc(DNS_MAX_PACKET);
   if (!wire)

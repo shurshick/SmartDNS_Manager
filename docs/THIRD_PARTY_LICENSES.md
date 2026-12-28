@@ -1,6 +1,8 @@
 # Сторонние компоненты SmartDNS Manager
 
-Собственный код DNS, менеджера и сервера панели — MIT. В готовом пакете один C11-файл, без Go runtime. Тестовые зависимости перечислены отдельно ниже.
+Начиная с [v0.12.0](https://github.com/shurshick/SmartDNS_Manager/releases/tag/v0.12.0) условия для новых материалов SmartDNS Manager приведены в [SDM-PL-1.0](../LICENSE). Для ранее опубликованного под MIT кода сохраняются условия MIT. Полный текст MIT и прежнее уведомление об авторстве находятся в `third_party/licenses/SmartDNS-Manager-MIT.txt` в исходниках и `licenses/SmartDNS-Manager-MIT.txt` в платформенных пакетах. В готовом пакете один исполняемый файл. Тестовые зависимости перечислены отдельно ниже.
+
+При распространении производной версии по SDM-PL-1.0 добавьте в этот файл раздел «Заимствования из SmartDNS Manager». Для каждой записи укажите источник (путь, ссылку или другое точное описание), известную версию или ревизию, место использования в вашей версии и суть изменений. Это касается и переработанных тестов и документации. См. [раздел 4 лицензии](../LICENSE).
 
 | Компонент | Версия | Лицензия и источник |
 |---|---|---|
@@ -12,6 +14,8 @@
 | nghttp3 | 1.19.0 | MIT, https://github.com/ngtcp2/nghttp3/tree/v1.19.0 |
 | puff | 2.3 из zlib 1.3.2 | Zlib, https://github.com/madler/zlib/tree/v1.3.2/contrib/puff |
 | json-c | 0.19 + f291fa8 | MIT, https://github.com/json-c/json-c/pull/936 |
+| libunbound | 1.26.3 | [BSD-3-Clause](../third_party/licenses/Unbound-BSD.txt), https://nlnetlabs.nl/downloads/unbound/unbound-1.26.3.tar.gz, [локальный патч](../third_party/patches/unbound-sdm.inc) |
+| libucontext | 1.3.2 | [ISC](../third_party/licenses/libucontext-ISC.txt), [исходники](https://github.com/kaniini/libucontext/tree/libucontext-1.3.2), [локальные изменения](../third_party/libucontext/README.md) |
 | musl | из Zig 0.12.1 | MIT, https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT |
 | Компоненты Zig | 0.12.1 | MIT, https://github.com/ziglang/zig/tree/0.12.1 |
 | Mozilla CA bundle | 2026-12-03 | MPL-2.0, https://curl.se/docs/caextract.html |
@@ -19,7 +23,7 @@
 | ImMALWARE / dns.malw.link | совместимость с источником HOSTS | [Сохранённое уведомление MIT](../third_party/licenses/ImMALWARE-MIT.txt) |
 | Оформление веб-интерфейса | ранее использованные элементы | MIT, сохранённое уведомление keenetic-doq-web-MIT.txt |
 
-OpenSSL, ngtcp2, nghttp2, nghttp3, json-c и musl статически включены в исполняемый файл. Код примера ngtcp2 сохраняет отдельное MIT-уведомление. Исправление json-c f291fa81c6f21d925ea771a8cca597f5886309cc применено из официального проекта; его файл и исходные архивы проверяются по закреплённым SHA-256.
+OpenSSL, ngtcp2, nghttp2, nghttp3, json-c, libunbound, libucontext и musl статически включены в исполняемый файл. Код примера ngtcp2 сохраняет отдельное MIT-уведомление. Исправление json-c f291fa81c6f21d925ea771a8cca597f5886309cc применено из официального проекта; его файл и исходные архивы проверяются по закреплённым SHA-256.
 
 Тексты лицензий доступны в [LICENSE](../LICENSE) и [third_party/licenses](../third_party/licenses) в исходниках, а также в `LICENSE` и `licenses/` готового пакета. Исходный PEM находится в `core/certs/roots.pem` в репозитории и `certificates/roots.pem` в пакете. Его копия встроена как резерв. Можно использовать внешнюю копию через SSL_CERT_FILE. Сначала используются доступные системные сертификаты. Сертификаты проверяются, отключение TLS-проверки не предусмотрено.
 
@@ -46,3 +50,7 @@ OpenSSL, ngtcp2, nghttp2, nghttp3, json-c и musl статически вклю�
 ### Установка
 
 Компилятор Zig и исходники приложения на роутер не устанавливаются. Исходные сертификаты и лицензионные уведомления устанавливаются в каталог данных менеджера. Исторические Go-исходники и относящиеся к ним уведомления сохранены отдельно локально.
+
+## Onest
+
+Onest variable (Latin, Cyrillic), @fontsource-variable/onest 6.0.1, SIL Open Font License 1.1. See licenses/Onest-OFL.txt.

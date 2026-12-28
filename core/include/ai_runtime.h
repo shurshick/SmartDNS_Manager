@@ -39,8 +39,9 @@ void ai_outcome(struct ai_circuit *,bool,uint64_t);
 struct dns_flight {
     struct dns_flight *next;
     uint64_t generation;
-    unsigned profile, refs;
+    unsigned profile, refs, peak_refs;
     atomic_bool done;
+    bool validation_refused;
     uint64_t completed_ms;
     size_t size, length, ptr_key_size;
     uint8_t *reply;
@@ -48,9 +49,11 @@ struct dns_flight {
     char *upstream;
     uint8_t query[];
 };
+bool flight_copy(const struct dns_flight *,const uint8_t *,size_t,uint8_t *);
 bool flight_exact(const struct dns_flight *,const uint8_t *,size_t);
 /* A null owner joins an existing question only. */
 struct dns_flight *flight_join(unsigned,uint64_t,const uint8_t *,size_t,const uint8_t *,size_t,bool *);
+unsigned flight_group_size(const struct dns_flight *);
 void flight_finish(struct dns_flight *,const uint8_t *,size_t,const char *,const char *,const char *);
 void flight_release(struct dns_flight *);
 #endif

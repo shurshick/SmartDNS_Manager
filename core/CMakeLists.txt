@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-set(SMARTDNS_VERSION "0.10.4")
+set(SMARTDNS_VERSION "0.12.0")
 string(REGEX MATCH "^([0-9]+[.][0-9]+[.][0-9]+)(-test[.][1-9][0-9]*)?$" valid_version "${SMARTDNS_VERSION}")
 if(NOT valid_version)
     message(FATAL_ERROR "Invalid SmartDNS version: ${SMARTDNS_VERSION}")
@@ -41,16 +41,40 @@ add_library(smartdns_transport src/transport.c src/selection.c src/quic.c src/ht
 target_link_libraries(smartdns_transport PUBLIC smartdns_wire PkgConfig::QUIC PkgConfig::HTTP2 PkgConfig::HTTP3 OpenSSL::SSL OpenSSL::Crypto)
 add_library(smartdns_puff STATIC ../third_party/puff/puff.c)
 target_include_directories(smartdns_puff INTERFACE ../third_party/puff)
-add_executable(smartdns-core src/config.c
+set(CMAKE_ASM_COMPILER "${CMAKE_C_COMPILER}")
+enable_language(ASM)
+execute_process(COMMAND ${CMAKE_C_COMPILER} -dumpmachine OUTPUT_VARIABLE cpu)
+string(REGEX REPLACE "-.*" "" cpu "${cpu}")
+if(cpu MATCHES "^mips")
+    set(cpu mips)
+elseif(cpu MATCHES "^arm")
+    set(cpu arm)
+endif()
+set(uc ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libucontext)
+file(GLOB context_sources ${uc}/arch/${cpu}/*.S ${uc}/arch/${cpu}/*.c)
+add_library(sdm_context STATIC ${context_sources})
+target_include_directories(sdm_context SYSTEM PUBLIC ${uc}/include ${uc}/arch/${cpu}/include)
+target_include_directories(sdm_context PRIVATE ${uc}/arch/common ${uc}/arch/${cpu})
+set_target_properties(sdm_context PROPERTIES C_EXTENSIONS ON COMPILE_OPTIONS "-w")
+add_executable(smartdns-core src/loop.c src/config.c
     src/routing.c
     src/health.c
     src/upstream.c
+    src/dnssec.c
     src/recovery.c
     src/connections.c
     src/resolver.c
     src/control.c
     src/workers.c
-    src/main.c src/delegation.c)
+    src/main.c src/validate.c)
+target_link_libraries(smartdns-core PRIVATE sdm_context)
+option(SDM_THIN_LTO "Use ThinLTO for the release executable" OFF)
+if(SDM_THIN_LTO)
+    target_compile_options(smartdns-core PRIVATE -flto=thin)
+    target_link_options(smartdns-core PRIVATE -flto=thin)
+endif()
+find_library(SDM_VALIDATOR sdm_unbound REQUIRED)
+target_link_libraries(smartdns-core PRIVATE ${SDM_VALIDATOR} OpenSSL::SSL OpenSSL::Crypto m)
 target_link_libraries(smartdns-core PRIVATE smartdns_transport smartdns_telemetry)
 find_package(Threads REQUIRED)
 file(GLOB MANAGER_ASSET_INPUTS CONFIGURE_DEPENDS ../manager/web/*)
@@ -93,7 +117,7 @@ target_include_directories(test_dns_restore PRIVATE ../manager/include)
 target_compile_options(test_dns_restore PRIVATE -UNDEBUG)
 target_link_libraries(test_dns_restore PRIVATE smartdns_transport smartdns_telemetry)
 add_test(NAME dns_restore COMMAND test_dns_restore)
-add_executable(test_install_flow tests/test_install_flow.c ../manager/src/util.c ../manager/src/dns_restore.c)
+add_executable(test_install_flow tests/test_install_flow.c tests/install_io.c ../manager/src/dns_restore.c)
 target_include_directories(test_install_flow PRIVATE ../manager/include)
 target_compile_options(test_install_flow PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
 target_link_options(test_install_flow PRIVATE -Wl,--gc-sections)
@@ -117,6 +141,14 @@ endforeach()
 target_sources(test_source_cache PRIVATE ../manager/src/rules.c)
 target_sources(test_hosts_selection PRIVATE ../manager/src/rules.c ../manager/src/net.c
     ../manager/src/ai_dns.c ../manager/src/ai_catalog.c)
+add_executable(test_dns_wait tests/test_dns_wait.c)
+target_compile_options(test_dns_wait PRIVATE -UNDEBUG)
+target_link_libraries(test_dns_wait PRIVATE smartdns_transport Threads::Threads)
+add_test(NAME dns_wait COMMAND test_dns_wait)
+add_executable(test_context_layout tests/test_context_layout.c)
+target_compile_options(test_context_layout PRIVATE -UNDEBUG)
+target_link_libraries(test_context_layout PRIVATE sdm_context Threads::Threads)
+add_test(NAME context_layout COMMAND test_context_layout)
 add_executable(test_selection tests/test_selection.c src/health.c)
 target_include_directories(test_selection PRIVATE ../manager/include)
 target_compile_options(test_selection PRIVATE -ffunction-sections -fdata-sections)
@@ -127,7 +159,7 @@ add_test(NAME selection COMMAND test_selection)
 
 
 add_library(quic_random_fixture OBJECT src/quic.c src/http3.c)
-target_compile_definitions(quic_random_fixture PRIVATE RAND_bytes=fixture_rand_bytes)
+target_compile_definitions(quic_random_fixture PRIVATE SDM_QUIC_FIXTURE RAND_bytes=fixture_rand_bytes)
 target_link_libraries(quic_random_fixture PRIVATE smartdns_transport)
 add_executable(test_quic_random tests/test_quic_random.c $<TARGET_OBJECTS:quic_random_fixture>)
 target_compile_options(test_quic_random PRIVATE -UNDEBUG)

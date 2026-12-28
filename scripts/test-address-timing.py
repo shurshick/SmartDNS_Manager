@@ -39,14 +39,18 @@ def run(binary):
             for _ in range(100):
                 if (folder/'dns.conf.sock').exists(): break
                 time.sleep(.02)
+            # .test is answered locally by the validator and has no wire timings.
+            assert helpers['lookup']('timings', 0)[0] == 2
+            rejected = next(r for r in helpers['control'](folder, 'GET', '/journal') if r['domain']=='q0.timings.test')
+            assert not any(a.get('address_attempts') for a in rejected['attempts']), rejected
             for i, stalled in enumerate((False, True)):
                 if stalled:
                     # TCP completes on both addresses, neither peer answers ClientHello.
                     v4.listen()
                     v6.listen()
-                code, _ = helpers['lookup']('timings', i)
+                code, _ = helpers['lookup']('timings', i, suffix='example.com')
                 assert code == 2, code
-                row = next(r for r in helpers['control'](folder, 'GET', '/journal') if r['domain']==f'q{i}.timings.test')
+                row = next(r for r in helpers['control'](folder, 'GET', '/journal') if r['domain']==f'q{i}.timings.example.com')
                 attempt = row['attempts'][0]
                 addresses = attempt['address_attempts']
                 assert {(a['ip'],a['family']) for a in addresses} == {('127.0.0.1','IPv4'),('::1','IPv6')}, attempt

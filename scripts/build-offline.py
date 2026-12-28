@@ -15,6 +15,7 @@ OUT.mkdir(parents=True,exist_ok=True)
 for folder in ('packages','docs','screenshots'): (OUT/folder).mkdir(exist_ok=True)
 for name in ('README.md', 'CHANGELOG.md', 'LICENSE'):
  shutil.copyfile(ROOT/name, OUT/name)
+shutil.copytree(ROOT/'third_party/licenses', OUT/'third_party/licenses', dirs_exist_ok=True)
 for doc in (ROOT/'docs').glob('*.md'):
  shutil.copyfile(doc, OUT/'docs'/doc.name)
 for image in (ROOT/'screenshots').glob('*.png'):
@@ -74,7 +75,9 @@ quic://doq.ffmuc.net
 Удаляются настройки, правила, HOSTS, кэши и резервные копии менеджера.
 Сохраните нужные данные через экспорт панели заранее.
 Рабочий DNS сохраняется до проверки новой службы. При ошибке установки возвращается исходный DNS.
-В комплекте готовые пакеты, установщик, документация и лицензии. Исходники приложения не включены.
+В комплекте готовые пакеты, установщик, документация и лицензии.
+Исходный код версии {VERSION}:
+https://github.com/shurshick/SmartDNS_Manager/releases/download/v{VERSION}/smartdns-manager-v{VERSION}-source.tar.gz
 '''
 (OUT/'НАЧНИТЕ ЗДЕСЬ.txt').write_text(text,encoding='utf-8',newline='\n')
 files=[p for p in sorted(OUT.rglob('*')) if p.is_file() and p.name!='SHA256SUMS']

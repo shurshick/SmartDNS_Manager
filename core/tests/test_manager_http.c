@@ -9,7 +9,7 @@ static void receive_check(const char *response, const char *expected, size_t lim
   close(pair[0]);
   struct buffer body = {0};
   int result = http_receive(pair[1], NULL, dns_now_ms() + 1000, &body,
-                            NULL, &code, limit, mode);
+                            NULL, &code, limit, mode, NULL);
   if (expected) {
     assert(!result && code == 200 && body.size == strlen(expected));
     assert(!memcmp(body.data, expected, body.size));
@@ -35,10 +35,10 @@ int main(void) {
   assert(upstream_init(&upstream, "h3://resolver.example?x/path"));
   assert(!upstream_init(&upstream, "https://resolver.example/dns-query?x=1"));
   assert(!strcmp(upstream.host, "resolver.example") &&
-         !strcmp(upstream.path, "/dns-query?x=1"));
+         !strcmp(upstream_path(&upstream), "/dns-query?x=1"));
   upstream_free(&upstream);
   assert(!m_source_url("https://resolver.example?x=1", &upstream));
-  assert(!strcmp(upstream.path, "/?x=1"));
+  assert(!strcmp(upstream_path(&upstream), "/?x=1"));
   upstream_free(&upstream);
   check("HTTP/1.1 200 OK\r\n\r\nrow\r\nContent-Length: 1\r\n",
         "row\r\nContent-Length: 1\r\n");

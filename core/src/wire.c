@@ -11,6 +11,19 @@ void dns_put16(uint8_t *p, uint16_t n) { p[0] = n >> 8; p[1] = n & 255; }
 void dns_put32(uint8_t *p, uint32_t n) {
     p[0] = n >> 24; p[1] = (n >> 16) & 255; p[2] = (n >> 8) & 255; p[3] = n & 255;
 }
+/* Private EDNS option 65001 on the local watchdog hop only. */
+static const uint8_t watchdog_opt[]={0,0,41,4,208,0,0,0,0,0,8,253,233,0,4,'S','D','M','W'};
+size_t dns_watchdog_tag(uint8_t packet[512],size_t length) {
+    if (length<12 || length>512-sizeof(watchdog_opt)) return 0;
+    dns_put16(packet+10,1);
+    memcpy(packet+length,watchdog_opt,sizeof(watchdog_opt));
+    return length+sizeof(watchdog_opt);
+}
+bool dns_watchdog_query(const uint8_t *packet,size_t length,size_t end) {
+    return length==end+sizeof(watchdog_opt) && dns_u16(packet+2)==256 &&
+        !dns_u32(packet+6) && dns_u16(packet+10)==1 &&
+        !memcmp(packet+end,watchdog_opt,sizeof(watchdog_opt));
+}
 bool dns_service_marker(const char *name) {
     const char suffix[]=".snapshot.smartdns.example.com";
     size_t length=strlen(name),size=sizeof(suffix)-1;

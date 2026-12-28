@@ -36,9 +36,15 @@ wait_answer() {
 }
 
 wait_answer "$engine_ip"
+smartdns-manager verify
 trap 'kill -CONT "$engine_pid" 2>/dev/null || true' EXIT
 trap 'exit 1' HUP INT TERM
 kill -STOP "$engine_pid"
 wait_answer "$stock_ip"
+if smartdns-manager verify; then
+    echo "verify incorrectly passed during failover" >&2
+    exit 1
+fi
 kill -CONT "$engine_pid"
 wait_answer "$engine_ip"
+smartdns-manager verify

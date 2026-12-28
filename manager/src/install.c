@@ -44,10 +44,8 @@ int copy_file(struct installation *i, const char *rel,
   char *data = m_read(source, 24 << 20, &n);
   if (!data)
     return m_error(&i->m, "Нет файла пакета: %s", rel);
-  int r = m_write(destination, data, n);
+  int r = m_write_file(destination, data, n, true);
   free(data);
-  if (!r)
-    r = chmod(destination, 0755);
   return r ? m_error(&i->m, "Не удалось установить %s", destination) : 0;
 }
 static int free_port(unsigned port) {
@@ -463,7 +461,7 @@ static int activate_services(struct installation *i, const char *lan, bool home_
   }
   m_flag(i->owner, "dns_touched", true);
   if (m_json_save(i->owner_path, i->owner) || route_dns(i, true) ||
-      (pin_clients && home_clients(i,false)))
+      (pin_clients && home_clients(i,false)) || flush_router_dns_cache(i))
     return -1;
   if (priority && !priority_ready()) {
     m_error(&i->m,"Keenetic не подтвердил маршрут через локальный DoT");

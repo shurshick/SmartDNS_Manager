@@ -1,16 +1,19 @@
 /* SPDX-License-Identifier: MIT */
 #include "dns_internal.h"
 
-_Atomic bool stopping, reloading, routing;
+_Atomic bool reloading, routing;
 pthread_rwlock_t hosts_lock=PTHREAD_RWLOCK_INITIALIZER;
 pthread_mutex_t cache_lock=PTHREAD_MUTEX_INITIALIZER;
-/* Guarded by cache_lock; allocated only after errors on an applied AI route. */
-struct ai_failures *ai_failures[DNS_AI_PROFILE_COUNT];
-struct ai_runtime circuits[DNS_AI_PROFILE_COUNT];
-struct ai_stats ai_stats[DNS_AI_PROFILE_COUNT];
+struct ai_profile_state *ai_states[DNS_AI_PROFILE_COUNT];
 pthread_mutex_t telemetry_lock=PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t health_lock=PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int stop_signal;
+static void free_ai_states(void) {
+    for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) if (ai_states[i]) {
+        free(ai_states[i]->failure);
+        free(ai_states[i]); ai_states[i]=NULL;
+    }
+}
 static void signal_handler(int signal) {
     if (signal == SIGHUP) reloading = 1;
     else {
@@ -60,23 +63,23 @@ int main(int argc,char **argv) {
     struct configuration *config=calloc(1,sizeof(*config));
     struct host_table hosts={0};
     char error[256]={0};
-    if (!config || config_read(argv[2],config)) {
+    if (!config || sdm_config_read(argv[2],config)) {
         fputs("invalid DNS configuration\n",stderr); free(config); return 1;
     }
-    if (transport_init(*config->cafile ? config->cafile : NULL)) {
+    if (transport_init(*config->settings->cafile ? config->settings->cafile : NULL)) {
         fputs("cannot load TLS trust store\n",stderr);
         config_free(config); free(config); transport_cleanup(); return 1;
     }
-    if (hosts_load(config->hosts,&hosts,error,sizeof(error))) {
+    if (hosts_load(config->settings->hosts,&hosts,error,sizeof(error))) {
         fprintf(stderr,"HOSTS: %s\n",error);
         config_free(config); free(config); transport_cleanup(); return 1;
     }
-    load_ai_routes(config->hosts,&hosts);
+    load_ai_routes(config->settings->hosts,&hosts);
     if (update_group_servers(config,&hosts)<0) {
         fputs("cannot allocate group DNS status\n",stderr);
         hosts_free(&hosts); config_free(config); free(config); transport_cleanup(); return 1;
     }
-    int udp=listen_address(config->listen,SOCK_DGRAM), tcp=listen_address(config->listen,SOCK_STREAM);
+    int udp=listen_address(config->settings->listen,SOCK_DGRAM), tcp=listen_address(config->settings->listen,SOCK_STREAM);
     char control_path[108];
     int control=control_listen(argv[2],control_path);
     uint8_t *query=malloc(DNS_MAX_PACKET), *answer=malloc(DNS_MAX_PACKET);
@@ -85,9 +88,14 @@ int main(int argc,char **argv) {
         if (udp>=0) close(udp);
         if (tcp>=0) close(tcp);
         if (control>=0) { close(control); unlink(control_path); }
+        free_ai_states();
         hosts_free(&hosts); config_free(config); free(config); free(query); free(answer);
         transport_cleanup(); return 1;
     }
+    /* Start the ordinary profile's first scheduled check before accepting
+     * clients. A system resolver may otherwise retry faster than we probe. */
+    if (!config->gateway_mode && config->upstreams[0].health.dnssec!=DNSSEC_LOCAL)
+        config->startup_probe_until=dns_now_ms()+750;
     struct configuration *inspector=clone_config(config);
     struct worker_pool pool={.reuse={-1,-1}};
     struct tcp_inputs inputs={0};
@@ -96,37 +104,46 @@ int main(int argc,char **argv) {
     pool.reserve_ai=dns_ai_profiles_any(hosts.ai_profiles);
     pool.normal_limit=WORKER_COUNT-pool.reserve_ai;
     pthread_mutex_init(&pool.mutex,NULL);
-    pthread_condattr_t ready_attr;
-    pthread_condattr_init(&ready_attr);
-    pthread_condattr_setclock(&ready_attr,CLOCK_MONOTONIC);
-    pthread_cond_init(&pool.ready,&ready_attr);
-    pthread_condattr_destroy(&ready_attr);
     struct dns_worker workers[WORKER_MAX]={0};
     pool.workers=workers;
     /* Never clone a live configuration while workers update its health/cache. */
     pool.seed=clone_config(config);
+    pthread_mutex_lock(&pool.mutex);
     size_t started_workers=0;
     while (started_workers<WORKER_COUNT && !pool_start(&pool,(unsigned)started_workers))
         started_workers++;
     pool.live=pool.peak=(unsigned)started_workers;
+    pthread_mutex_unlock(&pool.mutex);
     if (!inspector || started_workers!=WORKER_COUNT) stopping=1;
     struct control_context control_context={&pool,control,config,inspector,&hosts};
     pthread_t control_thread;
     bool control_started=false;
-    if (!stopping && !pthread_create(&control_thread,NULL,control_run,&control_context)) control_started=true;
-    else stopping=1;
+    if (!stopping && !dnssec_start(config)) {
+        pthread_attr_t attr;
+        if (!pthread_attr_init(&attr)) {
+            /* Diagnostic resolution also uses the synchronous transports. */
+            if (!pthread_attr_setstacksize(&attr,512*1024) &&
+                !pthread_create(&control_thread,&attr,control_run,&control_context)) control_started=true;
+            pthread_attr_destroy(&attr);
+        }
+    }
+    if (!control_started) stopping=1;
     struct sigaction signals={0};
     signals.sa_handler=signal_handler; sigemptyset(&signals.sa_mask);
     sigaction(SIGTERM,&signals,NULL); sigaction(SIGINT,&signals,NULL); sigaction(SIGHUP,&signals,NULL);
     signal(SIGPIPE,SIG_IGN);
     if (control_started)
-        fprintf(stderr,"SmartDNS started: PID %ld, %s\n",(long)getpid(),config->listen);
+        fprintf(stderr,"SmartDNS started: PID %ld, %s\n",(long)getpid(),config->settings->listen);
     else
         fprintf(stderr,"SmartDNS startup failed: %zu of 4 DNS workers, no control thread\n",
                 started_workers);
+    uint64_t next_refresh=0;
     uint64_t next_probe=dns_now_ms()+2000,round_end=next_probe+30000;
     uint64_t next_prune=dns_now_ms()+30000;
     unsigned probe_pool=0; size_t probe_index=0;
+    if (!stopping && config->startup_probe_until &&
+        enqueue(&pool,(struct dns_job){.probe=true,.priority=JOB_PROBE}))
+        probe_index=1; /* Do not repeat this check in the first round. */
     bool check_network=!getenv("SDM_NO_NETWORK_PROBES");
     struct sockaddr_in targets[3]={{.sin_family=AF_INET,.sin_port=htons(443)},
                                    {.sin_family=AF_INET,.sin_port=htons(443)}};
@@ -140,15 +157,16 @@ int main(int argc,char **argv) {
             pthread_mutex_lock(&cache_lock);
             cache_prune(&config->cache,cache_now());
             pthread_mutex_unlock(&cache_lock);
+            delegation_prune();
             next_prune=dns_now_ms()+30000;
         }
         if (atomic_exchange(&routing,false) && refresh_ai_routes(config,&hosts)<0)
             fputs("AI route update rejected\n",stderr);
         if (atomic_exchange(&reloading,false)) {
             struct host_table replacement={0};
-            if (hosts_load(config->hosts,&replacement,error,sizeof(error))) fprintf(stderr,"reload rejected: %s\n",error);
+            if (hosts_load(config->settings->hosts,&replacement,error,sizeof(error))) fprintf(stderr,"reload rejected: %s\n",error);
             else {
-                load_ai_routes(config->hosts,&replacement);
+                load_ai_routes(config->settings->hosts,&replacement);
                 pthread_rwlock_wrlock(&hosts_lock);
                 int groups_changed=update_group_servers(config,&replacement);
                 if (groups_changed<0) {
@@ -160,20 +178,22 @@ int main(int argc,char **argv) {
                 struct host_table old=hosts; hosts=replacement;
                 pthread_mutex_lock(&cache_lock);
                 for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) {
+                    struct ai_profile_state *state=ai_states[i];
+                    if (!state) continue;
                     if (!old.ai_routes[i] || !hosts.ai_routes[i] || strcmp(old.ai_routes[i],hosts.ai_routes[i])) {
-                        circuits[i]=(struct ai_runtime){0};
-                        ai_stats[i].quality=(struct ai_quality){0};
-                        free(ai_failures[i]);
-                        ai_failures[i] = NULL;
-                    } else memset(circuits[i].reserve,0,sizeof(circuits[i].reserve));
+                        state->circuit=(struct ai_runtime){0};
+                        state->stats.quality=(struct ai_quality){0};
+                        free(state->failure);
+                        state->failure=NULL;
+                    } else memset(state->circuit.reserve,0,sizeof(state->circuit.reserve));
                 }
-                cache_clear(&config->cache); config->generation++;
+                delegation_clear(); cache_clear(&config->cache); config->generation++;
                 pthread_mutex_unlock(&cache_lock);
                 pthread_rwlock_unlock(&hosts_lock);
                 pthread_mutex_lock(&pool.mutex);
                 pool.reserve_ai=dns_ai_profiles_any(hosts.ai_profiles);
                 pool.normal_limit=pool.live-pool.reserve_ai;
-                pthread_cond_broadcast(&pool.ready);
+                loop_notify(&pool);
                 pthread_mutex_unlock(&pool.mutex);
                 hosts_free(&old);
                 if (groups_changed) {
@@ -199,8 +219,23 @@ int main(int argc,char **argv) {
                 if (next_probe<dns_now_ms()) next_probe=dns_now_ms()+200;
             }
         }
+        if (dns_now_ms()>=next_refresh) {
+            struct dns_job job={.probe=true,.priority=JOB_PROBE};
+            pthread_mutex_lock(&cache_lock);
+            job.refresh_id=cache_take_refresh(&config->cache,cache_now(),&job.query,&job.size);
+            pthread_mutex_unlock(&cache_lock);
+            next_refresh=dns_now_ms()+(job.refresh_id ? 100 : 250);
+            job.index=job.refresh_id%WORKER_COUNT;
+            if (job.refresh_id && !enqueue(&pool,job)) {
+                pthread_mutex_lock(&cache_lock);
+                cache_refresh_done(&config->cache,job.query,job.size,job.refresh_id,cache_now(),false);
+                pthread_mutex_unlock(&cache_lock);
+                free(job.query);
+            }
+        }
         receive_clients(&pool,&inputs,udp,tcp,query,answer);
     }
+    dnssec_stop();
     network_tick(NULL);
     while (inputs.count) tcp_remove(&inputs,inputs.count-1,false);
     int terminating_signal=atomic_load(&stop_signal);
@@ -217,9 +252,10 @@ int main(int argc,char **argv) {
         free(job->query);
         if (job->tcp) close(job->fd);
     }
-    pthread_cond_broadcast(&pool.ready); pthread_mutex_unlock(&pool.mutex);
-    for (size_t i=0;i<pool.live;i++) {
-        pthread_join(workers[i].thread,NULL); free_clone(workers[i].config);
+    loop_notify(&pool); pthread_mutex_unlock(&pool.mutex);
+    for (size_t i=0;i<started_workers;i++) pthread_join(workers[i].thread,NULL);
+    for (size_t i=pool.live;i--;) {
+        loop_drop(&workers[i]); free_clone(workers[i].config);
     }
     free_clone(pool.seed);
     if (pool.reuse[0]>=0) {
@@ -228,9 +264,10 @@ int main(int argc,char **argv) {
         close(pool.reuse[0]); close(pool.reuse[1]);
     }
     if (control_started) pthread_join(control_thread,NULL);
+    validation_close();
     maintain_routes(true);
-    for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) free(ai_failures[i]);
-    pthread_mutex_destroy(&pool.mutex); pthread_cond_destroy(&pool.ready);
+    free_ai_states();
+    pthread_mutex_destroy(&pool.mutex);
     free_clone(inspector);
     close(udp); close(tcp); close(control); unlink(control_path); free(query); free(answer);
     hosts_free(&hosts); config_free(config); free(config);

@@ -3,21 +3,42 @@
 #define SMARTDNS_CACHE_H
 #include "core.h"
 #include <time.h>
+void cache_echo_question(const uint8_t *,size_t,uint8_t *,bool);
+bool cache_case_match(const uint8_t *,const uint8_t *,size_t,const uint8_t *,size_t);
 struct cache_item {
     uint8_t *wire;
-    size_t size, key_size;
     uint64_t hash;
     time_t created, expires;
     char *upstream;
     const char *origin;
-    unsigned ai_profile;
-    bool refresh, normal_stale;
+    uint16_t key_size, answer_size; /* Each at most DNS_MAX_PACKET. */
+    uint8_t ai_profile;
+    bool refresh, normal_stale, optimistic, pending;
+    uint8_t hits;
     uint8_t owner_profile; /* Includes HTTPS, negative and DNSSEC entries in route invalidation. */
+    uint64_t refresh_id;
+    time_t retry_at;
 };
+_Static_assert(DNS_MAX_PACKET<=UINT16_MAX,"cache packet range");
+_Static_assert(DNS_AI_PROFILE_COUNT<=256,"cache profile range");
 struct dns_cache {
     struct cache_item *items;
     size_t capacity, cursor, used;
+    /* Answer-table wire bytes. The PTR marker tail (16 * 512 bytes) is
+     * excluded, as are slot metadata and diagnostic upstream strings. */
+    size_t bytes, budget, scan;
+    uint64_t serial, fresh, stale, misses, expired, evicted, prefetch, refreshes, updated, failed;
+    uint64_t eligible, with_ecs, with_padding, recurrent;
+    uint64_t skip_policy, skip_flags, skip_edns, skip_answer, skip_ttl, skip_cold;
+    unsigned active;
 };
+int cache_lookup(struct dns_cache *,const struct dns_question *,const uint8_t *,size_t,
+                 uint8_t *,size_t *,time_t,const char **,const char **);
+void cache_allow_refresh(struct dns_cache *,const uint8_t *,size_t,bool);
+bool cache_refresh_demand(struct dns_cache *,const uint8_t *,size_t,uint64_t);
+uint64_t cache_take_refresh(struct dns_cache *,time_t,uint8_t **,size_t *);
+bool cache_refresh_current(struct dns_cache *,const uint8_t *,size_t,uint64_t);
+void cache_refresh_done(struct dns_cache *,const uint8_t *,size_t,uint64_t,time_t,bool);
 int cache_init(struct dns_cache *cache, size_t capacity);
 void cache_clear_ai(struct dns_cache *,unsigned);
 void cache_clear(struct dns_cache *cache);

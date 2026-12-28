@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 package coretest
 
 import (
@@ -36,7 +37,9 @@ func TestProfileRetryBudget(t *testing.T) {
 		{"reserve", dns.TypePTR, 4, 3, dns.RcodeSuccess, "udp"},
 		{"reserve", dns.TypeA, 2, 3, dns.RcodeSuccess, "tcp"},
 		{"silent", dns.TypePTR, 2, 3, dns.RcodeServerFailure, "udp"},
-		{"silent", dns.TypeA, 2, 8, dns.RcodeServerFailure, "tcp"},
+		// A silent profile has a five-attempt ceiling. Fast FORMERR and
+		// SERVFAIL replies above must still reach all eight endpoints.
+		{"silent", dns.TypeA, 2, 5, dns.RcodeServerFailure, "tcp"},
 	} {
 		t.Run(tc.test+"-"+dns.TypeToString[tc.typ], func(t *testing.T) {
 			var hits [8]atomic.Int32
@@ -349,14 +352,11 @@ func testResolver(t *testing.T, hosts, conf string) (string, *http.Client) {
 		}
 		return path
 	}
-	port, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := port.Addr().String()
-	port.Close()
+	addr, release := reserveDNSListener(t, "127.0.0.1")
 	put("config.json", `{"query_log_enabled":true}`)
-	client, _ := launchNative(t, nativeBinary(t), put("dns.conf", fmt.Sprintf("listen %s\nhosts %s\n%s", addr, put("hosts", hosts), conf)))
+	config := put("dns.conf", fmt.Sprintf("listen %s\nhosts %s\n%s", addr, put("hosts", hosts), conf))
+	release()
+	client, _ := launchNative(t, nativeBinary(t), config)
 	return addr, client
 }
 func readNetwork(t *testing.T, c *http.Client) map[string]any {
@@ -738,7 +738,7 @@ func TestNormalPersistentOutage(t *testing.T) {
 	// Linux-user QEMU may reject SO_TIMESTAMPNS with ENOPROTOOPT.
 	// Native Linux still has to exercise both receive timestamp paths.
 	qemuUser := os.Getenv("SDM_TEST_QEMU_USER_MODE") == "1"
-	if pool["peak"].(float64) <= 4 || pool["udp_received"].(float64) != 16 || pool["tcp_received"].(float64) != 16 ||
+	if pool["peak_operations"].(float64) <= 4 || pool["workers"].(float64) != 4 || pool["udp_received"].(float64) != 16 || pool["tcp_received"].(float64) != 16 ||
 		(!qemuUser && pool["prequeue_samples"].(float64) < 32) {
 		t.Fatal(pool)
 	}

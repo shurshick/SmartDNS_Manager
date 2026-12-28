@@ -462,7 +462,7 @@ static const char *section(const char *url, char *text) {
   return text;
 }
 static J *parse_hosts(struct manager *m, const char *data, size_t n, bool allow,
-                      const char *url, J **sections, size_t *duplicates) {
+                      const char *url, J **sections, size_t *duplicates, bool replace) {
   bool manual = duplicates != NULL;
   if (n > 64 << 20 || memchr(data, 0, n)) {
     m_error(m, "Повреждён HOSTS");
@@ -487,6 +487,8 @@ static J *parse_hosts(struct manager *m, const char *data, size_t n, bool allow,
     line++;
     while (isspace((unsigned char)*row))
       row++;
+    /* The editor separates the final ungrouped section with a blank line. */
+    if (replace && !*row) current[0] = 0;
     if (*row == '#') {
       if (meta) {
         char *header = row + 1;
@@ -579,7 +581,7 @@ invalid:
 }
 J *m_parse_hosts(struct manager *m, const char *data, size_t n, bool allow,
                  const char *url, J **sections) {
-  return parse_hosts(m, data, n, allow, url, sections, NULL);
+  return parse_hosts(m, data, n, allow, url, sections, NULL, false);
 }
 const char *m_matching_rule(J *list, const char *name) {
   if (!list) return NULL;
@@ -1082,7 +1084,7 @@ static void import_ip_sample(J *row, const char *key, J *ips) {
   m_add(row, key, sample);
 }
 
-J *m_manual_import(struct manager *m, const char *text, size_t size, J **draft) {
+J *m_manual_import(struct manager *m, const char *text, size_t size, bool replace, J **draft) {
   size_t duplicates = 0;
   J *locations = NULL;
   *draft = NULL;
@@ -1091,9 +1093,10 @@ J *m_manual_import(struct manager *m, const char *text, size_t size, J **draft) 
     return NULL;
   }
   J *entries = parse_hosts(m, text, size, m_bool(m->config, "allow_special"),
-                           NULL, &locations, &duplicates);
+                           NULL, &locations, &duplicates, replace);
   if (!entries) return NULL;
-  if (!json_object_object_length(entries)) {
+  if (!json_object_object_length(entries) &&
+      (!replace || !json_object_object_length(m_get(m->config, "manual")))) {
     m_error(m, "Введите хотя бы одну запись HOSTS");
     json_object_put(entries);
     json_object_put(locations);
@@ -1111,7 +1114,7 @@ J *m_manual_import(struct manager *m, const char *text, size_t size, J **draft) 
   m_add(result, "groups", created);
   m_add(result, "rows", rows);
   m_add(result, "warnings", warnings);
-  size_t added = 0, changed = 0, unchanged = 0, conflicts = 0;
+  size_t added = 0, changed = 0, unchanged = 0, conflicts = 0, removed = 0;
   if (!next) goto failed;
   J *groups = m_get(next, "groups"), *manual = m_get(next, "manual"),
     *assignments = m_get(next, "rule_groups"), *pinned = m_get(next, "pinned");
@@ -1166,7 +1169,33 @@ J *m_manual_import(struct manager *m, const char *text, size_t size, J **draft) 
       m_add(manual, domain, json_object_get(ips));
     }
   }
+  if (replace) {
+    json_object_object_foreach(m_get(m->config, "manual"), domain, ips) {
+      if (m_get(entries, domain)) continue;
+      if (json_object_array_length(rows) < 50) {
+        J *group = group_by_id(m_get(m->config, "groups"), m_str(assignments, domain));
+        J *row = json_object_new_object();
+        m_text(row, "domain", domain);
+        m_num(row, "line", 0);
+        m_text(row, "state", "removed");
+        m_text(row, "source", "manual");
+        m_text(row, "group", m_str(group, "name"));
+        m_text(row, "old_group", m_str(group, "name"));
+        m_flag(row, "group_disabled", group && !m_bool(group, "enabled"));
+        m_flag(row, "conflict", false);
+        m_flag(row, "pin_removed", false);
+        m_num(row, "ip_count", 0);
+        m_num(row, "old_ip_count", json_object_array_length(ips));
+        import_ip_sample(row, "ips", NULL);
+        import_ip_sample(row, "old_ips", ips);
+        json_object_array_add(rows, row);
+      }
+      json_object_object_del(manual, domain);
+      removed++;
+    }
+  }
   if (m_validate(m, next)) goto failed;
+  m_num(result, "removed", removed);
   m_num(result, "added", added);
   m_num(result, "changed", changed);
   m_num(result, "unchanged", unchanged);

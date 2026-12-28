@@ -41,26 +41,31 @@ void config_free(struct configuration *c) {
     for (size_t i=0; i<c->gateway_count; i++) upstream_free(&c->gateways[i]);
     free_group_servers(c->group_servers,c->group_server_count);
     free_named_profiles(c->profiles);
+    free((void *)c->settings);
     free(c->upstreams); free(c->fallbacks); free(c->gateways);
 }
 int copy_value(char *to, size_t capacity, const char *from) {
     if (!*from || strlen(from) >= capacity) return -1;
     strcpy(to, from); return 0;
 }
-int config_read(const char *path, struct configuration *c) {
+int sdm_config_read(const char *path, struct configuration *c) {
     memset(c, 0, sizeof(*c));
-    strcpy(c->listen, "127.0.0.1:5354");
+    struct dns_settings *fixed=calloc(1,sizeof(*fixed));
+    if (!fixed) return -1;
+    c->settings=fixed;
+    strcpy(fixed->listen, "127.0.0.1:5354");
     c->gateway_local = true;
     c->cache_size = 4096;
     c->max_ttl=86400;
     const char *time_servers[]={"pool.ntp.org","time.cloudflare.com","time.google.com","time.windows.com",
         "time.nist.gov","ntp.keenetic.net","0.pool.ntp.org","1.pool.ntp.org","2.pool.ntp.org","3.pool.ntp.org",
         "0.openwrt.pool.ntp.org","1.openwrt.pool.ntp.org","2.openwrt.pool.ntp.org","3.openwrt.pool.ntp.org"};
-    for (size_t i=0;i<sizeof(time_servers)/sizeof(time_servers[0]);i++) strcpy(c->ntp[c->ntp_count++],time_servers[i]);
+    for (size_t i=0;i<sizeof(time_servers)/sizeof(time_servers[0]);i++) strcpy(fixed->ntp[c->ntp_count++],time_servers[i]);
     FILE *file=fopen(path, "r");
-    if (!file) return -1;
+    if (!file) { free(fixed); return -1; }
     c->telemetry = malloc(sizeof(*c->telemetry));
     if (!c->telemetry) {
+        free(fixed);
         fclose(file);
         return -1;
     }
@@ -73,12 +78,12 @@ int config_read(const char *path, struct configuration *c) {
         char *value=strtok_r(NULL, " \t\r\n", &state);
         if (!value) goto done;
         if (!strcmp(key,"listen")) {
-            if (copy_value(c->listen,sizeof(c->listen),value)) goto done;
+            if (copy_value(fixed->listen,sizeof(fixed->listen),value)) goto done;
         } else if (!strcmp(key,"hosts")) {
-            if (*c->hosts) goto done;
-            if (copy_value(c->hosts,sizeof(c->hosts),value)) goto done;
+            if (*fixed->hosts) goto done;
+            if (copy_value(fixed->hosts,sizeof(fixed->hosts),value)) goto done;
         } else if (!strcmp(key,"ca_file")) {
-            if (copy_value(c->cafile,sizeof(c->cafile),value)) goto done;
+            if (copy_value(fixed->cafile,sizeof(fixed->cafile),value)) goto done;
         } else if (!strcmp(key,"bootstrap")) {
             char ip_text[256];
             const char *address=value;
@@ -95,8 +100,8 @@ int config_read(const char *path, struct configuration *c) {
             uint8_t numeric[16];
             if (inet_pton(AF_INET,ip_text,numeric)!=1 && inet_pton(AF_INET6,ip_text,numeric)!=1) goto done;
             if (c->bootstrap_count==16 ||
-                copy_value(c->bootstrap[c->bootstrap_count],sizeof(c->bootstrap[0]),value)) goto done;
-            c->bootstrap_addresses[c->bootstrap_count]=c->bootstrap[c->bootstrap_count];
+                copy_value(fixed->bootstrap[c->bootstrap_count],sizeof(fixed->bootstrap[0]),value)) goto done;
+            c->bootstrap_addresses[c->bootstrap_count]=fixed->bootstrap[c->bootstrap_count];
             c->bootstrap_count++;
         } else if (!strcmp(key,"upstream") || !strcmp(key,"fallback") || !strcmp(key,"gateway_endpoint")) {
             bool primary=!strcmp(key,"upstream"), gateway=!strcmp(key,"gateway_endpoint");
@@ -137,7 +142,7 @@ int config_read(const char *path, struct configuration *c) {
             else {
                 uint8_t query[512];
                 if (c->ntp_count==32 || !dns_make_question(query,value,1,0) || !strchr(value,'.')) goto done;
-                strcpy(c->ntp[c->ntp_count++],value);
+                strcpy(fixed->ntp[c->ntp_count++],value);
             }
         } else if (!strcmp(key,"log")) {
             /* Keep accepting existing log labels used by earlier releases. */
@@ -168,32 +173,32 @@ int config_read(const char *path, struct configuration *c) {
             if (n<=suffix_size || strcmp(server->host+n-suffix_size,suffix) ||
                 !strcmp(server->host,"dns.cloudflare-gateway.com") ||
                 (server->protocol!=DNS_DOT && server->protocol!=DNS_DOH) ||
-                (server->protocol==DNS_DOH && strcmp(server->path,"/dns-query"))) goto done;
+                (server->protocol==DNS_DOH && strcmp(upstream_path(server),"/dns-query"))) goto done;
         }
     }
     if (!c->bootstrap_count) {
         const char *defaults[]={"1.1.1.1","8.8.8.8","[2606:4700:4700::1111]:53","[2001:4860:4860::8888]:53"};
         for (size_t i=0; i<4; i++) {
-            strcpy(c->bootstrap[i],defaults[i]);
-            c->bootstrap_addresses[i]=c->bootstrap[i];
+            strcpy(fixed->bootstrap[i],defaults[i]);
+            c->bootstrap_addresses[i]=fixed->bootstrap[i];
         }
         c->bootstrap_count=4;
     }
     if (c->bootstrap_count==4 &&
-        (!strcmp(c->bootstrap[0],"77.88.8.8") || !strcmp(c->bootstrap[0],"77.88.8.8:53")) &&
-        !strcmp(c->bootstrap[1],"77.88.8.8:1253") &&
-        (!strcmp(c->bootstrap[2],"8.8.8.8") || !strcmp(c->bootstrap[2],"8.8.8.8:53")) &&
-        (!strcmp(c->bootstrap[3],"1.1.1.1") || !strcmp(c->bootstrap[3],"1.1.1.1:53"))) {
-        strcpy(c->bootstrap[4],"[2606:4700:4700::1111]:53");
-        strcpy(c->bootstrap[5],"[2001:4860:4860::8888]:53");
-        c->bootstrap_addresses[4]=c->bootstrap[4]; c->bootstrap_addresses[5]=c->bootstrap[5];
+        (!strcmp(fixed->bootstrap[0],"77.88.8.8") || !strcmp(fixed->bootstrap[0],"77.88.8.8:53")) &&
+        !strcmp(fixed->bootstrap[1],"77.88.8.8:1253") &&
+        (!strcmp(fixed->bootstrap[2],"8.8.8.8") || !strcmp(fixed->bootstrap[2],"8.8.8.8:53")) &&
+        (!strcmp(fixed->bootstrap[3],"1.1.1.1") || !strcmp(fixed->bootstrap[3],"1.1.1.1:53"))) {
+        strcpy(fixed->bootstrap[4],"[2606:4700:4700::1111]:53");
+        strcpy(fixed->bootstrap[5],"[2001:4860:4860::8888]:53");
+        c->bootstrap_addresses[4]=fixed->bootstrap[4]; c->bootstrap_addresses[5]=fixed->bootstrap[5];
         c->bootstrap_count=6;
     }
     result=cache_init(&c->cache,c->cache_size);
     for (size_t i=1;i<c->fallback_count;i++) c->fallbacks[i].short_idle=true;
     char settings[4096];
-    if (strlen(c->hosts)+13<sizeof(settings)) {
-        strcpy(settings,c->hosts);
+    if (strlen(fixed->hosts)+13<sizeof(settings)) {
+        strcpy(settings,fixed->hosts);
         char *slash=strrchr(settings,'/');
         if (slash) {
             strcpy(slash+1,"config.json");
@@ -217,7 +222,6 @@ struct configuration *clone_config(struct configuration *root) {
     struct configuration *copy=malloc(sizeof(*copy));
     if (!copy) return NULL;
     memcpy(copy,root,sizeof(*copy)); copy->shared=root; copy->attempts=NULL;
-    copy->route_server = NULL;
     copy->group_servers=NULL; copy->group_server_count=0; copy->profiles=NULL;
     copy->upstreams=malloc(root->upstream_count*sizeof(*copy->upstreams));
     copy->fallbacks=root->fallback_count ? malloc(root->fallback_count*sizeof(*copy->fallbacks)) : NULL;
@@ -228,13 +232,13 @@ struct configuration *clone_config(struct configuration *root) {
     memcpy(copy->upstreams,root->upstreams,root->upstream_count*sizeof(*copy->upstreams));
     if (root->fallback_count) memcpy(copy->fallbacks,root->fallbacks,root->fallback_count*sizeof(*copy->fallbacks));
     if (root->gateway_count) memcpy(copy->gateways,root->gateways,root->gateway_count*sizeof(*copy->gateways));
-    for (size_t i=0;i<copy->bootstrap_count;i++) copy->bootstrap_addresses[i]=copy->bootstrap[i];
-    /* Each worker owns its sessions. The HOSTS, cache and journal are shared. */
+    /* Each worker owns its exchange state. Idle sessions are shared. */
     for (unsigned pool=0;pool<3;pool++) {
         struct upstream *list=pool==0 ? copy->upstreams : pool==1 ? copy->fallbacks : copy->gateways;
         size_t count=pool==0 ? copy->upstream_count : pool==1 ? copy->fallback_count : copy->gateway_count;
         if (!list) continue;
         for (size_t i=0;i<count;i++) {
+            upstream_retain_url(&list[i]);
             list[i].tls=NULL; list[i].quic=NULL; list[i].fd=-1;
         }
     }
@@ -246,18 +250,14 @@ void free_clone(struct configuration *copy) {
     for (size_t i=0;i<copy->upstream_count;i++) upstream_free(&copy->upstreams[i]);
     for (size_t i=0;i<copy->fallback_count;i++) upstream_free(&copy->fallbacks[i]);
     for (size_t i=0;i<copy->gateway_count;i++) upstream_free(&copy->gateways[i]);
-    if (copy->route_server) {
-        upstream_free(copy->route_server);
-        free(copy->route_server);
-    }
     free(copy->upstreams); free(copy->fallbacks); free(copy->gateways);
     free(copy);
 }
 int core_validate_file(const char *path) {
     struct configuration *c=calloc(1,sizeof(*c));
     if(!c)return -1;
-    if(config_read(path,c)){free(c);return -1;}
+    if(sdm_config_read(path,c)){free(c);return -1;}
     struct host_table hosts={0};char error[256];
-    int r=hosts_load(c->hosts,&hosts,error,sizeof(error));
+    int r=hosts_load(c->settings->hosts,&hosts,error,sizeof(error));
     hosts_free(&hosts);config_free(c);free(c);return r;
 }

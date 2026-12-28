@@ -7,16 +7,18 @@
 extern const unsigned char smartdns_builtin_hosts[];
 extern const size_t smartdns_builtin_hosts_size;
 
+/* qsort is synchronous and the loader can run on different threads. */
+static _Thread_local const char *sort_text;
 static int row_compare(const void *a, const void *b) {
     const struct host_row *x = a, *y = b;
-    int name = strcmp(x->name, y->name);
+    int name = strcmp(sort_text+x->name, sort_text+y->name);
     if (name) return name;
     if (x->family != y->family) return (int)x->family - y->family;
     return memcmp(x->address, y->address, 16);
 }
 static int meta_compare(const void *a, const void *b) {
     const struct host_meta *x = a, *y = b;
-    int name = strcmp(x->name, y->name);
+    int name = strcmp(sort_text+x->name, sort_text+y->name);
     return name ? name : (int)x->kind - y->kind;
 }
 /* Keep text fragments in a separate tail of the same allocation. Longest
@@ -27,13 +29,14 @@ static bool fragment(const char *s) {
 }
 static int load_compare(const void *a, const void *b) {
     const struct host_meta *x = a, *y = b;
-    bool fx = fragment(x->name), fy = fragment(y->name);
+    const char *xn=sort_text+x->name, *yn=sort_text+y->name;
+    bool fx = fragment(xn), fy = fragment(yn);
     if (fx != fy) return fx ? 1 : -1;
     if (fx) {
-        size_t nx = strlen(x->name) - (*x->name == '*');
-        size_t ny = strlen(y->name) - (*y->name == '*');
+        size_t nx = strlen(xn) - (*xn == '*');
+        size_t ny = strlen(yn) - (*yn == '*');
         if (nx != ny) return nx > ny ? -1 : 1;
-        if ((*x->name == '*') != (*y->name == '*')) return *x->name == '*' ? 1 : -1;
+        if ((*xn == '*') != (*yn == '*')) return *xn == '*' ? 1 : -1;
     }
     return meta_compare(a,b);
 }
@@ -158,7 +161,7 @@ int hosts_load(const char *path, struct host_table *out, char *error, size_t cap
             if (!strcmp(token, "smartdns-profile")) kind = 'p';
             if (!kind) continue;
             char *name = strtok_r(NULL, " \t\r", &state);
-            char *value = kind == 'e' ? "" : strtok_r(NULL, kind == 'p' ? "\r" : " \t\r", &state);
+            char *value = kind == 'e' ? t.text+size : strtok_r(NULL, kind == 'p' ? "\r" : " \t\r", &state);
             if (!name || !value ||
                 !((kind == 'g' || kind == 'e') ? valid_pattern(name,&t) : valid_name(name)) ||
                 (kind == 'u' && strlen(value) >= 2048)) goto invalid;
@@ -175,7 +178,7 @@ int hosts_load(const char *path, struct host_table *out, char *error, size_t cap
                 if (!p) goto failed;
                 t.meta = p; meta_capacity = next;
             }
-            t.meta[t.meta_count++] = (struct host_meta){name, value, kind};
+            t.meta[t.meta_count++] = (struct host_meta){(uint32_t)(name-t.text),(uint32_t)(value-t.text),kind};
             continue;
         }
         if (*token == '#') continue;
@@ -197,10 +200,11 @@ int hosts_load(const char *path, struct host_table *out, char *error, size_t cap
                 if (!p) goto failed;
                 t.rows = p; rows_capacity = next;
             }
-            row.name = token; t.rows[t.count++] = row;
+            row.name = (uint32_t)(token-t.text); t.rows[t.count++] = row;
         }
         if (!any) goto invalid;
     }
+    sort_text=t.text;
     if (t.count > 1) qsort(t.rows, t.count, sizeof(*t.rows), row_compare);
     if (t.meta_count > 1) qsort(t.meta, t.meta_count, sizeof(*t.meta),
                                 t.fragment_count ? load_compare : meta_compare);
@@ -211,6 +215,18 @@ int hosts_load(const char *path, struct host_table *out, char *error, size_t cap
         t.rows[unique++] = t.rows[i];
     }
     t.count = unique;
+    sort_text=NULL;
+    if (!t.count) { free(t.rows); t.rows=NULL; }
+    else if (t.count<rows_capacity) {
+        void *p=realloc(t.rows,t.count*sizeof(*t.rows));
+        if (p) t.rows=p;
+    }
+    size_t meta_used=t.meta_count+t.fragment_count;
+    if (!meta_used) { free(t.meta); t.meta=NULL; }
+    else if (meta_used<meta_capacity) {
+        void *p=realloc(t.meta,meta_used*sizeof(*t.meta));
+        if (p) t.meta=p;
+    }
     *out = t;
     return 0;
 invalid:
@@ -220,27 +236,36 @@ failed:
     return -1;
 }
 
-const char *hosts_metadata(const struct host_table *t, const char *name, char kind) {
+struct meta_key { const char *text, *name; char kind; };
+static int meta_lookup_compare(const void *a,const void *b) {
+    const struct meta_key *key=a;
+    const struct host_meta *row=b;
+    int name=strcmp(key->name,key->text+row->name);
+    return name ? name : (int)key->kind-row->kind;
+}
+static const struct host_meta *lookup_metadata(const struct host_table *t,const char *name,char kind) {
     if (!t->meta_count) return NULL;
-    struct host_meta key = {(char *)name, NULL, kind};
-    const struct host_meta *found = bsearch(&key, t->meta, t->meta_count,
-                                           sizeof(*t->meta), meta_compare);
-    return found ? found->value : NULL;
+    struct meta_key key={t->text,name,kind};
+    return bsearch(&key,t->meta,t->meta_count,sizeof(*t->meta),meta_lookup_compare);
+}
+const char *hosts_metadata(const struct host_table *t, const char *name, char kind) {
+    const struct host_meta *found=lookup_metadata(t,name,kind);
+    return found ? t->text+found->value : NULL;
 }
 static size_t lower(const struct host_table *t, const char *name) {
     size_t left = 0, right = t->count;
+    if (!t->text) return 0;
     while (left < right) {
         size_t mid = left + (right-left)/2;
-        if (strcmp(t->rows[mid].name, name) < 0) left = mid + 1;
+        if (strcmp(t->text+t->rows[mid].name, name) < 0) left = mid + 1;
         else right = mid;
     }
     return left;
 }
 static const struct host_meta *find_rule(const struct host_table *t, const char *key, char kind) {
-    struct host_meta search = {(char *)key,NULL,kind};
-    const struct host_meta *found = bsearch(&search,t->meta,t->meta_count,sizeof(*t->meta),meta_compare);
+    const struct host_meta *found=lookup_metadata(t,key,kind);
     /* Imported HOSTS labels do not select a DNS route. */
-    return found && kind == 'g' && !strncmp(found->value,"auto:",5) ? NULL : found;
+    return found && kind == 'g' && !strncmp(t->text+found->value,"auto:",5) ? NULL : found;
 }
 static const struct host_meta *match_metadata(const struct host_table *t, const char *name, char kind) {
     if (t->meta_count) {
@@ -268,30 +293,31 @@ static const struct host_meta *match_metadata(const struct host_table *t, const 
     }
     for (size_t i=0; i<t->fragment_count; i++) {
         const struct host_meta *rule = &t->meta[t->meta_count+i];
-        if (rule->kind == kind && hosts_pattern_matches(rule->name,name)) return rule;
+        if (rule->kind == kind && hosts_pattern_matches(t->text+rule->name,name)) return rule;
     }
     return NULL;
 }
 const char *hosts_exclusion(const struct host_table *t, const char *name) {
     const struct host_meta *match = match_metadata(t, name, 'e');
-    return match ? match->name : NULL;
+    return match ? t->text+match->name : NULL;
 }
 const char *hosts_route(const struct host_table *t, const char *name, const char **group) {
     if (!t->has_group_routes) return NULL;
     const struct host_meta *match = match_metadata(t, name, 'g');
     if (!match) return NULL;
-    const char *profile = hosts_metadata(t, match->value, 'a');
+    const char *value=t->text+match->value;
+    const char *profile = hosts_metadata(t, value, 'a');
     if (profile) {
-        *group = match->value;
+        *group = value;
         const char *endpoint = t->ai_routes[dns_ai_profile(profile)];
         return endpoint ? endpoint : "";
     }
-    if (hosts_metadata(t, match->value, 'r')) {
-        *group = match->value;
+    if (hosts_metadata(t, value, 'r')) {
+        *group = value;
         return ""; /* The caller selects from the group's named profile. */
     }
-    const char *endpoint = hosts_metadata(t, match->value, 'u');
-    if (endpoint) *group = match->value;
+    const char *endpoint = hosts_metadata(t, value, 'u');
+    if (endpoint) *group = value;
     return endpoint;
 }
 int hosts_answer(const struct host_table *t, const uint8_t *query, size_t length,
@@ -312,7 +338,7 @@ int hosts_answer(const struct host_table *t, const uint8_t *query, size_t length
         memmove(q.name, suffix+1, strlen(suffix+1)+1);
     }
     size_t index = lower(t, q.name);
-    if (index >= t->count || strcmp(t->rows[index].name, q.name)) {
+    if (!t->text || index >= t->count || strcmp(t->text+t->rows[index].name, q.name)) {
         if (marker) {
             /* A stale snapshot must never be confirmed by a wildcard or upstream. */
             if (capacity < q.end) return -1;
@@ -331,19 +357,19 @@ int hosts_answer(const struct host_table *t, const uint8_t *query, size_t length
             memmove(pattern+1, dot, strlen(dot)+1);
             pattern[0] = '*'; candidate = pattern;
             index = lower(t, candidate);
-            if (index < t->count && !strcmp(t->rows[index].name, candidate)) break;
+            if (t->text && index < t->count && !strcmp(t->text+t->rows[index].name, candidate)) break;
         }
     }
     if (q.type != 1 && q.type != 28 && q.type != 64 && q.type != 65 &&
         q.type != 5 && q.type != 255) return 0;
     if (capacity < q.end) return -1;
-    *rule = t->rows[index].name;
+    *rule = t->text+t->rows[index].name;
     memcpy(reply, query, q.end);
     dns_put16(reply+2, (dns_u16(query+2) & 0x0110) | 0x8080);
     memset(reply+6, 0, 6);
     size_t pos = q.end;
     uint16_t count = 0;
-    for (; index < t->count && !strcmp(t->rows[index].name, *rule); index++) {
+    for (; index < t->count && !strcmp(t->text+t->rows[index].name, *rule); index++) {
         const struct host_row *row = &t->rows[index];
         uint16_t type = row->family == 4 ? 1 : 28;
         size_t size = row->family == 4 ? 4 : 16;

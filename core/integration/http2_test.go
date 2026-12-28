@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 package coretest
 
 import (
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +24,9 @@ func TestDoHNegotiation(t *testing.T) {
 	for _, major := range []int{2, 1} {
 		t.Run(fmt.Sprintf("HTTP%d", major), func(t *testing.T) {
 			var probes, rejects atomic.Int32
+			var lock sync.Mutex
+			pending := map[string]int{}
+			multiplexed := false
 			peers := make(chan string, 64)
 			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.ProtoMajor != major || r.Method != "POST" || r.URL.Path != "/dns-query" || r.Header.Get("Content-Type") != "application/dns-message" {
@@ -36,6 +41,16 @@ func TestDoHNegotiation(t *testing.T) {
 					return
 				}
 				name := q.Question[0].Name
+				if strings.HasPrefix(name, "overlap-") {
+					lock.Lock()
+					pending[r.RemoteAddr]++
+					if pending[r.RemoteAddr] > 1 {
+						multiplexed = true
+					}
+					lock.Unlock()
+					defer func() { lock.Lock(); pending[r.RemoteAddr]--; lock.Unlock() }()
+					time.Sleep(90 * time.Millisecond)
+				}
 				switch name {
 				case "reject.test.":
 					rejects.Add(1)
@@ -115,6 +130,30 @@ func TestDoHNegotiation(t *testing.T) {
 			if len(seen) >= 16 {
 				t.Fatal("TLS connection not reused")
 			}
+			if major == 2 {
+				for round := 0; round < 2; round++ {
+					var wg sync.WaitGroup
+					for i := 0; i < 16; i++ {
+						wg.Add(1)
+						go func(i int) {
+							defer wg.Done()
+							name := fmt.Sprintf("overlap-%d-%d.test.", round, i)
+							q := new(dns.Msg).SetQuestion(name, dns.TypeA)
+							a, _, err := (&dns.Client{Timeout: 4 * time.Second}).Exchange(q, addr)
+							if err != nil || a.Rcode != dns.RcodeSuccess || len(a.Answer) != 1 || a.Answer[0].Header().Name != name {
+								t.Errorf("wrong stream for %s: %v %v", name, a, err)
+							}
+						}(i)
+					}
+					wg.Wait()
+				}
+				lock.Lock()
+				ok := multiplexed
+				lock.Unlock()
+				if !ok {
+					t.Fatal("no concurrent streams on any HTTP/2 session")
+				}
+			}
 			// The server expires keep-alive without a Connection: close header.
 			srv.CloseClientConnections()
 			for i := 0; i < 8; i++ {
@@ -126,6 +165,83 @@ func TestDoHNegotiation(t *testing.T) {
 			}
 			check("mime.test.", false)
 		})
+	}
+}
+
+// When the first multiplexed stream reaches its earlier deadline, only that
+// stream may be cancelled; the sibling keeps the working HTTP/2 session and
+// its own later deadline.
+func TestHTTP2SiblingDeadline(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		q := new(dns.Msg)
+		if q.Unpack(b) != nil || len(q.Question) != 1 {
+			w.WriteHeader(400)
+			return
+		}
+		name := q.Question[0].Name
+		switch {
+		case strings.HasPrefix(name, "hold-"):
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(3500 * time.Millisecond):
+			}
+		case strings.HasPrefix(name, "late-"):
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(2850 * time.Millisecond):
+			}
+		}
+		a := new(dns.Msg).SetReply(q)
+		a.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, 1)}}
+		out, _ := a.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		w.Write(out)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	addr, _ := testResolver(t, "", "ca_file "+ca+"\nupstream "+srv.URL+"/dns-query\n")
+	ask := func(name string) (int, error) {
+		q := new(dns.Msg).SetQuestion(name, dns.TypeA)
+		a, _, err := (&dns.Client{Timeout: 5 * time.Second}).Exchange(q, addr)
+		if err != nil {
+			return -1, err
+		}
+		return a.Rcode, nil
+	}
+	if rc, err := ask("warm.test."); rc != 0 || err != nil {
+		t.Fatalf("warm: rc=%d err=%v", rc, err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, _ = ask(fmt.Sprintf("hold-%d.test.", i))
+		}(i)
+	}
+	time.Sleep(250 * time.Millisecond)
+	lateRC := make([]int, 4)
+	lateErr := make([]error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			lateRC[i], lateErr[i] = ask(fmt.Sprintf("late-%d.test.", i))
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < 4; i++ {
+		if lateRC[i] != 0 || lateErr[i] != nil {
+			t.Fatalf("multiplexed sibling failed: late-%d rc=%d err=%v", i, lateRC[i], lateErr[i])
+		}
 	}
 }
 

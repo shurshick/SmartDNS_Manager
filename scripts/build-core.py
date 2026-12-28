@@ -37,8 +37,9 @@ def build(architecture, dependency_root):
     subprocess.run([
         "cmake", "-S", str(ROOT / "core"), "-B", str(build_dir), "-G", "Ninja",
         "-DCMAKE_TOOLCHAIN_FILE=" + str(target / "toolchain.cmake"),
-        "-DCMAKE_BUILD_TYPE=MinSizeRel", "-DOPENSSL_ROOT_DIR=" + str(prefix),
-        "-DOPENSSL_USE_STATIC_LIBS=TRUE", "-DCMAKE_C_FLAGS=-Os -ffunction-sections -fdata-sections",
+        "-DSDM_THIN_LTO=" + ("ON" if architecture in ("mipsle", "mips", "amd64") else "OFF"),
+        "-DCMAKE_BUILD_TYPE=MinSizeRel", "-DCMAKE_C_FLAGS_MINSIZEREL=-Oz -DNDEBUG", "-DOPENSSL_ROOT_DIR=" + str(prefix),
+        "-DOPENSSL_USE_STATIC_LIBS=TRUE", f"-DCMAKE_C_FLAGS=-ffile-prefix-map={ROOT}=. -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables",
         "-DCMAKE_EXE_LINKER_FLAGS=-static -Wl,--gc-sections -s",
     ], env=env, check=True)
     subprocess.run(["cmake", "--build", str(build_dir), "-j", "8"], env=env, check=True)
@@ -49,8 +50,8 @@ def build(architecture, dependency_root):
     temporary.replace(binary)
     shutil.copyfile(build_dir / "test_telemetry_memory", output / "test_telemetry_memory")
     (output / "test_telemetry_memory").chmod(0o755)
-    for check in ("test_dns_restore","test_install_flow","test_ai_dns","test_manager_http","test_source_cache","test_hosts_selection",
-                  "test_dot_relay"):
+    for check in ("test_quic_random","test_dns_restore","test_install_flow","test_ai_dns","test_manager_http","test_source_cache","test_hosts_selection",
+                  "test_dot_relay","test_context_layout","test_dns_wait"):
         shutil.copyfile(build_dir / check,output / check)
         (output / check).chmod(0o755)
     print(f"{architecture}: static C11 core ready", flush=True)

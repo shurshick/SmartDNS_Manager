@@ -10,7 +10,10 @@ struct stream_request {
     int64_t id;
     uint8_t *tx, *rx;
     size_t tx_size, sent, rx_size, rx_capacity;
-    unsigned status;
+    unsigned status, retransmits;
+    uint64_t sent_end, late_since, arrived;
+    unsigned elapsed;
+    uint16_t qtype;
     bool complete, rejected, closed, released, dns_content, sent_body;
 };
 

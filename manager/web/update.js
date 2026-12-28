@@ -9,7 +9,7 @@ function managerUpdatePanel(schedule) {
   const minute = schedule?.minute ?? 240;
   const time = [Math.floor(minute / 60), minute % 60].map(n => String(n).padStart(2, '0')).join(':');
   return `<section class="panel" id="manager-updater">
-    <h2>Обновление менеджера</h2>
+    <h2 data-jump-icon="refresh">Обновление менеджера</h2>
     <p class="muted" data-update-version></p>
     <p class="muted" role="status" aria-live="polite" data-update-message></p>
     <div class="actions">
@@ -37,7 +37,7 @@ function managerUpdatePanel(schedule) {
 
 function managerRemovalPanel() {
   return `<section class="panel">
-    <h2>Полное удаление</h2>
+    <h2 data-jump-icon="trash">Полное удаление</h2>
     <p class="muted">Вместе со SmartDNS удаляются настройки, правила, источники и резервные копии. Перед удалением экспортируйте нужные данные.</p>
     <button type="button" class="danger" id="manager-remove" disabled>Удалить SmartDNS Manager</button>
   </section>`;

@@ -18,14 +18,32 @@ def build():
     WORK.mkdir(parents=True,exist_ok=True);DIST.mkdir(parents=True,exist_ok=True)
     run([sys.executable, ROOT/"scripts/build-core.py"])
 
-def archive(path,files):
+def archive(path,files,*,dense=False):
     # Normalized metadata, LF sources and sorted names make the payload stable.
     import gzip
-    with path.open('wb') as out,gzip.GzipFile(fileobj=out,mode='wb',mtime=0,filename='') as gz,tarfile.open(fileobj=gz,mode='w') as t:
+    raw=io.BytesIO()
+    with tarfile.open(fileobj=raw,mode='w') as t:
         for name,b,mode in sorted(files):
             h=tarfile.TarInfo(name);h.mode=mode;h.mtime=0;h.uid=h.gid=0;h.uname=h.gname=''
             if not isinstance(b,bytes):raise RuntimeError('Only regular package files are allowed')
             h.size=len(b);t.addfile(h,io.BytesIO(b))
+
+    if dense:
+        encoder=shutil.which('7zz') or shutil.which('7z')
+        if not encoder:
+            raise RuntimeError('Install 7zip (7zz or 7z) to build platform packages')
+        data=subprocess.run([encoder,'a','-tgzip','-mx=9','-si','-so','package.gz'],
+                            input=raw.getvalue(),stdout=subprocess.PIPE,check=True).stdout
+        if data[:4]!=b'\x1f\x8b\x08\x00':
+            raise ValueError('Unexpected 7-Zip gzip header')
+        # Strip host OS and timestamp before signing.
+        data=data[:4]+b'\0\0\0\0\x02\xff'+data[10:]
+        if gzip.decompress(data)!=raw.getvalue():
+            raise ValueError('Compressed payload mismatch')
+        path.write_bytes(data)
+    else:
+        with path.open('wb') as out,gzip.GzipFile(filename='',fileobj=out,mode='wb',mtime=0) as gz:
+            gz.write(raw.getvalue())
 
 def sign_archive(path):
     payload = path.read_bytes()
@@ -89,7 +107,8 @@ def package():
             files.append(('bin/smartdns-manager',(WORK/arch/'smartdns-core').read_bytes(),0o755))
             for name in ['smartdns-dns','smartdns-manager']:files.append((f'services/{name}',(ROOT/'packaging'/platform/name).read_bytes(),0o755))
             for name in ['install.sh','uninstall.sh']:files.append((name,(ROOT/'packaging'/name).read_bytes(),0o755))
-            files.extend([('seed/russiafancy.hosts',(ROOT/'packaging/seed/russiafancy.hosts').read_bytes(),0o644),('platform.txt',f'{platform} {arch}\n'.encode(),0o644),('LICENSE',(ROOT/'LICENSE').read_bytes(),0o644),('README.md',(ROOT/'packaging/README.md').read_bytes(),0o644)])
+            readme = (ROOT/'packaging/README.md').read_text(encoding='utf-8')
+            files.extend([('seed/russiafancy.hosts',(ROOT/'packaging/seed/russiafancy.hosts').read_bytes(),0o644),('platform.txt',f'{platform} {arch}\n'.encode(),0o644),('LICENSE',(ROOT/'LICENSE').read_bytes(),0o644),('README.md',readme.replace('@VERSION@', VERSION).encode(),0o644)])
             files.append(('version.txt',f'{VERSION}\n'.encode(),0o644))
             for p in (ROOT/'third_party/licenses').glob('*'):files.append(('licenses/'+p.name,p.read_bytes(),0o644))
             files.append(('certificates/roots.pem',(ROOT/'core/certs/roots.pem').read_bytes(),0o644))
@@ -98,7 +117,7 @@ def package():
             sums={n:sha((WORK/arch/b).read_bytes() if isinstance(b,str) else b) for n,b,_ in files};files.append(('manifest.json',(json.dumps(sums,indent=2,sort_keys=True)+'\n').encode(),0o644))
             sums={n:sha((WORK/arch/b).read_bytes() if isinstance(b,str) else b) for n,b,_ in files};files.append(('SHA256SUMS',''.join(f'{sums[n]}  {n}\n' for n in sorted(sums)).encode(),0o644))
             path = DIST / f'smartdns-manager-v{VERSION}-{platform}-{arch}.tar.gz'
-            archive(path,files)
+            archive(path,files,dense=True)
             if KEY:
                 sign_archive(path)
     archive(DIST/f'smartdns-manager-v{VERSION}-source.tar.gz',list(source_files()))
@@ -155,6 +174,7 @@ def verify():
                 if not p.is_file() or sha(p.read_bytes())!=sha(t.extractfile(member).read()):raise RuntimeError(f'Source archive differs: {member.name}')
     md=[f'# SmartDNS Manager {VERSION}', '',
         'Пакеты содержат DNS и панель на C11, службы, установщики, начальный HOSTS и лицензионные уведомления.', '',
+        f'[Исходники SmartDNS Manager {VERSION}](smartdns-manager-v{VERSION}-source.tar.gz)', '',
         '| Архив | МиБ | SHA-256 |','|---|---:|---|']
     md.extend(f"| [{r['file']}]({r['file']}) | {r['size']/1048576:.2f} | `{r['sha256']}` |" for r in report)
     md += ['', 'Проверки и ограничения описаны в docs/ENGINEERING.md. Публичные файлы проверяются по SHA256SUMS.', '']

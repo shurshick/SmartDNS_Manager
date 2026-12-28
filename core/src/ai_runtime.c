@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "ai_runtime.h"
+#include "cache.h"
 #include <stdlib.h>
 #include <time.h>
 #include <string.h>
@@ -96,14 +97,25 @@ bool flight_exact(const struct dns_flight *f,const uint8_t *query,size_t size) {
     return size>=2 && f->size==size && !memcmp(query+2,f->query+2,size-2);
 }
 
+bool flight_copy(const struct dns_flight *f,const uint8_t *query,size_t size,uint8_t *answer) {
+    if (!f->reply || f->length<12 || size!=f->size) return false;
+    bool exact=flight_exact(f,query,size);
+    if (!exact && !cache_case_match(f->query,query,size,f->reply,f->length)) return false;
+    memcpy(answer,f->reply,f->length);
+    cache_echo_question(query,size,answer,exact);
+    return true;
+}
+
 struct dns_flight *flight_join(unsigned profile,uint64_t generation,const uint8_t *query,
                           size_t size,const uint8_t *ptr_key,size_t key_size,bool *owner) {
     if (owner) *owner=false;
     for (struct dns_flight *f=active;f;f=f->next) {
         if (f->profile!=profile || f->generation!=generation) continue;
-        if (flight_exact(f,query,size) || (key_size && key_size==f->ptr_key_size &&
+        if (flight_exact(f,query,size) ||
+            (!key_size && !f->ptr_key_size && f->size==size && cache_case_match(f->query,query,size,NULL,0)) ||
+            (key_size && key_size==f->ptr_key_size &&
             !memcmp(ptr_key,f->query+f->size,key_size))) {
-            f->refs++;
+            if (++f->refs>f->peak_refs) f->peak_refs=f->refs;
             return f;
         }
     }
@@ -120,9 +132,13 @@ struct dns_flight *flight_join(unsigned profile,uint64_t generation,const uint8_
     active=f;
     f->generation=generation;
     f->profile=profile;
-    f->refs=1;
+    f->refs=f->peak_refs=1;
     *owner=true;
     return f;
+}
+
+unsigned flight_group_size(const struct dns_flight *f) {
+    return f && f->peak_refs ? f->peak_refs : 1;
 }
 
 void flight_release(struct dns_flight *f) {

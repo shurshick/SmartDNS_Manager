@@ -13,7 +13,7 @@ extern int core_validate_file(const char *);
 extern const unsigned char smartdns_builtin_hosts[];
 extern const size_t smartdns_builtin_hosts_size;
 J *m_resources(void) { return process_resources(); }
-J *m_router_resources(void) {
+J *m_router_resources(bool history) {
   J *r = json_object_new_object();
   FILE *f = fopen("/proc/meminfo", "r");
   if (!f) {
@@ -62,8 +62,10 @@ J *m_router_resources(void) {
     fclose(f);
   }
   m_add(r, "uptime_seconds", json_object_new_double(uptime));
-  static uint64_t prev_total, prev_idle;
-  static double cpu = -1;
+  /* Requests must not shorten the five-second sampling interval. */
+  static struct {uint64_t total, idle; double cpu;} clocks[2] = {{0,0,-1},{0,0,-1}};
+  uint64_t prev_total=clocks[history].total, prev_idle=clocks[history].idle;
+  double cpu=clocks[history].cpu;
   uint64_t sums = 0, idle = 0;
   f = fopen("/proc/stat", "r");
   if (f) {
@@ -83,8 +85,10 @@ J *m_router_resources(void) {
              off = idle >= prev_idle ? idle - prev_idle : 0;
     cpu = off < diff ? 100.0 * (double)(diff - off) / (double)diff : 0;
   }
-  prev_total = sums;
-  prev_idle = idle;
+  clocks[history].total = sums;
+  clocks[history].idle = idle;
+  clocks[history].cpu = sums ? cpu : -1;
+  if (!sums) cpu = -1;
   m_add(r, "cpu_percent", cpu < 0 ? NULL : json_object_new_double(cpu));
   return r;
 }

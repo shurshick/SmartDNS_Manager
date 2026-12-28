@@ -139,7 +139,7 @@ int http3_submit(nghttp3_conn *http, struct stream_request *request, const struc
     snprintf(size, sizeof(size), "%zu", request->tx_size);
     nghttp3_nv fields[] = {
         FIELD(":method", "POST"), FIELD(":scheme", "https"),
-        FIELD(":authority", authority), FIELD(":path", server->path),
+        FIELD(":authority", authority), FIELD(":path", upstream_path(server)),
         FIELD("content-type", "application/dns-message"), FIELD("accept", "application/dns-message"),
         FIELD("content-length", size),
     };

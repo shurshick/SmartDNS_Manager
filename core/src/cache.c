@@ -5,18 +5,73 @@
 
 /* Keep short-lived failure markers out of the four-way answer table.
  * The tail is shared by all clients and never holds a reply packet. */
-enum { PTR_SLOTS=16 };
+enum {
+    PTR_SLOTS=16,
+    CACHE_MIN_BYTES=1024*1024, CACHE_MAX_BYTES=8*1024*1024,
+    /* Preserve complete DNS answers and ordinary/EDNS queries up to the
+     * shared-flight query limit. An oversized query cannot fill the cache. */
+    CACHE_ENTRY_BYTES=DNS_MAX_PACKET+4096
+};
 static size_t slots(const struct dns_cache *cache) {
     return cache->capacity ? cache->capacity+PTR_SLOTS : 0;
 }
 
-/* Ignore the transaction ID, retain all other question flags and EDNS options. */
+/* Fold only the uncompressed QNAME. Keep flags, type, class and EDNS
+ * byte-exact except the advertised UDP size in empty EDNS(0). Signed or option-bearing requests retain their full key. */
+static size_t plain_end(const uint8_t *p,size_t n) {
+    if (n<17 || (p[2]&0xf8) || dns_u16(p+4)!=1 || dns_u32(p+6)) return 0;
+    size_t i=12;
+    while (i<n && p[i]) {
+        if (p[i]>63) return 0;
+        i+=1+p[i];
+    }
+    if (i>=n || i>266 || i+5>n) return 0;
+    if (!dns_u16(p+10)) return i+5==n ? i : 0;
+    return dns_u16(p+10)==1 && i+16==n && !p[i+5] && dns_u16(p+i+6)==41 &&
+        !dns_u16(p+i+14) ? i : 0;
+}
+static bool empty_opt(const uint8_t *p,size_t end) {
+    return end && dns_u16(p+10)==1 && !(dns_u32(p+end+10)&~0x8000u);
+}
+static uint8_t fold(uint8_t c) {
+    return c>='A' && c<='Z' ? c+32 : c;
+}
 static uint64_t key_hash(const uint8_t *data, size_t length) {
     uint64_t hash = UINT64_C(14695981039346656037);
+    size_t end=plain_end(data,length);
+    bool opt=empty_opt(data,end);
     for (size_t i = 2; i < length; i++) {
-        hash ^= data[i]; hash *= UINT64_C(1099511628211);
+        if (opt && (i==end+8 || i==end+9)) continue;
+        hash ^= i>=12 && i<end ? fold(data[i]) : data[i];
+        hash *= UINT64_C(1099511628211);
     }
-    return hash;
+    return hash ^ (hash>>32);
+}
+/* A pending exchange has no reply yet. Before echoing a different spelling
+ * require the same uncompressed question in the returned packet too. */
+bool cache_case_match(const uint8_t *key,const uint8_t *query,size_t n,
+                      const uint8_t *reply,size_t len) {
+    if (n<17 || memcmp(key+2,query+2,10)) return false;
+    size_t end=plain_end(query,n);
+    if (!end || end!=plain_end(key,n)) return false;
+    if (empty_opt(query,end)) {
+        if (memcmp(key+end,query+end,8) || memcmp(key+end+10,query+end+10,6)) return false;
+    } else if (memcmp(key+end,query+end,n-end)) return false;
+    if (reply && (len<end+5 || dns_u16(reply+4)!=1 || memcmp(reply+end,query+end,5))) return false;
+    for (size_t i=12;i<end;i++)
+        if (fold(key[i])!=fold(query[i]) || (reply && fold(reply[i])!=fold(query[i]))) return false;
+    return true;
+}
+static bool key_matches(const struct cache_item *item,const uint8_t *query,size_t n) {
+    return !memcmp(item->wire+2,query+2,n-2) ||
+        cache_case_match(item->wire,query,n,item->wire+n,item->answer_size);
+}
+void cache_echo_question(const uint8_t *query,size_t size,uint8_t *answer,bool exact) {
+    dns_put16(answer,dns_u16(query));
+    if (!exact) {
+        size_t end=plain_end(query,size);
+        if (end>12) memcpy(answer+12,query+12,end-12);
+    }
 }
 int cache_init(struct dns_cache *cache, size_t capacity) {
     memset(cache, 0, sizeof(*cache));
@@ -25,41 +80,50 @@ int cache_init(struct dns_cache *cache, size_t capacity) {
     cache->items = calloc(capacity+PTR_SLOTS, sizeof(*cache->items));
     if (!cache->items) return -1;
     cache->capacity = capacity;
+    size_t budget=capacity*1024;
+    cache->budget=budget<CACHE_MIN_BYTES ? CACHE_MIN_BYTES : budget>CACHE_MAX_BYTES ? CACHE_MAX_BYTES : budget;
     return 0;
 }
-void cache_clear(struct dns_cache *cache) {
-    for (size_t i = 0; i < slots(cache); i++) {
-        free(cache->items[i].wire);
-        free(cache->items[i].upstream);
-        memset(&cache->items[i], 0, sizeof(cache->items[i]));
+static size_t entry_bytes(const struct cache_item *item) {
+    return (size_t)item->key_size+item->answer_size;
+}
+static void remove_entry(struct dns_cache *cache,struct cache_item *item) {
+    if (item->wire && item<cache->items+cache->capacity) {
+        cache->bytes-=entry_bytes(item);
+        cache->used--;
     }
-    cache->used = cache->cursor = 0;
+    free(item->wire); free(item->upstream);
+    memset(item,0,sizeof(*item));
+}
+void cache_clear(struct dns_cache *cache) {
+    for (size_t i=0;i<slots(cache);i++) remove_entry(cache,&cache->items[i]);
+    cache->bytes=cache->used=cache->cursor=0;
 }
 void cache_clear_ai(struct dns_cache *cache,unsigned profile) {
     if (!profile) return;
     for (size_t i=0;i<cache->capacity;i++) {
         struct cache_item *item=&cache->items[i];
         if (!item->wire || item->owner_profile!=profile) continue;
-        free(item->wire);
-        free(item->upstream);
-        memset(item,0,sizeof(*item));
-        cache->used--;
+        remove_entry(cache,item);
     }
+}
+static time_t grace_window(const struct cache_item *item) {
+    time_t ttl=item->expires-item->created;
+    return ttl>=150 ? 300 : ttl*2;
 }
 static bool discard_expired(const struct cache_item *item,time_t now) {
-    unsigned grace=item->ai_profile ? 600 : item->normal_stale ? 60 : 0;
+    time_t grace=item->optimistic ? grace_window(item) : item->ai_profile ? 600 : item->normal_stale ? 60 : 0;
     return now>=item->expires && now-item->expires>=grace;
 }
-void cache_prune(struct dns_cache *cache,time_t now) {
-    for (size_t i=0;i<slots(cache);i++) {
+static void prune_entries(struct dns_cache *cache,time_t now,size_t count) {
+    for (size_t i=0;i<count;i++) {
         struct cache_item *item=&cache->items[i];
         if (item->wire && (now<item->created ||
-            discard_expired(item,now))) {
-            free(item->wire); free(item->upstream);
-            memset(item,0,sizeof(*item));
-            if (i<cache->capacity) cache->used--;
-        }
+            discard_expired(item,now))) remove_entry(cache,item);
     }
+}
+void cache_prune(struct dns_cache *cache,time_t now) {
+    prune_entries(cache,now,slots(cache));
 }
 void cache_free(struct dns_cache *cache) {
     cache_clear(cache); free(cache->items); memset(cache, 0, sizeof(*cache));
@@ -71,22 +135,49 @@ static struct cache_item *find(struct dns_cache *cache, const uint8_t *query,
     for (size_t i = 0; i < 4 && i < cache->capacity; i++) {
         struct cache_item *item = &cache->items[(hash+i)%cache->capacity];
         if (item->wire && item->hash == hash && item->key_size == size &&
-            !memcmp(item->wire+2, query+2, size-2)) return item;
+            key_matches(item,query,size)) return item;
     }
     return NULL;
 }
 void cache_forget(struct dns_cache *cache,const uint8_t *query,size_t length) {
     struct cache_item *item=find(cache,query,length,key_hash(query,length));
     if (!item) return;
-    free(item->wire);
-    free(item->upstream);
-    memset(item,0,sizeof(*item));
-    cache->used--;
+    remove_entry(cache,item);
 }
 
-/* Reuse existing bounded cache slots. Never extend signed answers, CD/DO
- * requests, negative results, or messages with client-specific EDNS options. */
-static void mark_address(struct dns_cache *cache,const uint8_t *query,size_t length,unsigned profile) {
+/* The original wire key is kept intact for lookup, replay and replacement.
+ * Accept one canonical subnet, padding and an empty TCP keepalive request. */
+enum { HAS_ECS=1, HAS_PADDING=2, HAS_KEEPALIVE=4 };
+static int refresh_options(const uint8_t *p,size_t n,size_t pos) {
+    if (dns_u32(p+6)) return -1;
+    if (pos==n) return dns_u16(p+10) ? -1 : 0;
+    if (dns_u16(p+10)!=1 || n-pos<11 || p[pos] || dns_u16(p+pos+1)!=41 ||
+        dns_u32(p+pos+5) || pos+11+dns_u16(p+pos+9)!=n) return -1;
+    int seen=0;
+    for (pos+=11;pos<n;) {
+        if (n-pos<4) return -1;
+        unsigned code=dns_u16(p+pos),len=dns_u16(p+pos+2);
+        pos+=4;
+        if (len>n-pos) return -1;
+        int kind;
+        if (code==8) {
+            if (len<4 || p[pos+3]) return -1;
+            unsigned family=dns_u16(p+pos),bits=p[pos+2];
+            if ((family!=1 && family!=2) || bits>(family==1 ? 32U : 128U) ||
+                len!=4+(bits+7)/8 || ((bits%8) && (p[pos+len-1] & (255u>>(bits%8))))) return -1;
+            kind=HAS_ECS;
+        } else if (code==12) kind=HAS_PADDING;
+        else if (code==11 && !len) kind=HAS_KEEPALIVE;
+        else return -1;
+        if (seen & kind) return -1;
+        seen|=kind;
+        pos+=len;
+    }
+    return seen;
+}
+
+/* Keep the stricter outage-only and DNS-AI rules unchanged. */
+static void mark_address(struct dns_cache *cache,const uint8_t *query,size_t length,unsigned profile,int *options) {
     struct cache_item *item=find(cache,query,length,key_hash(query,length));
     if (item) {
         item->owner_profile=(uint8_t)profile;
@@ -96,10 +187,13 @@ static void mark_address(struct dns_cache *cache,const uint8_t *query,size_t len
     if (!item || length>512 || (query[3]&16)) return;
     struct dns_question q;
     if (dns_question(query,length,&q) || q.class_id!=1 || (q.type!=1 && q.type!=28)) return;
-    if (length!=q.end && (length!=q.end+11 || query[q.end] || dns_u16(query+q.end+1)!=41 ||
+    if (options) {
+        *options=refresh_options(query,length,q.end);
+        if (*options<0) return;
+    } else if (length!=q.end && (length!=q.end+11 || query[q.end] || dns_u16(query+q.end+1)!=41 ||
         dns_u32(query+q.end+5) || dns_u16(query+q.end+9))) return;
     const uint8_t *r=item->wire+length;
-    size_t n=item->size-length;
+    size_t n=item->answer_size;
     if ((r[3]&63) || !dns_u16(r+6) || dns_question(r,n,&q)) return;
     size_t pos=q.end;
     bool address=false;
@@ -119,10 +213,10 @@ static void mark_address(struct dns_cache *cache,const uint8_t *query,size_t len
     }
 }
 void cache_mark_ai(struct dns_cache *cache,const uint8_t *query,size_t length,unsigned profile) {
-    if (profile) mark_address(cache,query,length,profile);
+    if (profile && profile<DNS_AI_PROFILE_COUNT) mark_address(cache,query,length,profile,NULL);
 }
 void cache_mark_normal(struct dns_cache *cache,const uint8_t *query,size_t length) {
-    if (length>=12 && !(query[3]&0x30)) mark_address(cache,query,length,0);
+    if (length>=12 && !(query[3]&0x30)) mark_address(cache,query,length,0,NULL);
 }
 
 static int stale_address(struct dns_cache *cache,const uint8_t *query,size_t size,unsigned profile,
@@ -130,11 +224,11 @@ static int stale_address(struct dns_cache *cache,const uint8_t *query,size_t siz
     struct cache_item *item=find(cache,query,size,key_hash(query,size));
     if (!item || item->ai_profile!=profile || (!profile && !item->normal_stale) ||
         now<item->expires || discard_expired(item,now)) return 0;
-    *length=item->size-size;
+    *length=item->answer_size;
     memcpy(answer,item->wire+size,*length);
     uint32_t ttl;
     if (dns_age(answer,*length,UINT32_MAX,&ttl)) return 0;
-    dns_put16(answer,dns_u16(query));
+    cache_echo_question(query,item->key_size,answer,!memcmp(item->wire+2,query+2,item->key_size-2));
     item->refresh=profile!=0;
     return 1;
 }
@@ -189,18 +283,58 @@ int cache_get(struct dns_cache *cache, const uint8_t *query, size_t length,
               uint8_t *answer, size_t *answer_length, time_t now) {
     struct cache_item *item = find(cache, query, length, key_hash(query, length));
     if (!item || now < item->created || now >= item->expires) return 0;
-    size_t size = item->size-item->key_size;
+    size_t size = item->answer_size;
     memcpy(answer, item->wire+item->key_size, size);
     uint32_t ttl;
     if (dns_age(answer, size, (uint32_t)(now-item->created), &ttl)) return 0;
-    dns_put16(answer, dns_u16(query));
+    cache_echo_question(query,item->key_size,answer,!memcmp(item->wire+2,query+2,item->key_size-2));
     *answer_length = size;
     return 1;
+}
+/* Evict by earliest expiration, including ties as needed. Selecting the
+ * expiration cutoff avoids a full scan for every small victim when one
+ * large reply enters a cache with many slots. Only run under byte pressure. */
+static void evict_to_fit(struct dns_cache *cache,size_t payload) {
+    size_t room=cache->budget-payload;
+    if (cache->bytes<=room) return;
+    size_t need=cache->bytes-room,oldest_bytes=0;
+    time_t first=0,last=0;
+    for (size_t i=0;i<cache->capacity;i++) {
+        const struct cache_item *item=&cache->items[i];
+        if (!item->wire) continue;
+        if (!oldest_bytes) first=last=item->expires;
+        if (item->expires<first) { first=item->expires; oldest_bytes=0; }
+        if (item->expires==first) oldest_bytes+=entry_bytes(item);
+        if (item->expires>last) last=item->expires;
+    }
+    if (oldest_bytes<need) {
+        while (first<last) {
+            /* The unsigned distance also handles signed time_t values. */
+            time_t middle=first+(time_t)(((uint64_t)last-(uint64_t)first)/2);
+            size_t found=0;
+            for (size_t i=0;i<cache->capacity && found<need;i++) {
+                const struct cache_item *item=&cache->items[i];
+                if (item->wire && item->expires<=middle) found+=entry_bytes(item);
+            }
+            if (found>=need) last=middle;
+            else first=middle+1;
+        }
+    }
+    for (size_t i=0;i<cache->capacity;i++) {
+        struct cache_item *item=&cache->items[i];
+        if (item->wire && item->expires<first) { cache->evicted++; remove_entry(cache,item); }
+    }
+    for (size_t i=0;i<cache->capacity && cache->bytes>room;i++) {
+        struct cache_item *item=&cache->items[i];
+        if (item->wire && item->expires==first) { cache->evicted++; remove_entry(cache,item); }
+    }
 }
 int cache_store(struct dns_cache *cache, const uint8_t *query, size_t length,
                 const uint8_t *answer, size_t answer_length, time_t now, uint32_t max_ttl) {
     if (!cache->capacity || length < 12 || answer_length < 12 ||
         length > DNS_MAX_PACKET || answer_length > DNS_MAX_PACKET) return 0;
+    size_t payload=length+answer_length;
+    if (payload>CACHE_ENTRY_BYTES || payload>cache->budget) return 0;
     unsigned flags = dns_u16(answer+2), rcode = flags & 15;
     if ((flags & 0x0200) || (rcode != 0 && rcode != 3)) return 0;
     /* NODATA needs an authority SOA. A referral, bare NOERROR or an
@@ -225,7 +359,7 @@ int cache_store(struct dns_cache *cache, const uint8_t *query, size_t length,
         }
         if (!soa_ttl) return 0;
     }
-    uint8_t *data = malloc(length+answer_length);
+    uint8_t *data = malloc(payload);
     if (!data) return -1;
     memcpy(data, query, length);
     uint32_t ttl;
@@ -249,11 +383,16 @@ int cache_store(struct dns_cache *cache, const uint8_t *query, size_t length,
         }
     }
     if (!victim) { free(data); return -1; }
-    if (!victim->wire) cache->used++;
-    free(victim->wire);
-    free(victim->upstream);
-    *victim = (struct cache_item){.wire=data,.size=length+answer_length,.key_size=length,
+    if (cache->bytes-entry_bytes(victim)>cache->budget-payload)
+        prune_entries(cache,now,cache->capacity);
+    if (victim->wire && victim->expires>now && victim->hash!=hash) cache->evicted++;
+    remove_entry(cache,victim);
+    evict_to_fit(cache,payload);
+    if (cache->bytes>cache->budget-payload) { free(data); return -1; }
+    *victim = (struct cache_item){.wire=data,.answer_size=(uint16_t)answer_length,.key_size=(uint16_t)length,
                                 .hash=hash,.created=now,.expires=now+ttl};
+    cache->used++;
+    cache->bytes+=payload;
     return 1;
 }
 
@@ -331,8 +470,7 @@ int cache_ptr_failure(struct dns_cache *cache,const uint8_t *query,size_t length
     if (!copy) return -1;
     memcpy(copy,key,n);
     char *source=strdup(server ? server : "");
-    free(item->wire);
-    free(item->upstream);
+    remove_entry(cache,item);
     *item=(struct cache_item){.wire=copy,.key_size=n,.created=now,
                               .expires=now+(max_ttl<5 ? max_ttl : 5),.upstream=source};
     cache->cursor=(size_t)(item-cache->items-cache->capacity+1)%PTR_SLOTS;
@@ -365,4 +503,104 @@ int cache_client_reply(struct dns_cache *cache,const struct dns_question *q,cons
     if (origin) *origin="ptr_failure";
     if (upstream) *upstream=item->upstream ? item->upstream : "";
     return 1;
+}
+/* Only a locally validated insecure address on the default route qualifies.
+ * Keep outage-only stale answers and DNS-AI on their own policies. */
+void cache_allow_refresh(struct dns_cache *cache,const uint8_t *query,size_t n,bool recurrent) {
+    if (n<12 || dns_u16(query+2)!=0x0100) { cache->skip_flags++; return; }
+    int options=0;
+    mark_address(cache,query,n,0,&options);
+    if (options<0) { cache->skip_edns++; return; }
+    struct cache_item *item=find(cache,query,n,key_hash(query,n));
+    if (!item || !item->normal_stale) { cache->skip_answer++; return; }
+    item->normal_stale=false;
+    if (item->expires-item->created<5) { cache->skip_ttl++; return; }
+    item->optimistic=true;
+    cache->eligible++;
+    if (options & HAS_ECS) cache->with_ecs++;
+    if (options & HAS_PADDING) cache->with_padding++;
+    /* A proxy can hide all fresh repeats. Reward a real post-expiry request
+     * for one cycle only. A speculative refresh never feeds itself. */
+    if (recurrent) { item->hits=2; cache->recurrent++; }
+}
+
+bool cache_refresh_demand(struct dns_cache *cache,const uint8_t *query,size_t n,uint64_t id) {
+    struct cache_item *item=find(cache,query,n,key_hash(query,n));
+    return item && id && item->refresh_id==id && item->pending;
+}
+
+/* Count one lookup per client at ingress, never worker retries or probes. */
+int cache_lookup(struct dns_cache *cache,const struct dns_question *q,const uint8_t *query,
+                 size_t n,uint8_t *answer,size_t *size,time_t now,const char **origin,const char **upstream) {
+    int hit=cache_client_reply(cache,q,query,n,answer,size,now,origin,upstream);
+    struct cache_item *item=find(cache,query,n,key_hash(query,n));
+    if (hit) {
+        cache->fresh++;
+        if (item && item->optimistic && item->hits<2) item->hits++;
+        return 1;
+    }
+    if (item && now>=item->expires) {
+        if (item->optimistic && !discard_expired(item,now)) {
+            memcpy(answer,item->wire+n,item->answer_size);
+            uint32_t ttl;
+            if (!dns_age(answer,item->answer_size,UINT32_MAX,&ttl)) {
+                *size=item->answer_size;
+                cache_echo_question(query,n,answer,false);
+                if (origin) *origin="stale";
+                if (upstream) *upstream=item->upstream ? item->upstream : "";
+                item->pending=true;
+                cache->stale++;
+                return 1;
+            }
+        }
+        cache->expired++;
+    }
+    cache->misses++;
+    return 0;
+}
+
+/* Called under cache_lock. Rotate through bounded slices, never queue more
+ * than two low priority refreshes. A replacement gets a new identity. */
+uint64_t cache_take_refresh(struct dns_cache *cache,time_t now,uint8_t **query,size_t *size) {
+    if (!cache->used || cache->active>=2) return 0;
+    for (size_t i=0;i<cache->capacity && i<4096;i++) {
+        struct cache_item *item=&cache->items[cache->scan++];
+        if (cache->scan==cache->capacity) cache->scan=0;
+        if (!item->optimistic || item->refresh_id || now<item->retry_at || discard_expired(item,now)) continue;
+        time_t left=item->expires-now;
+        /* Count a missed window once, even if a stale client arrives later.
+         * Expired entries cannot become fresh again without replacement. */
+        if (left<=0 && item->hits<2) {
+            cache->skip_cold++;
+            item->hits=UINT8_MAX;
+        }
+        if (!item->pending && (item->hits<2 || left<=0 || left>30 ||
+            left>(item->expires-item->created)/5)) continue;
+        *query=malloc(item->key_size);
+        if (!*query) return 0;
+        *size=item->key_size;
+        memcpy(*query,item->wire,*size);
+        if (!item->pending) cache->prefetch++;
+        item->refresh_id=++cache->serial;
+        cache->active++;
+        cache->refreshes++;
+        return item->refresh_id;
+    }
+    return 0;
+}
+bool cache_refresh_current(struct dns_cache *cache,const uint8_t *query,size_t n,uint64_t id) {
+    struct cache_item *item=find(cache,query,n,key_hash(query,n));
+    return item && id && item->refresh_id==id;
+}
+void cache_refresh_done(struct dns_cache *cache,const uint8_t *query,size_t n,uint64_t id,time_t now,bool saved) {
+    cache->active--;
+    if (saved) cache->updated++;
+    else cache->failed++;
+    struct cache_item *item=find(cache,query,n,key_hash(query,n));
+    if (item && item->refresh_id==id) {
+        item->refresh_id=0;
+        item->pending=false;
+        item->retry_at=now+5;
+        item->hits=now>=item->expires ? UINT8_MAX : 0;
+    }
 }

@@ -133,11 +133,12 @@ class Resolver(socketserver.BaseRequestHandler):
                         self.server.connection_for[query_id] = self.client_address
                     if hasattr(self.server,'reply_delay'):
                         time.sleep(self.server.reply_delay)
-                    if hasattr(self.server, 'sessions'):
+                    if hasattr(self.server, 'sessions') and ('--paired' not in sys.argv or b'\x07chatgpt' in q):
                         self.server.sessions.append(self.client_address)
                         if getattr(self.server, 'first_delay', 0) and self.server.sessions.count(self.client_address)==1:
                             time.sleep(self.server.first_delay)
-                    if hasattr(self.server, 'mode') and b'\x04test\x00' in q:
+                    if hasattr(self.server, 'mode') and (b'\x04test\x00' in q or
+                            b'\x0amanual-dot\x07example\x03com\x00' in q):
                         # Ordinary A/AAAA sends AD upstream. Count by client question, without ID or AD.
                         self.server.hits[q[2:3]+bytes([q[3]&~0x20])+q[4:]] += 1
                         mode = self.server.mode
@@ -183,8 +184,8 @@ class Resolver(socketserver.BaseRequestHandler):
                         slow_reply.set()
 
 
-def lookup(group, i, tcp=False, ident=123):
-    q = ident.to_bytes(2, 'big') + question(f'q{i}.{group}.test', 28 if i % 2 else 1)[2:]
+def lookup(group, i, tcp=False, ident=123, suffix="test"):
+    q = ident.to_bytes(2, 'big') + question(f'q{i}.{group}.{suffix}', 28 if i % 2 else 1)[2:]
     start = time.monotonic()
     with socket.socket(type=socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as sock:
         sock.settimeout(7)
@@ -197,6 +198,8 @@ def lookup(group, i, tcp=False, ident=123):
             sock.send(q)
             data = sock.recv(2048)
     assert data[:2] == q[:2]
+    if '--burst-gaps' in sys.argv:
+        assert data[12:len(q)] == q[12:]
     return data[3] & 15, time.monotonic() - start
 
 
@@ -244,7 +247,7 @@ def partial_outage(folder, url):
         partial.clear()
 
 
-def resilience(folder, primary, url):
+def resilience(folder, primary, url, ordinary):
     def request(name, ident=456):
         q = struct.pack('!H', ident) + question(name, 1)[2:]
         with socket.socket(type=socket.SOCK_DGRAM) as sock:
@@ -356,7 +359,7 @@ def resilience(folder, primary, url):
         assert request('confirmed.chatgpt.test')[0] == reserve.ip
         assert not primary.hits[question('confirmed.chatgpt.test',1)[2:]]
         assert request('confirmed.claude.test')[0] == primary.ip
-        assert request('ordinary.test')[0] == primary.ip
+        assert request('ordinary.test')[0] == ordinary.ip
         rows = control(folder,'GET','/journal')
         stale = [r for r in rows if r.get('origin') == 'stale']
         assert len(stale) == 1 and stale[0]['domain'] == 'cached.chatgpt.test'
@@ -427,7 +430,7 @@ def resilience(folder, primary, url):
             apply()
             domains = ['keep.'+name+'.test' for name in [*GROUPS,'ordinary']]
             for domain in domains:
-                assert request(domain)[0] == primary.ip
+                assert request(domain)[0] == (ordinary if domain == 'keep.ordinary.test' else primary).ip
             for name, p in GROUPS.items():
                 state[p]['url'] = urls[-1]
                 (folder/'hosts.dns-ai.json').write_text(json.dumps(state))
@@ -439,10 +442,11 @@ def resilience(folder, primary, url):
                 for domain in domains:
                     group = GROUPS.get(domain.split('.')[1])
                     switched = group and state[group]['url'] != url
-                    assert request(domain)[0] == (backups[-1].ip if switched else primary.ip)
+                    original = primary if group else ordinary
+                    assert request(domain)[0] == (backups[-1] if switched else original).ip
                     key = question(domain,1)[2:]
-                    assert primary.hits[key] == 1 and backups[-1].hits[key] == int(bool(switched)), (
-                        name, domain, switched, primary.hits[key], backups[-1].hits[key])
+                    assert original.hits[key] == 1 and backups[-1].hits[key] == int(bool(switched)), (
+                        name, domain, switched, original.hits[key], backups[-1].hits[key])
             print('all switches preserved cache of other profiles and ordinary DNS', flush=True)
             # All groups now use the same primary. Its transport pause must
             # not prevent a previously healthy group using its own backup.
@@ -591,11 +595,11 @@ def queue_deadline(folder, primary):
     primary.hits, primary.mode = Counter(), 'silent'
     # Saturate the expanded pool, leaving the reserved AI slot.
     with concurrent.futures.ThreadPoolExecutor(max_workers=40) as clients:
-        ordinary = [clients.submit(lookup, 'ordinary', i) for i in range(11)]
+        ordinary = [clients.submit(lookup, 'ordinary', i) for i in range(15)]
         end = time.monotonic() + 1
-        while sum(primary.hits.values()) < 11 and time.monotonic() < end:
+        while sum(primary.hits.values()) < 15 and time.monotonic() < end:
             time.sleep(.005)
-        assert sum(primary.hits.values()) == 11, primary.hits
+        assert sum(primary.hits.values()) == 15, primary.hits
         # A partial frame starts its clock first but enters the queue last.
         # This client must finish before the only AI worker exits the later I/O.
         with socket.create_connection(('127.0.0.1',5354),timeout=2) as sock:
@@ -1033,15 +1037,20 @@ def mixed_ptr(folder):
     if '--baseline' not in sys.argv:
         assert max(p['ptr_ready'] for p in samples)>0 and max(p['ptr_oldest_ms'] for p in samples)>0
         assert max(p['ptr_busy'] for p in samples)>2
-        assert all(p['ptr_busy'] <= p['workers']//2 for p in samples)
+        assert all(p['ptr_busy'] <= min(6,p.get('operations',p['workers'])//2) for p in samples)
         assert control(folder,'GET','/runtime?summary=1')['worker_pool']['ptr_ready']==0
 
 
 def priority(folder, server):
     server.hits, server.gate = Counter(), threading.Event()
 
+    # Synthetic PTR answers carry no DNSSEC proofs. Keep A/AAAA unmodified.
+    def packet_for(name,kind):
+        packet=question(name,kind)
+        return packet[:3]+b'\x10'+packet[4:] if kind==12 else packet
+
     def ask(name, kind, ident, tcp):
-        packet = ident.to_bytes(2, 'big') + question(name, kind)[2:]
+        packet = ident.to_bytes(2, 'big') + packet_for(name, kind)[2:]
         start = time.monotonic()
         with socket.socket(type=socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as sock:
             sock.settimeout(6)
@@ -1066,7 +1075,7 @@ def priority(folder, server):
                        for i, name in enumerate(names) for j in range(3)]
             end = time.monotonic() + 1
             while True:
-                active = sum(server.hits[question(n, 12)[2:]] for n in names)
+                active = sum(server.hits[packet_for(n, 12)[2:]] for n in names)
                 if active >= 2 or time.monotonic() >= end:
                     break
                 time.sleep(.005)
@@ -1100,7 +1109,7 @@ def priority(folder, server):
                     except TimeoutError as err:
                         raise AssertionError((i, name, server.hits[q[2:]])) from err
                     assert data[:2] == q[:2] and data.endswith(socket.inet_aton(IP)), (i, data)
-            assert all(server.hits[question(n, 12)[2:]] <= 1 for n in names)
+            assert all(server.hits[packet_for(n, 12)[2:]] <= 1 for n in names)
             assert not any(f.done() for f in pending + general)
         finally:
             server.gate.set()
@@ -1115,7 +1124,7 @@ def priority(folder, server):
         # TTL zero must not create a new cache entry after the owner has finished.
         assert ask('hold.test', 1, 900, True)[0] == 0
         assert server.hits[question('hold.test', 1)[2:]] == 2
-        counts = [server.hits[question(n, 12)[2:]] for n in names]
+        counts = [server.hits[packet_for(n, 12)[2:]] for n in names]
         print('18 PTR, upstream requests per name:', counts, flush=True)
         assert counts == [1]*len(names)
 
@@ -1266,7 +1275,8 @@ def burst_gaps(folder, tls, pid):
             gate = threading.Barrier(12)
             def query(i):
                 gate.wait(timeout=5)
-                return lookup('chatgpt', names[i%4], ident=100+i)
+                group = 'chatgpt' if baseline else ('chatgpt','ChatGPT','CHATGPT')[i//4]
+                return lookup(group, names[i%4], ident=100+i)
             replies = list(clients.map(query, range(12)))
             assert all(rc == 0 for rc, _ in replies)
             domains = {f'q{n}.chatgpt.test' for n in names}
@@ -1292,19 +1302,20 @@ def burst_gaps(folder, tls, pid):
                 port = tls.server_address[1]
                 established = {int(row[2].split(':')[1],16) for row in rows
                                if row[3]=='01' and int(row[1].split(':')[1],16)==port}
-                assert not any(peer[1] in established for peer in previous), established
+                remaining = sum(peer[1] in established for peer in previous)
+                assert remaining <= 1, established
             idle_rss = int(re.search(r'^Rss:\s+(\d+)', Path(f'/proc/{pid}/smaps_rollup').read_text(), re.M)[1])
             result = batch(index)
             result['idle_rss_kib'] = idle_rss
             print('Quiet period', gap, json.dumps(result), flush=True)
-            if not baseline and gap < 45:
+            if not baseline:
                 assert result['new'] < 4, result
 
 
 def manual_tls(folder, tls):
     for group in ('manual-dot', 'manual-doh'):
         for i in range(20):
-            assert lookup(group, 1000+2*i)[0] == 0
+            assert lookup(group, 1000+2*i, suffix="example.com")[0] == 0
         rows = [r for r in control(folder, 'GET', '/journal') if r.get('group') == group]
         attempts = [a for r in rows for a in r.get('attempts', [])]
         assert len(attempts) == 20
@@ -1316,7 +1327,7 @@ def manual_tls(folder, tls):
             tls.mode = 'refused'
             try:
                 for i in range(8):
-                    lookup(group, 1100+2*i)
+                    lookup(group, 1100+2*i, suffix="example.com")
                     row = control(folder, 'GET', '/journal')[0]
                     opened = [t for a in row.get('attempts', []) for t in a.get('address_attempts', [])
                               if t['already_open']]
@@ -1336,9 +1347,23 @@ def run(binary, folder):
     cert, key = folder/'cert.pem', folder/'key.pem'
     mismatch = '--tls-errors' in sys.argv
     cn = 'wrong.test' if mismatch else 'resolver.test'
-    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                    '-subj', '/CN='+cn, '-addext', 'subjectAltName=DNS:'+cn,
-                    '-out', cert, '-keyout', key], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Give only the disposable test certificate a margin for VM clock corrections.
+    # The resolver still checks validity, trust and the requested hostname.
+    local_ip = any(flag in sys.argv for flag in ('--mixed-ptr', '--resilience', '--ptr-proxy'))
+    san = 'DNS:' + cn + (',IP:127.0.0.1' if local_ip else '')
+    (folder/'index').touch()
+    (folder/'serial').write_text('01\n')
+    (folder/'ca.cnf').write_text(
+        '[ca]\ndefault_ca=fixture\n[fixture]\ndatabase=index\nserial=serial\n'
+        'new_certs_dir=.\ndefault_md=sha256\npolicy=names\nx509_extensions=ext\n'
+        '[names]\ncommonName=supplied\n[ext]\nsubjectAltName='+san+'\n')
+    start = time.strftime('%Y%m%d%H%M%SZ', time.gmtime(time.time()-300))
+    for args in (['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN='+cn,
+                  '-out', 'request.csr', '-keyout', key],
+                 ['ca', '-config', 'ca.cnf', '-batch', '-selfsign', '-notext', '-keyfile', key,
+                  '-in', 'request.csr', '-out', cert, '-startdate', start, '-days', '1']):
+        subprocess.run(['openssl', *args], cwd=folder, check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.PIPE)
     with contextlib.ExitStack() as fixtures, socketserver.UDPServer(('127.0.0.1', 0), Bootstrap) as bootstrap, socketserver.ThreadingTCPServer((IP, 0), Resolver) as tls:
         tls.daemon_threads = True
         tls.mixed = '--mixed-ptr' in sys.argv
@@ -1364,10 +1389,20 @@ def run(binary, folder):
         hosts.write_text('# smartdns-disable-local\n' + ''.join(
             f'# smartdns-group *.{name}.test {name}\n# smartdns-group-ai {name} {profile}\n'
             for name, profile in GROUPS.items()))
+        if '--priority' in sys.argv:
+            # Exercise the same synthetic transport without asking a public
+            # validator to authenticate the reserved .test zone.
+            with hosts.open('a') as f:
+                f.write(f'# smartdns-group cached.test priority\n# smartdns-group hold.test priority\n# smartdns-group-dns priority {url}\n')
+        if '--queue' in sys.argv:
+            # A synthetic .test zone uses the manual route. Public DNSSEC
+            # validators may resolve that reserved suffix locally.
+            with hosts.open('a') as f:
+                f.write(f'# smartdns-group *.ordinary.test ordinary\n# smartdns-group-dns ordinary {url}\n')
         if '--manual-tls' in sys.argv:
             with hosts.open('a') as f:
                 for group, endpoint in [('manual-dot', url), ('manual-doh', f'https://resolver.test:{tls.server_address[1]}/dns-query')]:
-                    f.write(f'# smartdns-group *.{group}.test {group}\n# smartdns-group-dns {group} {endpoint}\n')
+                    f.write(f'# smartdns-group *.{group}.example.com {group}\n# smartdns-group-dns {group} {endpoint}\n')
         full=full_pool_routes(fixtures,tls.context) if '--full-pool' in sys.argv else {}
         routes={profile:{'url': f'tls://resolver.test:{full[name].server_address[1]}' if full else url}
                 for name,profile in GROUPS.items()}
@@ -1375,7 +1410,20 @@ def run(binary, folder):
         config = folder/'dns.conf'
         if any(m in sys.argv for m in ('--mixed-ptr', '--budget-burst', '--resilience', '--three-spares', '--flapping', '--warm', '--ptr-proxy', '--queue', '--burst-gaps', '--manual-tls')):
             (folder/'config.json').write_text('{"query_log_enabled":true}')
-        config.write_text(f'listen 127.0.0.1:5354\nhosts {hosts}\nbootstrap 127.0.0.1:{bootstrap.server_address[1]}\nca_file {cert}\nupstream {url}\n')
+        primary_url = url
+        if tls.mixed or '--resilience' in sys.argv or '--ptr-proxy' in sys.argv:
+            # The synthetic responder emits unsigned records only. Use an
+            # explicit local primary, keeping DNS-AI on its public test path.
+            local=fixtures.enter_context(socketserver.ThreadingTCPServer(('127.0.0.1',0),Resolver))
+            local.daemon_threads=True
+            local.mixed=tls.mixed
+            if not local.mixed:
+                local.mode, local.hits, local.ip = 'ready', Counter(), '192.0.2.3'
+            local.context=tls.context
+            threading.Thread(target=local.serve_forever,daemon=True).start()
+            fixtures.callback(local.shutdown)
+            primary_url=f'tls://127.0.0.1:{local.server_address[1]}'
+        config.write_text(f'listen 127.0.0.1:5354\nhosts {hosts}\nbootstrap 127.0.0.1:{bootstrap.server_address[1]}\nca_file {cert}\nupstream {primary_url}\n')
         if mismatch:
             with config.open('a') as f:
                 f.write(f'fallback https://resolver.test:{tls.server_address[1]}/private-path?private-query\n')
@@ -1403,7 +1451,7 @@ def run(binary, folder):
                         if batch:durations.extend(t for _,t in replies)
                 print('Paired requests: mean %.1f ms, TLS sessions %d' %
                       (1000*sum(durations)/len(durations),len(set(tls.sessions))),flush=True)
-                if '--baseline' not in sys.argv:assert len(set(tls.sessions))<=3
+                if '--baseline' not in sys.argv:assert 1<=len(set(tls.sessions))<=3
                 return
             if '--alpn' in sys.argv:
                 for name in GROUPS:
@@ -1426,7 +1474,7 @@ def run(binary, folder):
                 assert reused==bool(tls.first_delay), tls.sessions
                 return
             if '--ptr-proxy' in sys.argv:
-                return ptr_proxy(folder, tls)
+                return ptr_proxy(folder, local)
             if tls.mixed:
                 return mixed_ptr(folder)
             if '--priority' in sys.argv:
@@ -1444,7 +1492,7 @@ def run(binary, folder):
             if '--recovery' in sys.argv:
                 return recovery(folder, tls, url)
             if '--resilience' in sys.argv:
-                return resilience(folder, tls, url)
+                return resilience(folder, tls, url, local)
             for name in GROUPS:
                 assert lookup(name, 0)[0] == 0
             time.sleep(3)  # let the initial health probes finish

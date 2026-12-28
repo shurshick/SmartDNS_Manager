@@ -20,6 +20,52 @@
 #undef getifaddrs
 #undef freeifaddrs
 #include <assert.h>
+#include <errno.h>
+#include <sys/stat.h>
+
+static const char *watched_path;
+static mode_t publish_mode;
+static unsigned publications;
+static bool fail_exec_mode;
+int test_rename(const char *from, const char *to) {
+  if (watched_path && !strcmp(to, watched_path)) {
+    struct stat st;
+    assert(!stat(from, &st) && (st.st_mode & 0777) == publish_mode);
+    publications++;
+  }
+  return rename(from, to);
+}
+int test_fchmod(int fd, mode_t mode) {
+  if (fail_exec_mode && mode == 0755) {
+    errno = EIO;
+    return -1;
+  }
+  return fchmod(fd, mode);
+}
+
+static void test_publish_modes(struct installation *i, const char *dir) {
+  char src[128], dst[128];
+  snprintf(src, sizeof(src), "%s/src", dir);
+  snprintf(dst, sizeof(dst), "%s/dst", dir);
+  snprintf(i->package, sizeof(i->package), "%s", dir);
+  assert(!m_write(src, "old", 3));
+  watched_path = dst;
+  publish_mode = 0600;
+  assert(!upgrade_copy(src, dst, false));
+  publish_mode = 0755;
+  assert(!copy_file(i, "src", dst));
+  assert(!upgrade_copy(src, dst, true));
+  assert(!m_write(src, "replacement", 11));
+  fail_exec_mode = true;
+  assert(copy_file(i, "src", dst));
+  assert(upgrade_copy(src, dst, true));
+  fail_exec_mode = false;
+  struct stat st;
+  assert(publications == 3 && !stat(dst, &st) && st.st_size == 3 && (st.st_mode & 0777) == 0755);
+  watched_path = NULL;
+  i->package[0] = 0;
+  assert(!unlink(src) && !unlink(dst));
+}
 
 /* A failed cleanup must not start a service or reach verification. */
 int m_service(struct manager *m,const char *op) { (void)m;(void)op;abort(); }
@@ -34,11 +80,19 @@ static const char *profile_config=NULL;
 static bool client_fixture=false, client_bound=false, fail_save=false;
 static unsigned client_writes=0, client_saves=0;
 static unsigned transports=2,queries=0,starts=0,stops=0;
+static bool opkg_override, override_commands[3], fail_restart;
+static unsigned override_calls, fail_override, config_reads, fail_read, dnsmasq_restarts;
+static bool cache_fixture, ignore_restore;
 int fake_getifaddrs(struct ifaddrs **out) { *out=NULL;return 0; }
 void fake_freeifaddrs(struct ifaddrs *out) { (void)out; }
 int fake_access(const char *path,int mode) { (void)path;(void)mode;return 0; }
 int fake_exec(const char *path,char *const args[],struct buffer *out,unsigned seconds) {
   (void)seconds;
+  if (!strcmp(path,"/etc/init.d/dnsmasq")) {
+    assert(args[1] && !strcmp(args[1],"restart") && !args[2]);
+    dnsmasq_restarts++;
+    return fail_restart ? -1 : 0;
+  }
   if(!strcmp(path,"test-dns")) {
     if(!strcmp(args[1],"isolation-off") || !strcmp(args[1],"isolation")) {
       if(!strcmp(args[1],"isolation-off")) assert(!args[2]);
@@ -51,6 +105,7 @@ int fake_exec(const char *path,char *const args[],struct buffer *out,unsigned se
     return 0;
   }
   const char *cmd=args[2];assert(cmd);
+  if (cache_fixture) assert(strcmp(cmd,"system configuration save"));
   if (client_fixture) {
     if (!strcmp(cmd,"show running-config")) {
       char data[1024];
@@ -84,7 +139,20 @@ int fake_exec(const char *path,char *const args[],struct buffer *out,unsigned se
            !strcmp(cmd,"no ip name-server 192.0.2.1:5354"));
   if(!strcmp(cmd,"show running-config")) {
     const char *config="dns-proxy\n    https upstream https://1.1.1.1/dns-query dnsm\n    tls upstream 8.8.8.8 853 sni dns.google spki ABC\n";
+    if (!cache_fixture) return m_buffer(out,config,strlen(config));
+    if (++config_reads == fail_read) return -1;
+    const char *setting = opkg_override ? "  opkg dns-override \t\r\n" :
+        "no opkg dns-override\n! opkg dns-override\nopkg dns-override extra\n";
+    if (m_buffer(out,setting,strlen(setting))) return -1;
     return m_buffer(out,config,strlen(config));
+  }
+  if (!strcmp(cmd,"opkg dns-override") || !strcmp(cmd,"no opkg dns-override")) {
+    assert(override_calls < 3);
+    bool enabled = !strcmp(cmd,"opkg dns-override");
+    override_commands[override_calls++] = enabled;
+    if (override_calls == fail_override) return -1;
+    if (!ignore_restore || override_calls != 2) opkg_override = enabled;
+    return 0;
   }
   if(!strcmp(cmd,"show ip name-server")) {
     const char *config=registered?"server:\n address: 192.0.2.1\n port: 5354\n service: Dns::Manager\n":"server:\n address: 8.8.8.8\n global: 0\n service: Dns::Manager\n";
@@ -163,8 +231,49 @@ static void test_wrt_watch(void) {
   json_object_put(report);
 }
 
+static void test_flush_router_dns_cache(void) {
+  struct installation i = {0};
+  cache_fixture = true;
+  i.keenetic = true;
+  for (int k = 0; k < 2; k++) {
+    opkg_override = k != 0;
+    override_calls = config_reads = 0;
+    assert(!flush_router_dns_cache(&i));
+    assert(config_reads == 2 && override_calls == 2);
+    assert(override_commands[0] == !k && override_commands[1] == !!k);
+    assert(opkg_override == !!k);
+  }
+  for (fail_override = 1; fail_override <= 2; fail_override++) {
+    override_calls = 0;
+    assert(flush_router_dns_cache(&i) != 0);
+    assert(override_calls == 3 && !override_commands[0] && override_commands[1]);
+    assert(override_commands[2] && opkg_override);
+  }
+  fail_override = 0;
+  opkg_override = false;
+  for (fail_read = 1; fail_read <= 2; fail_read++) {
+    override_calls = config_reads = 0;
+    assert(flush_router_dns_cache(&i) != 0);
+    assert(override_calls == (fail_read == 1 ? 0u : 3u) && !opkg_override);
+  }
+  fail_read = 0;
+  override_calls = 0;
+  ignore_restore = true;
+  assert(flush_router_dns_cache(&i) != 0);
+  assert(override_calls == 3 && !override_commands[2] && !opkg_override);
+  ignore_restore = false;
+
+  i.keenetic = false;
+  assert(!flush_router_dns_cache(&i) && dnsmasq_restarts == 1);
+  fail_restart = true;
+  assert(flush_router_dns_cache(&i) != 0 && dnsmasq_restarts == 2);
+  fail_restart = false;
+  cache_fixture = false;
+}
+
 int main(void) {
   test_wrt_watch();
+  test_flush_router_dns_cache();
   for (int k=0;k<2;k++) {
     struct installation fixture={0};
     fixture.keenetic=k!=0;
@@ -199,6 +308,7 @@ int main(void) {
   m_add(checks,"8.8.8.8:53",entry);m_add(i.owner,"recovery_transports",checks);
   char dir[]="/tmp/sdm-defaults-XXXXXX";
   assert(mkdtemp(dir));
+  test_publish_modes(&i, dir);
   snprintf(i.m.conf,sizeof(i.m.conf),"%s/dns.conf",dir);
   unsetenv("SDM_INITIAL_UPSTREAM");
   assert(!initial_config(&i));

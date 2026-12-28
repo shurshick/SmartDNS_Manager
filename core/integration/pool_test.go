@@ -122,17 +122,18 @@ func TestPoolLoad(t *testing.T) {
 				pool, _ := r["worker_pool"].(map[string]any)
 				if pool != nil {
 					peak := pool["peak"].(float64)
-					if peak < 4 || peak > 12 || (mode == "repeat" || mode == "ptr") && peak != 4 {
+					operations := pool["peak_operations"].(float64)
+					if peak != 4 || operations < 4 || operations > 16 || (mode == "repeat" || mode == "ptr") && operations != 4 {
 						t.Errorf("wrong worker count %v", peak)
 					}
 					if mode == "burst" && n == 128 && os.Getenv("SDM_POOL_IDLE") != "" {
-						if peak != 12 {
+						if operations != 16 {
 							t.Errorf("peak %v", peak)
 						}
 						time.Sleep(33 * time.Second)
 						idle := readNetwork(t, client)
 						t.Logf("idle rssKiB=%v pool=%v", idle["rss_kib"], idle["worker_pool"])
-						if idle["worker_pool"].(map[string]any)["workers"] != float64(4) || !ask("after.test.", 1) {
+						if idle["worker_pool"].(map[string]any)["operations"] != float64(4) || !ask("after.test.", 1) {
 							t.Error("idle shrink failed")
 						}
 					}

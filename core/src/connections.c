@@ -1,40 +1,43 @@
 /* SPDX-License-Identifier: MIT */
 #include "dns_internal.h"
 
-/* A DNS-AI connection has exactly one owner. Only idle sessions are shared.
- * Keep extra TLS sessions from concurrent exchanges in a bounded shared pool.
- * Never do network I/O or release a TLS/QUIC session under the pool lock. */
+/* Only idle handles live here. QUIC shares streams inside quic.c. Never do I/O
+ * under the pool lock. */
 enum { AI_NORMAL_SLOTS=4, AI_IDLE_SLOTS=AI_NORMAL_SLOTS+DNS_AI_SERVICE_COUNT };
 struct spare_slot { char url[251]; uint64_t retry_at; };
 static struct spare_slot spares[DNS_AI_SERVICE_COUNT];
-enum { BURST_START=AI_IDLE_SLOTS+4, ROUTE_SLOTS=BURST_START+WORKER_MAX-1 };
+enum { ORDINARY_SLOTS=8, BURST_START=AI_IDLE_SLOTS+ORDINARY_SLOTS,
+       ROUTE_SLOTS=BURST_START+WORKER_MAX-1 };
 static struct upstream *idle_routes[ROUTE_SLOTS];
 static pthread_mutex_t idle_lock=PTHREAD_MUTEX_INITIALIZER;
 
 static void dispose_route(struct upstream *s) {
     if (s) { upstream_free(s); free(s); }
 }
-static unsigned ready_slot(const char *url,bool ai) {
+static unsigned ready_slot(const char *url,bool ai,bool short_idle) {
     uint64_t now=dns_now_ms();
-    for (unsigned i=0;i<ROUTE_SLOTS;i++) {
+    unsigned first=ai ? 0 : AI_IDLE_SLOTS;
+    unsigned end=ai ? ROUTE_SLOTS : BURST_START;
+    for (unsigned i=first;i<end;i++) {
         struct upstream *s=idle_routes[i];
-        if (!s || s->public_only!=ai || strcmp(s->url,url)) continue;
+        if (!s || s->public_only!=ai || (!ai && s->short_idle!=short_idle) ||
+            strcmp(s->url,url)) continue;
         uint64_t idle_ms=upstream_idle_ms(s,i>=BURST_START);
-        if (now<=s->last_used+idle_ms) return i;
+        if (idle_ms && now<s->last_used+idle_ms) return i;
     }
     return ROUTE_SLOTS;
 }
 
 bool ai_route_ready(const char *url) {
     pthread_mutex_lock(&idle_lock);
-    bool ready=ready_slot(url,true)!=ROUTE_SLOTS;
+    bool ready=ready_slot(url,true,false)!=ROUTE_SLOTS;
     pthread_mutex_unlock(&idle_lock);
     return ready;
 }
-struct upstream *take_route(const char *url,bool ai) {
+static struct upstream *take_idle_route(const char *url,bool ai,bool short_idle) {
     struct upstream *s=NULL;
     pthread_mutex_lock(&idle_lock);
-    unsigned i=ready_slot(url,ai);
+    unsigned i=ready_slot(url,ai,short_idle);
     if (i<ROUTE_SLOTS) {
         s=idle_routes[i];
         idle_routes[i]=NULL;
@@ -47,6 +50,9 @@ struct upstream *take_route(const char *url,bool ai) {
     pthread_mutex_unlock(&idle_lock);
     return s;
 }
+struct upstream *take_route(const char *url,bool ai) {
+    return take_idle_route(url,ai,true);
+}
 
 static unsigned free_or_oldest(unsigned first,unsigned end) {
     unsigned oldest=first;
@@ -58,17 +64,32 @@ static unsigned free_or_oldest(unsigned first,unsigned end) {
 }
 void return_route(struct upstream *s) {
     if (!s->tls && !s->quic) { dispose_route(s); return; }
+    if (!s->public_only && stopping) { dispose_route(s); return; }
     pthread_mutex_lock(&idle_lock);
     unsigned first=s->public_only ? 0 : AI_IDLE_SLOTS;
     unsigned end=s->public_only ? AI_NORMAL_SLOTS : BURST_START;
     unsigned slot=free_or_oldest(first,end);
     for (unsigned i=first;i<end;i++) {
-        if (idle_routes[i] && !strcmp(idle_routes[i]->url,s->url)) {
+        if (idle_routes[i] && (s->public_only || idle_routes[i]->short_idle==s->short_idle) &&
+            !strcmp(idle_routes[i]->url,s->url)) {
             slot=i;
             break;
         }
     }
-    for (unsigned i=0;s->public_only && i<DNS_AI_SERVICE_COUNT;i++) {
+    if (!s->public_only) {
+        struct upstream *old=idle_routes[slot];
+        if (old && old->short_idle==s->short_idle && !strcmp(old->url,s->url) &&
+            (!s->quic || (old->quic && quic_idle_ms(old->quic) && old->last_used>=s->last_used))) {
+            pthread_mutex_unlock(&idle_lock);
+            dispose_route(s);
+            return;
+        }
+        idle_routes[slot]=s;
+        pthread_mutex_unlock(&idle_lock);
+        dispose_route(old);
+        return;
+    }
+    for (unsigned i=0;i<DNS_AI_SERVICE_COUNT;i++) {
         if (!strcmp(spares[i].url,s->url)) {
             slot=AI_NORMAL_SLOTS+i;
             s->short_idle=false;
@@ -77,7 +98,7 @@ void return_route(struct upstream *s) {
     }
     if (idle_routes[slot] && !strcmp(idle_routes[slot]->url,s->url)) {
         if (s->tls) slot=free_or_oldest(BURST_START,ROUTE_SLOTS);
-        else if (slot<end && slot>=first) {
+        else if (slot<end) {
             unsigned matches=0,empty=ROUTE_SLOTS;
             for (unsigned i=first;i<end;i++) {
                 if (!idle_routes[i]) empty=i;
@@ -91,46 +112,97 @@ void return_route(struct upstream *s) {
     pthread_mutex_unlock(&idle_lock);
     dispose_route(old);
 }
-/* Share the last successful DoT fallback across ordinary DNS workers.
- * Transfer ownership, never let two threads touch the same SSL object. */
-static struct upstream *reserve_dot;
-void take_reserve_dot(struct upstream *s) {
-    if (s->tls) return;
+/* Keep one DoT fallback socket per parallel validator. Only the owner
+ * touches SSL. Discard excess sockets outside the pool lock. */
+enum { DOT_SLOTS=sizeof(void*)==4 ? 3 : 6 };
+static struct upstream *reserve_dot[DOT_SLOTS];
+/* Called with idle_lock held. */
+static unsigned ready_dot(const char *url) {
+    unsigned best=DOT_SLOTS;
+    uint64_t now=dns_now_ms();
+    for (unsigned i=0;i<DOT_SLOTS;i++) {
+        struct upstream *s=reserve_dot[i];
+        if (s && now<=s->last_used+upstream_idle_ms(s,false) && !strcmp(s->url,url) &&
+            (best==DOT_SLOTS || s->last_used>reserve_dot[best]->last_used)) best=i;
+    }
+    return best;
+}
+bool ordinary_ready(const char *url,bool short_idle,bool reserve) {
     pthread_mutex_lock(&idle_lock);
-    struct upstream *idle=reserve_dot;
-    if (idle && !strcmp(idle->url,s->url)) reserve_dot=NULL;
-    else idle=NULL;
+    bool ready=reserve ? ready_dot(url)!=DOT_SLOTS : ready_slot(url,false,short_idle)!=ROUTE_SLOTS;
     pthread_mutex_unlock(&idle_lock);
-    if (!idle) return;
-    struct upstream_health health=s->health;
-    upstream_disconnect(s);
-    *s=*idle;
-    s->health=health;
-    free(idle);
+    return ready;
 }
 
-void park_reserve_dot(struct upstream *s) {
-    if (!s->tls || s->health.failed) return;
-    struct upstream *idle=malloc(sizeof(*idle));
-    if (!idle) return;
-    *idle=*s;
-    s->tls=NULL;
-    s->fd=-1;
+/* Preserve the caller's URL, health and trace. The first address belongs
+ * to the socket, so move the address list and its lifetime with it. */
+static void move_session(struct upstream *to,struct upstream *from) {
+    to->tls=from->tls;
+    to->quic=from->quic;
+    to->fd=from->fd;
+    to->quic_port=from->quic_port;
+    to->last_used=from->last_used;
+    to->isolation_mark=from->isolation_mark;
+    memcpy(to->addresses,from->addresses,sizeof(to->addresses));
+    to->address_count=from->address_count;
+    to->address_expires=from->address_expires;
+    from->tls=NULL; from->quic=NULL; from->fd=-1;
+}
+
+struct upstream *take_session(struct upstream *s,bool reserve) {
+    struct upstream *idle;
+    if (reserve) {
+        pthread_mutex_lock(&idle_lock);
+        unsigned best=ready_dot(s->url);
+        idle=best<DOT_SLOTS ? reserve_dot[best] : NULL;
+        if (idle) reserve_dot[best]=NULL;
+        pthread_mutex_unlock(&idle_lock);
+    } else {
+        idle=take_idle_route(s->url,false,s->short_idle);
+    }
+    if (idle) move_session(s,idle);
+    /* Reuse the detached entry when the exchange returns the session. */
+    return idle;
+}
+
+void park_session(struct upstream *s,struct upstream *idle,bool reserve) {
+    if ((!s->tls && !s->quic) || (reserve && s->health.failed) || stopping) {
+        upstream_disconnect(s);
+        dispose_route(idle);
+        return;
+    }
+    if (idle) move_session(idle,s);
+    else {
+        idle=malloc(sizeof(*idle));
+        if (!idle) { upstream_disconnect(s); return; }
+        *idle=*s;
+        upstream_retain_url(idle);
+        idle->trace=NULL;
+        s->tls=NULL; s->quic=NULL; s->fd=-1;
+    }
+    if (!reserve) { return_route(idle); return; }
     pthread_mutex_lock(&idle_lock);
-    struct upstream *old=reserve_dot;
-    reserve_dot=idle;
+    unsigned slot=0;
+    for (unsigned i=0;i<DOT_SLOTS;i++) {
+        if (!reserve_dot[i]) { slot=i; break; }
+        if (reserve_dot[i]->last_used<reserve_dot[slot]->last_used) slot=i;
+    }
+    struct upstream *old=reserve_dot[slot];
+    reserve_dot[slot]=idle;
     pthread_mutex_unlock(&idle_lock);
     dispose_route(old);
 }
 
 void maintain_routes(bool shutdown_pool) {
-    pthread_mutex_lock(&idle_lock);
-    struct upstream *idle=reserve_dot;
-    if (idle && (shutdown_pool || dns_now_ms()>idle->last_used+90000U)) reserve_dot=NULL;
-    else idle=NULL;
-    pthread_mutex_unlock(&idle_lock);
-    dispose_route(idle);
     uint64_t now=dns_now_ms();
+    for (unsigned i=0;i<DOT_SLOTS;i++) {
+        pthread_mutex_lock(&idle_lock);
+        struct upstream *idle=reserve_dot[i];
+        if (idle && (shutdown_pool || now>idle->last_used+upstream_idle_ms(idle,false))) reserve_dot[i]=NULL;
+        else idle=NULL;
+        pthread_mutex_unlock(&idle_lock);
+        dispose_route(idle);
+    }
     for (unsigned i=0;i<ROUTE_SLOTS;i++) {
         pthread_mutex_lock(&idle_lock);
         struct upstream *s=idle_routes[i];
@@ -163,7 +235,7 @@ static void list_spares(const struct host_table *hosts,struct spare_list *list) 
         unsigned rank=0;
         for (unsigned j=0;j<AI_STANDBYS;j++) {
             const char *url=hosts->ai_standby[i][j];
-            if (!url || hosts->ai_standby_until[i][j]<=wall || ai_blocked(&circuits[i].reserve[j],now))
+            if (!url || hosts->ai_standby_until[i][j]<=wall || ai_blocked(&ai_states[i]->circuit.reserve[j],now))
                 continue;
             if (rank++!=depth) continue;
             unsigned k=0;
@@ -232,7 +304,7 @@ void prepare_spare(struct configuration *config,const struct host_table *hosts,u
     struct bootstrap_servers boot={config->bootstrap_addresses,config->bootstrap_count};
     /* Optional setup can outlast a client, but must not occupy the fourth
      * worker for a full scheduled-probe timeout when a standby is unreachable. */
-    int rc=upstream_exchange(s,&boot,*config->cafile ? config->cafile : NULL,
+    int rc=upstream_exchange(s,&boot,*config->settings->cafile ? config->settings->cafile : NULL,
                              question,size,answer,&length,dns_now_ms()+1500U);
     if (!rc && !stopping && (s->tls || s->quic) && !(answer[3]&15)) {
         list_spares(hosts,&list);
@@ -245,27 +317,4 @@ void prepare_spare(struct configuration *config,const struct host_table *hosts,u
         }
     }
     dispose_route(s);
-}
-
-void maintain_connections(struct configuration *config, bool service_quic) {
-    uint64_t now=dns_now_ms();
-    if (config->route_server) {
-        struct upstream *server = config->route_server;
-        if (server->last_used && now - server->last_used > 12000) {
-            upstream_free(server);
-            free(server);
-            config->route_server = NULL;
-        } else if (service_quic && server->quic) {
-            quic_maintain(server);
-        }
-    }
-    for (unsigned pool=0;pool<3;pool++) {
-        struct upstream *list=pool==0 ? config->upstreams : pool==1 ? config->fallbacks : config->gateways;
-        size_t count=pool==0 ? config->upstream_count : pool==1 ? config->fallback_count : config->gateway_count;
-        for (size_t i=0;i<count;i++) {
-            if (list[i].last_used && now-list[i].last_used>(list[i].short_idle ? 12000U : 90000U))
-                upstream_disconnect(&list[i]);
-            else if (service_quic && list[i].quic) quic_maintain(&list[i]);
-        }
-    }
 }

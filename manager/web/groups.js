@@ -97,21 +97,12 @@ function groupMark(id){
  const symbol=brand && brand!=='openrouter' ? 'brand-'+brand : 'i-layers';
  return `<span class="group-mark" data-brand="${brand}" aria-hidden="true"><svg width="20" height="20"><use href="#${symbol}"/></svg></span>`;
 }
-function alignGroupSummaries(grid){
- const summaries=Array.from(grid.querySelectorAll('.rule-group-summary'));
- const observer=new ResizeObserver(()=>{
-  if(!grid.isConnected){observer.disconnect();return}
-  const height=Math.max(...summaries.map(summary=>summary.offsetHeight));
-  grid.style.setProperty('--group-summary-height',height+'px');
- });
- for(const summary of summaries)observer.observe(summary);
-}
 async function groupsPage(){
  const groups=cfg.groups||[],assignments=cfg.rule_groups||{},changes=await pageRead('group-changes');
  if(page!=='groups')return;
  const presets=Object.entries(aiGroupPresets).map(([id,preset])=>{
   const exists=groups.some(g=>g.id===id);
-  return ob(groupMark(id)+(exists?'Дополнить: ':'Добавить: ')+esc(preset.name),'preset-group','data-id="'+id+'"');
+  return ob(groupMark(id)+`<span>${esc(preset.name)}<small>${exists?'Дополнить':'Добавить'}</small></span>`,'preset-group','data-id="'+id+'"');
  }).join('');
  const summaries=new Map();
  for(const domain in assignments){
@@ -137,9 +128,8 @@ async function groupsPage(){
  }).join('');
  $('#content').innerHTML=`<section class="panel group-presets"><div class="panel-head"><h2>Готовые группы</h2>${applyButton()}</div>
   <div class="actions">${presets}</div><details><summary>Как выбирается DNS</summary><p class="muted">Сначала применяются включённые записи HOSTS, затем DNS группы. Для остальных доменов используется основной DNS-профиль. В режиме Cloudflare Gateway запросы через отдельный DNS группы обходят фильтрацию Gateway.</p></details></section>
-  <div class="panel-head"><h2>Мои группы</h2>${ob('＋ Создать группу','new-group')}</div><div class="group-grid rule-group-grid">${cards}</div>
+  <div class="panel-head"><h2>Мои группы</h2>${ob('＋ Создать группу','new-group')}</div><div class="rule-group-grid">${cards||'<p class="empty">Групп пока нет. Создайте группу или выберите готовую.</p>'}</div>
   <details class="panel" id="imported-group-panel"><summary>Группы из источников</summary><div id="imported-groups" class="group-grid"></div></details>`;
- alignGroupSummaries(document.querySelector('.rule-group-grid'));
  await refreshAiGroups();
 }
 document.addEventListener('toggle',event=>{

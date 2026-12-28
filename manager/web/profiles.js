@@ -37,8 +37,62 @@ function profileCard(p,main=false){
    ${main?'':ob('Удалить','profile-delete',attr+(users.length?' disabled title="Сначала переназначьте группы"':''),'small danger')}</div>
  </section>`;
 }
+function routeDiagram(p,live){
+ const rows=live?.upstreams||[],up=rows.filter(s=>s.state==='up').length;
+ const primary=p.upstreams||[],reserve=p.fallbacks||[];
+ const shown=[...primary.slice(0,3),...reserve.slice(0,Math.max(0,3-primary.length))];
+ const device=status.platform?.split(' / ')[0]||'Роутер';
+ const priority=status.dot_priority==='fallback'?'используется штатный DNS':
+  status.dot_priority==='active' && device==='OpenWrt'?'приоритет через dnsmasq':'';
+ const dot=status.dot_address && status.dot_priority!=='off';
+ const dotLabel=status.dot_priority==='active'?'Приоритет DoT':
+  status.dot_priority==='mixed'?'DoT вместе с другими DNS':
+  status.dot_priority==='fallback'?'DoT не используется':'DoT · статус неизвестен';
+ const entries=shown.map((url,i)=>{
+  const main=i<primary.length;
+  const item=rows.find(s=>s.server===url && s.pool!=='group' && (s.pool==='reserve')!==main);
+  const latency=item?.state==='up' && Number.isFinite(item.latency_ms) && item.latency_ms>=0?item.latency_ms:null;
+  return {url,main,item,latency};
+ });
+ const scale=Math.max(250,...entries.map(e=>e.latency||0));
+ const nodes=entries.map(({url,main,item,latency},i)=>{
+  const label=serverLabel(url,item?.transport);
+  const state=item?.state==='up'?'Доступен':item?.state==='down'?'Недоступен':'Нет данных';
+  const role=main?'Основной':'Резерв';
+  const timing=latency===null?state:ms(latency);
+  return `<a class="route-node ${main?'main-path':'backup-path'}" href="#dns?profile=main" title="${esc(url)} · ${state}" aria-label="${label.name}, ${role}, ${label.protocol}, ${timing}">
+   <b>${icon(main?'shield':i===1?'cloud':'server')}${label.name}</b>
+   <span class="route-role">${role}</span><span>${label.protocol}</span>
+   <span class="route-delay ${item?.state==='down'?'route-down':''}">${latency===null?'':`<meter min="0" max="${scale}" value="${latency}" aria-hidden="true"></meter>`}<strong>${timing}</strong></span></a>`;
+ }).join('');
+ const time=live?.now?new Date(live.now).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'';
+ return `<section class="route-diagram">
+  <div class="route-head"><div><h2>Маршрут DNS</h2><span>Основной профиль · ${p.mode==='gateway'?'Cloudflare Gateway':'обычный DNS'}${priority?' · '+priority:''}</span></div>
+   <a href="#dns" class="${rows.length&&up===rows.length?'route-up':''}">${rows.length?'● '+up+' из '+rows.length+' доступны':'Состояние серверов →'}</a>
+   <span>${time?'Снимок в '+time:'Нет данных проверки'}</span></div>
+  <div class="route-flow">
+   <div class="route-local">
+    <div class="route-node">${icon('monitor')}<span><b>Домашняя сеть</b><small>${live?.total!=null?'Запросов · '+num(live.total):'Нет статистики'}</small></span></div>
+    <div class="route-hub route-node">${icon('router')}<span><b>SmartDNS · ${esc(device)}</b><small>Служба · ${esc(status.dns_address||'Адрес неизвестен')}</small>
+     ${dot?`<small class="route-priority">${dotLabel} · ${esc(status.dot_address)}</small>`:''}</span></div>
+   </div>
+   <div class="branches">${nodes?`<div class="route-columns" aria-hidden="true"><span>Сервер</span><span>Роль</span><span>Протокол</span><span>Задержка</span></div>${nodes}`:'Серверы не настроены'}</div>
+  </div>
+  <div class="route-key"><span>Основные · ${primary.length} &nbsp; Резервные · ${reserve.length}</span>
+   <a href="#dns?profile=main">${shown.length?'Все серверы профиля ('+(primary.length+reserve.length)+')':'Настроить серверы'} →</a></div>
+ </section>`;
+}
+async function refreshRoute(){
+ const current=$('.route-diagram');
+ if(!current)return;
+ const live=await pageRead('runtime?limit=1&summary=1').catch(()=>null);
+ if(!current.isConnected || page!=='profiles')return;
+ const template=document.createElement('template');
+ template.innerHTML=routeDiagram(mainProfile(dnsDraft),live);
+ patchLiveNode(current,template.content.firstElementChild);
+}
 function renderProfiles(){
- $('#content').innerHTML=profileTabs()+'<div class="profile-grid">'+
+ $('#content').innerHTML=profileTabs()+routeDiagram(mainProfile(dnsDraft))+'<div class="profile-grid">'+
   profileCard(mainProfile(dnsDraft),true)+namedProfiles().map(p=>profileCard(p)).join('')+'</div>';
 }
 async function profilesPage(){
@@ -47,6 +101,7 @@ async function profilesPage(){
  profileState=state;
  dnsDraft=p;
  renderProfiles();
+ await refreshRoute();
 }
 function profileForm(id,copy=false,source){
  const p=source||namedProfile(id)||{name:'',server_selection:'ordered',upstreams:[],fallbacks:[]};

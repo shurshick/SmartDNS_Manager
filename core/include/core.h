@@ -79,15 +79,17 @@ enum dns_failure_kind { DNS_FAILURE_STOP, DNS_FAILURE_OPAQUE, DNS_FAILURE_TEMPOR
 enum dns_failure_kind dns_classify_servfail(const uint8_t *packet, size_t length);
 unsigned dns_validation_ede(const uint8_t *packet, size_t length);
 bool dns_service_marker(const char *name);
+size_t dns_watchdog_tag(uint8_t packet[512],size_t length);
+bool dns_watchdog_query(const uint8_t *packet,size_t length,size_t end);
 bool dns_public_address(const char *address);
 
 struct host_row {
-    char *name;
+    uint32_t name; /* Offset in host_table.text (at most 64 MiB). */
     uint8_t address[16];
     uint8_t family;
 };
 struct host_meta {
-    char *name, *value;
+    uint32_t name, value;
     char kind;
 };
 struct host_table {

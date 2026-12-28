@@ -98,7 +98,7 @@ static bool wrt_engine_alive(uint8_t *wire) {
   strcpy(name,line+8);
   for (int tcp=0; tcp<=1; ++tcp) {
     size_t n=0;
-    if (m_dns("127.0.0.1:5354",name,1,tcp!=0,wire,&n) || n<16 ||
+    if (m_watchdog_dns(name,tcp!=0,wire,&n) || n<16 ||
         (dns_u16(wire+2)&15) || dns_u16(wire+6)!=1 ||
         memcmp(wire+n-4,"\1\0\0\1",4)) return false;
   }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 package coretest
 
 import (
@@ -92,7 +93,11 @@ func TestBootstrapTCPWhenUDPDoesNotRespond(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	client.Timeout = 8 * time.Second
-	r, _, err := client.Exchange(new(dns.Msg).SetQuestion("tcp-bootstrap.test.", dns.TypeA), address)
+	q := new(dns.Msg).SetQuestion("tcp-bootstrap.test.", dns.TypeA)
+	// The fixture upstream rotates the fake answer without DNSSEC proofs;
+	// CD keeps local validation out of the TCP bootstrap path under test.
+	q.CheckingDisabled = true
+	r, _, err := client.Exchange(q, address)
 	if err != nil || r == nil || r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 || calls.Load() == 0 {
 		t.Fatalf("TCP bootstrap: %v %v calls=%d log=%s", r, err, calls.Load(), log.String())
 	}

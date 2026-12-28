@@ -333,9 +333,22 @@ const char *watchdog_state(const struct configuration *c,uint64_t now) {
 
 void record_health(struct upstream_health *target,const struct upstream_health *sample) {
     target->checked=sample->checked;
+    /* Wall timestamps are for display. A clock correction must never
+     * make a just-observed timeout or successful reply appear stale. */
+    target->observed_ms=dns_now_ms();
     target->latency_ms=sample->latency_ms;
+    if (sample->wire.measured) {
+        target->wire=sample->wire;
+        if ((sample->wire.type==1 || sample->wire.type==28) && (!sample->failed || sample->timed_out))
+            reply_sample(&target->replies[sample->wire.type==28],sample->wire.reply_ms,
+                         sample->timed_out,target->observed_ms);
+    }
     if (!sample->failed) {
         unsigned ms=sample->latency_ms>3000 ? 3000 : (unsigned)sample->latency_ms;
+        if (sample->connect_ms && sample->connect_ms<=3000)
+            target->setup_ms=target->setup_ms ? (3*target->setup_ms+sample->connect_ms+2)/4 : sample->connect_ms;
+        unsigned reply=sample->exchange_ms && sample->exchange_ms<=3000 ? sample->exchange_ms : ms;
+        target->reply_ms=target->reply_ms ? (3*target->reply_ms+reply+2)/4 : reply;
         target->success_ms=target->success_ms ? (3*target->success_ms+ms+2)/4 : ms;
     }
     target->checks++;
@@ -347,7 +360,11 @@ void record_health(struct upstream_health *target,const struct upstream_health *
     target->reused=sample->reused;
     target->connected=sample->connected;
     if (sample->connect_ms) target->connect_ms=sample->connect_ms;
-    if (sample->failed) { target->failures++; target->last_failure=sample->last_failure; }
+    if (sample->failed) {
+        target->failures++;
+        time_t failed=sample->checked ? sample->checked : sample->last_failure;
+        if (failed>target->last_failure) target->last_failure=failed;
+    }
     else target->last_success=sample->last_success;
 }
 /* Keep the most recent probe failure across successful client requests.
@@ -377,16 +394,14 @@ void log_probe(const struct upstream *server,const char *pool,size_t index) {
 
 /* Caller holds health_lock. A successful primary probe restores normal order.
  * Expire old timeouts even when periodic probes are disabled. */
-bool recent_primary_timeout(const struct upstream_health *h,time_t now) {
-    double age=difftime(now,h->last_failure);
-    return h->failed && h->timed_out && age>=0 && age<=15;
+bool recent_primary_timeout(const struct upstream_health *h,uint64_t now) {
+    return h->failed && h->timed_out && now-h->observed_ms<=15000;
 }
-bool recent_reserve_success(const struct upstream_health *h,time_t now) {
-    double age=difftime(now,h->last_success);
-    return upstream_dnssec_status(h,dns_now_ms())!=DNSSEC_REJECTED &&
-        !h->failed && h->last_success && age>=0 && age<=60;
+bool recent_reserve_success(const struct upstream_health *h,uint64_t now) {
+    return upstream_dnssec_status(h,now)!=DNSSEC_REJECTED &&
+        !h->failed && h->last_success && now-h->observed_ms<=60000;
 }
-size_t recent_reserve(const struct configuration *root,time_t now) {
+size_t recent_reserve(const struct configuration *root,uint64_t now) {
     if (root->gateway_mode || !root->upstream_count) return 0;
     for (size_t i=0;i<root->upstream_count;i++) {
         const struct upstream_health *h=&root->upstreams[i].health;

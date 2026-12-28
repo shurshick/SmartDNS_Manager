@@ -37,7 +37,7 @@ enum { PROFILE_ENDPOINTS=128 };
 struct recovery {
     uint64_t token,due,prefer_until;
     unsigned next,count,busy,winner;
-    bool down,previous;
+    bool down,previous,waiting,incomplete;
     uint8_t order[PROFILE_ENDPOINTS];
 };
 struct named_profile {
@@ -52,18 +52,22 @@ struct group_health {
     struct upstream_health status;
     uint64_t instance, retry_after; /* UINT64_MAX while a recovery exchange owns the endpoint. */
 };
+/* Built once by the root and shared read-only until all workers stop. */
+struct dns_settings {
+    char listen[320], hosts[4096], cafile[4096];
+    char bootstrap[16][320], ntp[32][DNS_MAX_NAME];
+};
 struct configuration {
     struct configuration *shared;
-    char listen[320], hosts[4096], cafile[4096];
-    char bootstrap[16][320];
+    const struct dns_settings *settings;
     const char *bootstrap_addresses[16];
     size_t bootstrap_count;
     struct upstream *upstreams, *fallbacks, *gateways;
-    struct upstream *route_server;
     struct group_health *group_servers; /* Owned by the root configuration. */
     size_t group_server_count;
     struct named_profile *profiles;
     uint64_t group_revision, next_group_instance;
+    uint64_t startup_probe_until; /* Immutable after workers start. */
     size_t upstream_count, fallback_count, gateway_count;
     bool prefer_fast, gateway_prefer_fast;
     struct pool_choice choices[3];
@@ -73,14 +77,15 @@ struct configuration {
     size_t recovery_cursor;
     bool recovery_inflight, previous_profile_failure;
     bool gateway_mode, gateway_local, gateway_fallback;
-    bool ordinary_stale, ordinary_error, ordinary_wait;
+    bool ordinary_stale, ordinary_error, ordinary_wait, validation_refused;
     const char *stale_status;
     struct dns_cache cache;
     size_t cache_size;
     struct telemetry *telemetry; /* Owned by the root configuration. */
     const char *ai_note;
     const char *ptr_cache;
-    bool count_client_attempts;
+    bool count_client_attempts,watchdog_query,refresh_safe,refresh_saved;
+    uint64_t refresh_id;
     bool ai_request,ai_attempted,attempt_timeout,attempt_short;
     uint64_t dominant_queue_ms; /* Ready-queue wait, when it consumed most of this route's deadline. */
     bool queue_short,queue_timeout;
@@ -88,12 +93,14 @@ struct configuration {
     char rule_copy[DNS_MAX_NAME],source_copy[256],group_copy[256],exclusion_copy[DNS_MAX_NAME];
     uint64_t generation;
     uint32_t max_ttl;
-    char ntp[32][DNS_MAX_NAME];
     size_t ntp_count;
     struct json_object *attempts;
-    bool shared_reply;
+    bool shared_reply,validator_deferred;
+    bool coalesced;
+    unsigned coalesce_group;
+    unsigned validator_ticket;
     const char *last_origin;
-    uint64_t request_deadline;
+    uint64_t request_deadline,ptr_limit,validator_wait_ms;
     char upstream_copy[2048];
 };
 
@@ -105,16 +112,21 @@ static inline struct configuration *shared_config(struct configuration *c) { ret
 extern _Atomic bool stopping, reloading, routing;
 extern pthread_rwlock_t hosts_lock;
 extern pthread_mutex_t cache_lock;
-/* Guarded by cache_lock; allocated only after errors on an applied AI route. */
-extern struct ai_failures *ai_failures[DNS_AI_PROFILE_COUNT];
-extern struct ai_runtime circuits[DNS_AI_PROFILE_COUNT];
 /* Per-profile counters; never retain client names here. */
 struct ai_stats {
     struct ai_quality quality; /* Reset only on a primary route change. */
     uint64_t transport, refused, servfail, protected_dns, standby, stale, exhausted, service, skipped;
     uint64_t wake_ms, queue_expired, timeouts;
 };
-extern struct ai_stats ai_stats[DNS_AI_PROFILE_COUNT];
+/* Allocate when a profile is first configured. Retain its counters across
+ * route changes and removal, and keep the pointer stable until shutdown.
+ * State is guarded by cache_lock; the failure sample remains lazy. */
+struct ai_profile_state {
+    struct ai_runtime circuit;
+    struct ai_stats stats;
+    struct ai_failures *failure;
+};
+extern struct ai_profile_state *ai_states[DNS_AI_PROFILE_COUNT];
 extern pthread_mutex_t telemetry_lock;
 extern pthread_mutex_t health_lock;
 
@@ -140,28 +152,33 @@ static inline bool short_queued_ptr(const struct configuration *c,bool ptr) {
 }
 struct named_plan {
     char *url[PROFILE_ENDPOINTS];
-    unsigned latency[PROFILE_ENDPOINTS];
+    struct reply_window window[PROFILE_ENDPOINTS];
+    unsigned connect[PROFILE_ENDPOINTS];
+    bool failed[PROFILE_ENDPOINTS];
+    size_t split;
+    bool reserve_first;
     char id[49];
     uint64_t revision;
     size_t count;
-    bool ptr,waiting,finished,security_rejected;
+    bool ptr,waiting,finished,security_rejected,recovered;
 };
 extern atomic_bool recovery_pending;
 bool recovery_step(struct configuration *,uint8_t *);
 void recovery_start(struct configuration *,struct named_profile *,uint64_t);
 void recovery_clear(struct recovery *);
 int recovery_wait(bool,uint64_t,uint64_t *);
-uint64_t attempt_budget(const struct upstream *,unsigned,uint64_t,size_t,bool);
+uint64_t attempt_budget(bool,unsigned,uint64_t,size_t,bool);
 enum job_priority { JOB_AI, JOB_NORMAL, JOB_PTR, JOB_PROBE };
 struct dns_job {
     struct dns_flight *waiting,*owner;
     enum job_priority priority;
     int fd;
-    bool tcp,probe,share_ptr;
-    unsigned pool,tcp_queries,ai_profile;
+    bool tcp,probe,share_ptr,watchdog,validator_wait;
+    unsigned pool,tcp_queries,ai_profile,validator_ticket;
+    uint64_t validator_wait_ms;
     size_t index,size;
     uint64_t received_us,prequeue_us,socket_us;
-    uint64_t group_revision,tcp_deadline,started,resume_at,queued_at,queue_ms,deferred_ms;
+    uint64_t refresh_id,group_revision,tcp_deadline,started,resume_at,queued_at,queue_ms,deferred_ms;
     uint8_t *query;
     struct sockaddr_storage peer;
     socklen_t peer_size;
@@ -172,10 +189,9 @@ struct control_context {
     struct configuration *config,*inspector;
     struct host_table *hosts;
 };
-enum { WORKER_COUNT=4, WORKER_MAX=12, PTR_BASE=2, JOB_LIMIT=128, QUEUE_BYTES=256*1024 };
+enum { WORKER_COUNT=4, WORKER_MAX=16, PTR_BASE=2, JOB_LIMIT=128, QUEUE_BYTES=256*1024 };
 struct worker_pool {
     pthread_mutex_t mutex;
-    pthread_cond_t ready;
     struct dns_job jobs[JOB_LIMIT];
     size_t count,bytes,waiting_count,waiting_bytes;
     unsigned active_normal,active_ptr,active_ai,normal_limit;
@@ -197,6 +213,8 @@ struct dns_worker {
     unsigned number;
     pthread_t thread;
     bool retire,exited;
+    struct dns_loop *loop;
+    struct continuation *task;
     uint8_t *frame;
 };
 /* The listener owns incomplete TCP frames and idle keep-alives. Workers get
@@ -226,7 +244,7 @@ void free_group_servers(struct group_health *list, size_t count);
 void free_named_profiles(struct named_profile *p);
 void config_free(struct configuration *c);
 int copy_value(char *to, size_t capacity, const char *from);
-int config_read(const char *path, struct configuration *c);
+int sdm_config_read(const char *path, struct configuration *c);
 struct configuration *clone_config(struct configuration *root);
 void free_clone(struct configuration *copy);
 
@@ -255,14 +273,31 @@ static inline void watchdog_sample(struct upstream_health *h,bool ok,uint64_t no
 }
 const char *watchdog_state(const struct configuration *c,uint64_t now);
 void record_health(struct upstream_health *target,const struct upstream_health *sample);
-enum dnssec_status profile_dnssec_status(struct configuration *,const struct upstream *,bool);
-void profile_dnssec_refresh(struct configuration *,struct upstream *,bool,uint64_t);
+bool profile_local_server(const struct upstream *);
+void dnssec_hint(const char *,const char *,uint64_t,const char *,uint64_t,bool);
+struct validation_info {
+    struct quic_sample initial;
+    uint64_t proof_deadline,client_deadline;
+    bool retry,reserve,proof_budget;
+    const char *state;
+    char reason[192];
+    unsigned first_ms,proof_ms,calls,aux,joined,alias_hits,proof_hits,net_ms,key_ms,elapsed_ms,cpu_us,wait_ms;
+};
+int validate_exchange(struct configuration *,struct upstream *,const char *,uint64_t,
+                      uint8_t *,size_t,uint8_t *,size_t *,uint64_t,struct validation_info *,bool);
+extern atomic_uint validation_ticket;
+unsigned validation_cost(const char *url,const char *profile,uint64_t revision,uint64_t now);
+void validation_stats(struct json_object *);
+void validation_close(void);
+void validation_fallback(void);
+int dnssec_start(struct configuration *);
+void dnssec_stop(void);
 bool record_probe(struct upstream_health *target,const struct upstream_health *sample);
 void log_probe(const struct upstream *server,const char *pool,size_t index);
 /* Called with health_lock held. A nonzero slot is one-based. */
-bool recent_primary_timeout(const struct upstream_health *health,time_t now);
-bool recent_reserve_success(const struct upstream_health *health,time_t now);
-size_t recent_reserve(const struct configuration *root,time_t now);
+bool recent_primary_timeout(const struct upstream_health *health,uint64_t now);
+bool recent_reserve_success(const struct upstream_health *health,uint64_t now);
+size_t recent_reserve(const struct configuration *root,uint64_t now);
 void count_reserve_first(const struct configuration *root,const struct upstream *reserve);
 
 /* upstream.c */
@@ -279,11 +314,9 @@ static inline bool shared_dot(const struct configuration *c,const struct upstrea
         if (s==&c->fallbacks[i]) return true;
     return false;
 }
-void take_reserve_dot(struct upstream *server);
-void park_reserve_dot(struct upstream *server);
 void network_pool_growth(uint64_t at,uint64_t elapsed_us);
 void network_wait_result(bool skipped,const char *status,uint64_t queued,uint64_t deferred,uint64_t started,const struct dns_job *job);
-void plan_named(struct configuration *root,const char *id,bool ptr,bool single,bool protect,struct named_plan *plan);
+void plan_named(struct configuration *root,const char *id,bool ptr,bool single,bool protect,const struct dns_question *q,struct named_plan *plan);
 int named_exchange(struct named_plan *plan,struct configuration *c,uint8_t *query,
                           size_t size,uint8_t *answer,size_t *length,uint64_t *resume_at);
 int route_exchange(struct configuration *c, const char *endpoint, uint8_t *query,
@@ -291,12 +324,14 @@ int route_exchange(struct configuration *c, const char *endpoint, uint8_t *query
                           uint64_t deadline,uint64_t *resume_at,bool service_failed,bool sole_recovery);
 
 /* connections.c */
+bool ordinary_ready(const char *url,bool short_idle,bool reserve);
+struct upstream *take_session(struct upstream *server,bool reserve);
+void park_session(struct upstream *server,struct upstream *idle,bool reserve);
 bool ai_route_ready(const char *url);
 struct upstream *take_route(const char *url,bool ai);
 void return_route(struct upstream *s);
 void maintain_routes(bool shutdown_pool);
 void prepare_spare(struct configuration *config,const struct host_table *hosts,uint8_t *answer);
-void maintain_connections(struct configuration *config, bool service_quic);
 
 /* resolver.c */
 bool temporary_reply(const uint8_t *answer,size_t length);
@@ -316,6 +351,13 @@ void *control_run(void *opaque);
 
 /* workers.c */
 void pool_snapshot(struct worker_pool *,struct json_object *);
+uint64_t task_cpu_us(void);
+int loop_add(struct dns_worker *w);
+void loop_drop(struct dns_worker *w);
+void loop_enqueue(struct worker_pool *pool);
+void loop_notify(struct worker_pool *pool);
+void *loop_run(void *opaque);
+int loop_idle(uint64_t ms);
 int pool_start(struct worker_pool *,unsigned);
 bool enqueue(struct worker_pool *pool,struct dns_job job);
 void tcp_remove(struct tcp_inputs *inputs,size_t i,bool handed_off);

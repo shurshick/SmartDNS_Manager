@@ -50,8 +50,8 @@ static bool endpoint_key(const char *url, char key[352]) {
     if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 'a' - 'A');
   int n = snprintf(key, 352, "%u:%s:%ld", (unsigned)server.protocol, server.host,
                    strtol(server.port, NULL, 10));
-  bool fits = n >= 0 && (size_t)n + strlen(server.path) < 352;
-  if (fits) strcpy(key + n, server.path);
+  bool fits = n >= 0 && (size_t)n + strlen(upstream_path(&server)) < 352;
+  if (fits) strcpy(key + n, upstream_path(&server));
   upstream_free(&server);
   return fits;
 }
@@ -119,7 +119,7 @@ static bool validate_catalog(J *catalog, bool unique) {
         struct upstream server;
         valid = !m_source_url(url, &server);
         if (valid) {
-          valid = !strcmp(server.path, "/dns-query");
+          valid = !strcmp(upstream_path(&server), "/dns-query");
           upstream_free(&server);
         }
       }
