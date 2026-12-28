@@ -512,11 +512,15 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
                      (!error && (status==502 || status==503 || status==504) && result!=AI_BLOCKED);
           const char *stage=error==PROBE_TCP ? "TCP" : error==PROBE_CERT ? "certificate" :
                             !error || error==PROBE_HTTP ? "HTTP" : "TLS";
-          if (!probe->https_hard || error==PROBE_CERT || result==AI_BLOCKED)
+          if (!probe->https_hard || error==PROBE_CERT || result==AI_BLOCKED) {
             snprintf(probe->https_detail,sizeof(probe->https_detail),
                      "%s IPv%u %s %s status=%d %.300s",domain,family ? 6U : 4U,ip,stage,status,m->error);
-          if (error && !strncmp(m->error,"OpenSSL ",8))
+            m_trim_utf8_tail(probe->https_detail);
+          }
+          if (error && !strncmp(m->error,"OpenSSL ",8)) {
             snprintf(probe->tls_error,sizeof(probe->tls_error),"HTTPS %.80s: %.410s",domain,m->error);
+            m_trim_utf8_tail(probe->tls_error);
+          }
           if (retry) temporary=true;
           else if (error || result==AI_BLOCKED) probe->https_hard=true;
           if (retry && !error && !probe->primary) result=AI_FAILED;

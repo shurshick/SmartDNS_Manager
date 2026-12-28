@@ -87,6 +87,7 @@ J *m_state_snapshot(struct manager *);
 bool m_id(const char *);
 bool m_domain(char *);
 bool m_group_domain(char *);
+void m_trim_utf8_tail(char *text);
 int m_lower_utf8(const char *, char *, size_t);
 bool m_public(const char *);
 bool m_contains(J *, const char *);

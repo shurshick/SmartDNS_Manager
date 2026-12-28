@@ -4,7 +4,7 @@ DNS-менеджер с веб-панелью для **Keenetic и Netcraze с E
 
 [Скачать актуальную версию](https://github.com/shurshick/SmartDNS_Manager/releases/latest) · [Быстрый старт по DNS-AI](docs/AI_GROUPS_QUICKSTART.md) · [История изменений](CHANGELOG.md)
 
-**Стабильная версия [0.12.0](https://github.com/shurshick/SmartDNS_Manager/releases/tag/v0.12.0)** · [Автономный комплект](https://github.com/shurshick/SmartDNS_Manager/releases/download/v0.12.0/SmartDNS-Manager-v0.12.0-offline.zip) · [Обновление с 0.10.4](docs/INSTALL.md#переход-на-0120)
+**Стабильная версия [0.12.1](https://github.com/shurshick/SmartDNS_Manager/releases/tag/v0.12.1)** · [Автономный комплект](https://github.com/shurshick/SmartDNS_Manager/releases/download/v0.12.1/SmartDNS-Manager-v0.12.1-offline.zip) · [Обновление с 0.10.4 и 0.12.0](docs/INSTALL.md#переход-на-0121)
 
 Служба проверяет DNSSEC локально, повторно использует защищённые соединения и обновляет популярные записи кэша в фоне. [Как проверить работу кэша](docs/USAGE.md#статистика-кэша).
 

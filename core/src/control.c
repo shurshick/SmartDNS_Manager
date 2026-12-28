@@ -172,8 +172,8 @@ static struct json_object *append_server_health(struct json_object *servers,cons
         json_object_object_add(server,"probe_tls_failed",json_object_new_boolean(health->probe_error_active));
     }
     json_string(server,"last_error",health->tls_error.stage ? tls_failure_text(&health->tls_error,text,sizeof(text)) :
-                health->certificate_error ? "РћС€РёР±РєР° СЃРµСЂС‚РёС„РёРєР°С‚Р° TLS" :
-                health->timed_out ? "РўР°Р№Рј-Р°СѓС‚ DNS" : health->failed ? "РћС€РёР±РєР° РѕР±РјРµРЅР° DNS" : "");
+                health->certificate_error ? "Ошибка сертификата TLS" :
+                health->timed_out ? "Тайм-аут DNS" : health->failed ? "Ошибка обмена DNS" : "");
     json_object_array_add(servers,server);
     return server;
 }

@@ -22,7 +22,22 @@ static void receive_check(const char *response, const char *expected, size_t lim
 static void check(const char *response, const char *expected) {
   receive_check(response, expected, 1024, HTTP_FULL);
 }
+static void check_error_utf8(void) {
+  struct manager m = {0};
+  m_error(&m, "DNS: %.3s", "Яя");
+  assert(!strcmp(m.error, "DNS: Я"));
+  m_error(&m, "%.2s", "€");
+  assert(!*m.error);
+  m_error(&m, "%.4s", "A🌐");
+  assert(!strcmp(m.error, "A"));
+  m_error(&m, "%s", "Тайм-аут DNS · 🌐");
+  assert(!strcmp(m.error, "Тайм-аут DNS · 🌐"));
+  m_error(&m, "%*s%s", (int)sizeof(m.error) - 2, "", "Я");
+  assert(strlen(m.error) == sizeof(m.error) - 2);
+}
+
 int main(void) {
+  check_error_utf8();
   const char upper[] = "\xef\xbb\xbf \r\n<HTML lang=\"ru\">";
   const char doctype[] = " \t<!DOCTYPE HTML PUBLIC \"fixture\">";
   const char commented[] = "# <html> in a comment\n1.1.1.1 example.test\n";

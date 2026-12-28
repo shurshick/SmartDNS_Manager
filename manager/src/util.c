@@ -60,6 +60,7 @@ int m_error(struct manager *m, const char *format, ...) {
   va_start(args, format);
   vsnprintf(m->error, sizeof(m->error), format, args);
   va_end(args);
+  m_trim_utf8_tail(m->error);
   return -1;
 }
 void m_hash(const void *data, size_t size, char out[65]) {
@@ -477,6 +478,19 @@ static int utf8_codepoint(const char **p, uint32_t *value) {
   *p += n;
   *value = v;
   return 0;
+}
+/* A byte limit on the buffer or the final %s can split a UTF-8 character. */
+void m_trim_utf8_tail(char *text) {
+  char *end = text + strlen(text);
+  if (end == text || (unsigned char)end[-1] < 0x80)
+    return;
+  char *last = end - 1;
+  while (last > text && ((unsigned char)*last & 0xc0) == 0x80)
+    last--;
+  const char *p = last;
+  uint32_t cp;
+  if (utf8_codepoint(&p, &cp))
+    *last = 0;
 }
 int m_lower_utf8(const char *input, char *out, size_t cap) {
   size_t pos = 0;

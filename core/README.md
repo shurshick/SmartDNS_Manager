@@ -1,4 +1,4 @@
-# Ядро SmartDNS Manager 0.12.0
+# Ядро SmartDNS Manager 0.12.1
 
 Один статический файл smartdns-manager, две постоянные роли: `dns -c CONFIG` и `serve --data DATA --dns-config CONFIG --dns-init SERVICE`. DNS работает независимо от панели. Команды `init`, `verify`, `dns-query`, `install`, `uninstall` входят в тот же файл. Короткие роли `sync-hosts` и `rpc-task` выполняют тяжёлые операции, после чего процесс завершается и отдаёт память системе. Go-кода в исполняемом файле нет; Go используется только в локальных тестах сетевых протоколов.
 
