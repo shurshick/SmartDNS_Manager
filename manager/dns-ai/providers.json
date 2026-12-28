@@ -86,6 +86,16 @@
           "status": "experimental",
           "local_transport_ok": true,
           "reachability": "reachable"
+        },
+        {
+          "protocol": "doh",
+          "url": "https://dns.geohide.ru:8443/dns-query",
+          "status": "confirmed",
+          "services": [
+            "grok",
+            "openrouter"
+          ],
+          "local_transport_ok": true
         }
       ]
     },
@@ -283,6 +293,16 @@
           "url": "tls://doh.dagami.ru",
           "status": "experimental",
           "reachability": "reachable"
+        },
+        {
+          "protocol": "doh",
+          "url": "https://test-dns.dagami.ru/dns-query",
+          "status": "confirmed",
+          "services": [
+            "grok",
+            "openrouter"
+          ],
+          "local_transport_ok": true
         }
       ]
     },
@@ -305,6 +325,16 @@
           "status": "experimental",
           "local_transport_ok": true,
           "reachability": "reachable"
+        },
+        {
+          "protocol": "doh",
+          "url": "https://dagami.best/dns-query",
+          "status": "confirmed",
+          "services": [
+            "grok",
+            "openrouter"
+          ],
+          "local_transport_ok": true
         }
       ]
     },
