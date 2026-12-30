@@ -2,15 +2,17 @@
 
 DNS-менеджер с веб-панелью для **Keenetic и Netcraze с Entware** и **OpenWrt**. Можно настроить зашифрованный DNS для всей сети и выбрать отдельные серверы для нужных доменов.
 
-[Скачать актуальную версию](https://github.com/shurshick/SmartDNS_Manager/releases/latest) · [Быстрый старт по DNS-AI](docs/AI_GROUPS_QUICKSTART.md) · [История изменений](CHANGELOG.md)
+[Скачать актуальную версию](https://github.com/shurshick/SmartDNS_Manager/releases/latest) · [Быстрый старт по DNS-AI](docs/AI_GROUPS_QUICKSTART.md) · [Скриншоты](#скриншоты) · [История изменений](CHANGELOG.md)
 
-**Стабильная версия [0.13.0](https://github.com/shurshick/SmartDNS_Manager/releases/tag/v0.13.0)** · [Автономный комплект](https://github.com/shurshick/SmartDNS_Manager/releases/download/v0.13.0/SmartDNS-Manager-v0.13.0-offline.zip) · [Обновление с 0.10.4, 0.12.1 и тестовых сборок](docs/INSTALL.md#переход-на-0130)
+**Стабильная версия [0.13.0](https://github.com/shurshick/SmartDNS_Manager/releases/tag/v0.13.0)** · [Автономный комплект](https://github.com/shurshick/SmartDNS_Manager/releases/download/v0.13.0/SmartDNS-Manager-v0.13.0-offline.zip) · [Настройка DNSSEC](docs/USAGE.md#как-проверить-dnssec)
 
 Для каждого профиля можно выбрать локальную проверку DNSSEC, доверить её внешнему серверу или отключить в SDM. Служба повторно использует защищённые соединения и обновляет популярные записи кэша в фоне. [Как проверить работу кэша](docs/USAGE.md#статистика-кэша).
 
 Перед установкой прочитайте [отказ от ответственности](#отказ-от-ответственности) и [условия лицензирования](docs/THIRD_PARTY_LICENSES.md).
 
 ## Установка
+
+[Обновление с сохранением настроек](docs/INSTALL.md#переход-на-0130) · [Управление через LuCI](docs/INSTALL_OPENWRT.md#управление-через-luci) · [Восстановление системного DNS](docs/USAGE.md#восстановление-системного-dns)
 
 | Платформа | Архитектуры |
 |---|---|
@@ -91,32 +93,56 @@ DNS-менеджер с веб-панелью для **Keenetic и Netcraze с E
 - [Включить готовые группы ChatGPT, Claude, Gemini, Grok и OpenRouter](docs/AI_GROUPS_QUICKSTART.md)
 - [Настроить DNS, HOSTS, группы правил и диагностику](docs/USAGE.md)
 - [Транспорты, каталог и DNS-подписки](docs/SMART_DNS.md) · [Cloudflare Gateway](docs/GATEWAY.md) · [Источники HOSTS](docs/HOSTS_SOURCES.md)
+- [Сравнение функций Keenetic, Netcraze и OpenWrt](docs/PLATFORM_PARITY.md)
 - [Сборка и проверки](docs/ENGINEERING.md) · [Лицензия SDM-PL-1.0](LICENSE) · [Текст MIT для ранее опубликованного кода](third_party/licenses/SmartDNS-Manager-MIT.txt) · [Сторонние компоненты](docs/THIRD_PARTY_LICENSES.md)
 
 ## Скриншоты
 
-Версия 0.12.0. Адреса и статистика приведены для примера.
+Панель 0.13.0 в тёмной теме. На снимках демонстрационные адреса, правила и статистика.
 
-![Обзор SmartDNS Manager](screenshots/dashboard.png)
+![Обзор сети на компьютере с распределением запросов и графиком нагрузки](screenshots/dashboard.png)
 
 <details>
-<summary>Группы правил, DNS-серверы и другие разделы</summary>
+<summary>Обзор на телефоне и настройка группы DNS-AI</summary>
 
-![Группы правил с Умным DNS-AI](screenshots/groups.png)
+<img src="screenshots/overview-mobile.png" width="360" alt="Мобильный обзор сети и распределение запросов"> <img src="screenshots/smartdns-ai-group.png" width="360" alt="Настройка DNS-AI в группе Gemini">
 
-![DNS-серверы](screenshots/dns-servers.png)
+</details>
 
-![Источники](screenshots/sources.png)
+<details>
+<summary>Профили, DNSSEC, состояние серверов и каталог</summary>
 
-![DNS-записи](screenshots/dns-records.png)
+![Маршрут DNS, основной сервер и резерв](screenshots/dns-servers.png)
+
+![Создание профиля с выбором DNSSEC и обычным DNS по IP](screenshots/profile-dnssec.png)
+
+![Состояние серверов, задержки и фильтр проблемных адресов](screenshots/server-status.png)
+
+![Каталог Smart DNS](screenshots/smartdns-catalog.png)
+
+</details>
+
+<details>
+<summary>Группы правил, DNS-записи и подписки HOSTS</summary>
+
+![Группы Gemini и ChatGPT с активными маршрутами DNS-AI](screenshots/groups.png)
+
+![Ручные записи для локальных устройств](screenshots/dns-records.png)
+
+![Источники и расписание обновления HOSTS](screenshots/sources.png)
+
+</details>
+
+<details>
+<summary>Кэш, диагностика, журнал и настройки</summary>
+
+![Попадания в кэш и эффективность упреждающего обновления](screenshots/cache.png)
+
+![События сети и ошибки DNS](screenshots/diagnostics-statistics.png)
 
 ![Журнал DNS-запросов](screenshots/query-log.png)
 
-![Диагностика и статистика](screenshots/diagnostics-statistics.png)
-
-![Настройки](screenshots/settings.png)
-
-[Каталог Smart DNS](screenshots/smartdns-catalog.png) · [Настройки DNS-AI на мобильном экране](screenshots/smartdns-ai-group.png)
+![Системный DNS, интерфейс и обновление менеджера](screenshots/settings.png)
 
 </details>
 
