@@ -29,6 +29,7 @@ struct installation {
 };
 #define WRT_LOCAL "127.0.0.1#5354"
 #define WRT_RELOAD "/var/run/smartdns-dnsmasq-reload"
+#define KEENETIC_LOCK "/opt/var/lock/smartdns-manager-install.lock"
 #define WRT_LOCK "/var/lock/smartdns-manager-install.lock"
 
 #define WRT_OWNER_DIR "/etc/smartdns-manager-install"
@@ -52,7 +53,9 @@ int home_route(struct installation *i, bool install);
 int register_plain(struct installation *i, bool install);
 
 /* install_openwrt.c */
+void wrt_luci(bool remove);
 int wrt_set_priority(struct installation *i,bool enabled);
+int wrt_capture(struct installation *i);
 int wrt_route(struct installation *i, bool active);
 
 /* install_priority.c */

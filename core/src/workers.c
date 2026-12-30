@@ -580,7 +580,7 @@ static void publish_probe(struct configuration *c,struct upstream *server,unsign
         if (pool<2 && positive && (root->search.down || root->search.token)) {
             recovery_clear(&root->search);
             root->search.winner=pool ? root->upstream_count+index : index;
-            root->search.prefer_until=dns_now_ms()+15000;
+            root->search.prefer_until=dns_now_ms()+PRIMARY_PAUSE_MS;
         }
         root->retry_after=0;
         root->recovery_cursor=0;
@@ -792,7 +792,7 @@ void *worker_run(void *opaque) {
                 struct upstream group;
                 pthread_mutex_lock(&health_lock);
                 bool ready=root->group_revision==job.group_revision && job.index<root->group_server_count &&
-                           !upstream_init(&group,root->group_servers[job.index].url);
+                           !group_upstream_init(&group,root->group_servers[job.index].url);
                 if (ready) {
                     group.public_only=root->group_servers[job.index].public_only;
                     group.short_idle=true;
@@ -910,7 +910,7 @@ void *worker_run(void *opaque) {
                 if (job.watchdog) telemetry_watchdog(root->telemetry,NULL,answer);
                 else telemetry_count_reply(root->telemetry,&q,config->last_path,job.query,answer,response_size,elapsed,
                                       config->ai_request,config->ai_note ? config->ai_note : config->ai_attempted ? "attempted" : NULL,
-                                      waited_for_reply,job.deferred_ms || !strcmp(config->last_origin,"stale"),config->validation_refused,
+                                      waited_for_reply,job.deferred_ms!=0,!strcmp(config->last_origin,"stale"),config->validation_refused,
                                       config->coalesced,config->coalesce_group);
                 pthread_mutex_unlock(&telemetry_lock);
             }

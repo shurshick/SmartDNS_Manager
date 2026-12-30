@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "bootstrap.h"
 #include "dns_internal.h"
 
 _Atomic bool reloading, routing;
@@ -137,6 +138,8 @@ int main(int argc,char **argv) {
     else
         fprintf(stderr,"SmartDNS startup failed: %zu of 4 DNS workers, no control thread\n",
                 started_workers);
+    if (!stopping && !strcmp(argv[2],"/opt/etc/smartdns.conf"))
+        m_keenetic_watch(config->settings->listen);
     uint64_t next_refresh=0;
     uint64_t next_probe=dns_now_ms()+2000,round_end=next_probe+30000;
     uint64_t next_prune=dns_now_ms()+30000;
@@ -145,12 +148,17 @@ int main(int argc,char **argv) {
         enqueue(&pool,(struct dns_job){.probe=true,.priority=JOB_PROBE}))
         probe_index=1; /* Do not repeat this check in the first round. */
     bool check_network=!getenv("SDM_NO_NETWORK_PROBES");
-    struct sockaddr_in targets[3]={{.sin_family=AF_INET,.sin_port=htons(443)},
-                                   {.sin_family=AF_INET,.sin_port=htons(443)}};
-    inet_pton(AF_INET,"1.1.1.1",&targets[0].sin_addr);
-    inet_pton(AF_INET,"8.8.8.8",&targets[1].sin_addr);
-    targets[2]=targets[0];
-    targets[2].sin_port=htons(53);
+    union probe_target targets[PROBE_TARGETS]={0};
+    for (unsigned i=0;i<2;i++) {
+        targets[i].v4.sin_family=AF_INET;
+        targets[i].v4.sin_port=htons(443);
+        inet_pton(AF_INET,i ? BOOT_GOOGLE : BOOT_CF,&targets[i].v4.sin_addr);
+        targets[i+3].v6.sin6_family=AF_INET6;
+        targets[i+3].v6.sin6_port=htons(443);
+        inet_pton(AF_INET6,i ? BOOT_GOOGLE6 : BOOT_CF6,&targets[i+3].v6.sin6_addr);
+    }
+    targets[2]=targets[0]; targets[2].v4.sin_port=htons(53);
+    targets[5]=targets[3]; targets[5].v6.sin6_port=htons(53);
     while (!stopping) {
         if (check_network) network_tick(config->gateway_mode ? NULL : targets);
         if (dns_now_ms()>=next_prune) {

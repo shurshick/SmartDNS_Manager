@@ -77,10 +77,10 @@ static struct late_entry *lookup_late(const char *url,uint16_t type,bool create)
     return oldest;
 }
 unsigned quic_reserve(const char *url,uint16_t type,uint64_t now) {
-    if ((type!=1 && type!=28) || !atomic_load(&quic_counters.late)) return 0;
+    if (!quic_learns(type) || !atomic_load(&quic_counters.late)) return 0;
     pthread_mutex_lock(&late_lock);
     struct late_entry *e=lookup_late(url,type,false);
-    unsigned ms=e && now<e->stats.until ? e->stats.reserve : 0;
+    unsigned ms=e ? late_window(&e->stats,now) : 0;
     pthread_mutex_unlock(&late_lock);
     return ms;
 }
@@ -102,12 +102,12 @@ static void note_late(const char *url,const struct stream_request *r,bool comple
             s->late++;
             s->bins[lag<=50 ? 0 : lag<=100 ? 1 : lag<=200 ? 2 : lag<=500 ? 3 : lag<=1000 ? 4 : 5]++;
             if (!r->arrived) s->estimated++;
-            else if (r->qtype==1 || r->qtype==28) {
+            else if (quic_learns(r->qtype)) {
                 unsigned ms=r->elapsed+lag+50;
-                if (ms>750) ms=750;
-                if (now>=s->until || ms>=s->reserve) {
+                if (ms>ATTEMPT_CAP_MS) ms=ATTEMPT_CAP_MS;
+                if (ms>=late_window(s,now)) {
                     s->reserve=ms;
-                    s->until=now+30000;
+                    s->until=now+REPLY_HOLD_S*1000+LATE_FADE_MS; /* hold 30 seconds, then fade for 90 */
                 }
             }
         }
@@ -115,7 +115,7 @@ static void note_late(const char *url,const struct stream_request *r,bool comple
     pthread_mutex_unlock(&late_lock);
 }
 
-/* ngtcp2 1.26 emits one JSON-SEQ record per callback. Inspect outgoing
+/* ngtcp2 1.27 emits one JSON-SEQ record per callback. Inspect outgoing
  * STREAM offsets in place. Never store packet contents or count ACK/PING
  * and control-only packets as retransmissions of a DNS request. */
 static const char *field(const char *p,const char *end,const char *key,uint64_t *out) {
@@ -132,18 +132,18 @@ static void packet_log(void *user,uint32_t flags,const void *data,size_t size) {
     if (!size) return;
     struct quic_state *state=user;
     const char *p=data,*end=p+size;
-    static const char sent[]="\"transport:packet_sent\"";
-    static const char stream[]="\"frame_type\":\"stream\",\"stream_id\":";
+    static const char sent[]="\"quic:packet_sent\"";
+    static const char stream[]="\"frame_type\":\"stream\",\"raw\":{\"length\":";
     bool outgoing=false;
     while ((size_t)(end-p)>=sizeof(sent)-1) {
         if (!outgoing && !memcmp(p,sent,sizeof(sent)-1)) outgoing=true;
         if (outgoing && (size_t)(end-p)>=sizeof(stream)-1 && !memcmp(p,stream,sizeof(stream)-1)) {
             uint64_t id,offset,length;
-            p=field(p,end,stream,&id);
+            p=field(p,end,stream,&length);
+            if (!p) break;
+            p=field(p,end,"},\"stream_id\":",&id);
             if (!p) break;
             p=field(p,end,",\"offset\":",&offset);
-            if (!p) break;
-            p=field(p,end,",\"length\":",&length);
             if (!p) break;
             for (struct stream_request *r=state->requests;r;r=r->next) {
                 if ((uint64_t)r->id!=id || !length) continue;
@@ -351,7 +351,7 @@ static struct quic_state *create_connection(struct upstream *server,const char *
     state->remote_size=address->ai_addrlen;
     memcpy(&state->remote,address->ai_addr,address->ai_addrlen);
     state->fd=socket(address->ai_family,SOCK_DGRAM,0);
-    if (quic_diagnostics()) {
+    { /* Late-response learning needs kernel arrival times even without qlog. */
         int enabled=1;
         setsockopt(state->fd,SOL_SOCKET,SO_TIMESTAMPNS,&enabled,sizeof(enabled));
     }
@@ -713,7 +713,7 @@ int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,si
     ngtcp2_conn_get_conn_info2(state->conn,&after);
     struct dns_question question;
     server->health.wire=(struct quic_sample){
-        .measured=true,
+        .measured=true,.ipv6=state->remote.ss_family==AF_INET6,
         .type=dns_question(query,length,&question) ? 0 : question.type,
         .rtt_ms=after.latest_rtt && after.latest_rtt!=UINT64_MAX ?
             (unsigned)((after.smoothed_rtt+NGTCP2_MILLISECONDS-1)/NGTCP2_MILLISECONDS) : 0,
@@ -726,7 +726,8 @@ int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,si
             /* Keep only the library-owned stream, never the caller or its
              * answer. The next IO/maintenance pass drains it without waiting. */
             if (state->observing<4 && !handshaking && request->id>=0 &&
-                dns_now_ms()>=deadline && !dns_cancelled() && quic_diagnostics()) {
+                dns_now_ms()>=deadline && !dns_cancelled() && (quic_diagnostics() ||
+                quic_learns(server->health.wire.type))) {
                 request->released=true;
                 request->late_since=dns_now_ms();
                 request->qtype=server->health.wire.type;

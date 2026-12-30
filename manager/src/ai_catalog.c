@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "bootstrap.h"
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -445,7 +446,7 @@ int m_dns_catalog_probe_main(int argc, char **argv) {
   struct upstream server;
   if (argc != 3 || !m_ai_url(argv[2]) || upstream_init(&server, argv[2])) return 2;
   server.public_only = true;
-  const char *resolvers[] = {"1.1.1.1", "8.8.8.8", "[2606:4700:4700::1111]:53"};
+  const char *resolvers[] = {BOOT_V4, "[" BOOT_CF6 "]:53"};
   struct bootstrap_servers bootstrap = {resolvers, 3};
   uint8_t question[512], *answer = malloc(DNS_MAX_PACKET);
   size_t query_length = dns_make_question(question, "example.com", 1, 0), answer_length = 0;

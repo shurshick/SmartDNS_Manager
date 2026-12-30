@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "bootstrap.h"
 #include "install_internal.h"
 
 #include "default_upstreams.h"
@@ -175,15 +176,23 @@ bool owner_valid(struct installation *i) {
 
 /* An init stop hook may be asynchronous or have its exit status ignored.
  * Require explicit readback before deleting the installed recovery tools. */
-static int clear_isolation(struct installation *i) {
-  if (run_command(i, i->m.init, i->keenetic ? "isolation-off" : "isolation",
-                  i->keenetic ? NULL : "off", NULL, NULL))
-    return m_error(&i->m, "Не удалось подтвердить очистку правил изоляции SmartDNS. Повторите операцию после освобождения файрвола.");
-  return 0;
+static int clear_isolation(struct installation *i, bool installing) {
+  struct buffer log = {0};
+  const char *action = installing ? "prepare" : "off";
+  int rc = run_command(i, i->m.init, i->keenetic ? "isolation-off" : "isolation",
+                       i->keenetic ? NULL : action, NULL, &log);
+  if (rc) {
+    if (log.data) log.data[strcspn(log.data, "\r\n")] = 0;
+    m_error(&i->m, "Не удалось подтвердить очистку правил изоляции SmartDNS. %.310s",
+            log.data && *log.data ? log.data : "Скрипт DNS не вернул причину ошибки.");
+  }
+  free(log.data);
+  return rc;
 }
 
 static int finish_uninstall(struct installation *i) {
-  if (clear_isolation(i) || stop_services(i)) return -1;
+  if (clear_isolation(i, false) || stop_services(i)) return -1;
+  if (!i->keenetic) wrt_luci(true);
   return cleanup(i);
 }
 
@@ -326,7 +335,7 @@ static int prepare_owner(struct installation *i, const char *lan, bool home_prof
   if (!i->keenetic) {
     if (capture_dns(i) || verify_original_dns(i))
       return -1;
-    const char *recovery[] = {"1.1.1.1:53", "77.88.8.8:53", "8.8.8.8:53"};
+    const char *recovery[] = {BOOT_RECOVERY};
     J *checks = json_object_new_object();
     for (unsigned n = 0; n < 3; n++) {
       unsigned transports = recovery_probe(recovery[n]);
@@ -436,7 +445,7 @@ static int record_files(struct installation *i) {
 }
 
 static int activate_services(struct installation *i, const char *lan, bool home_profile, bool priority, bool pin_clients) {
-  if (clear_isolation(i)) return -1;
+  if (clear_isolation(i, true)) return -1;
   if (!i->keenetic && (run_command(i, i->m.init, "enable", NULL, NULL, NULL) ||
                        run_command(i, i->panel, "enable", NULL, NULL, NULL)))
     return -1;
@@ -566,7 +575,7 @@ int m_install_main(int argc, char **argv) {
     goto done;
   }
   mkdir(i->keenetic ? "/opt/var/lock" : "/var/lock", 0700);
-  i->lockfd = open(i->keenetic ? "/opt/var/lock/smartdns-manager-install.lock"
+  i->lockfd = open(i->keenetic ? KEENETIC_LOCK
                                : "/var/lock/smartdns-manager-install.lock",
                    O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   if (i->lockfd < 0 || flock(i->lockfd, LOCK_EX | LOCK_NB)) {
@@ -624,6 +633,7 @@ int m_install_main(int argc, char **argv) {
   }
   if (updating) {
     result = upgrade_installation(i, journal);
+    if (!result && !i->keenetic) wrt_luci(false);
     if (!result && wrt_priority_update) result=wrt_set_priority(i,true);
     else if (!result && priority) {
       if (m_bool(i->owner,"priority")) result=priority_start(i);
@@ -645,6 +655,7 @@ int m_install_main(int argc, char **argv) {
   if (install_payload(i, priority) || initial_config(i) || record_files(i) ||
       activate_services(i, lan, home_profile, priority, pin_clients))
     goto rollback;
+  if (!i->keenetic) wrt_luci(false);
   result = 0;
   goto done;
 rollback: {

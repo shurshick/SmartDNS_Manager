@@ -8,7 +8,7 @@ static void late_row(void *array,const char *url,uint16_t type,const struct late
     json_number(row,"observed",s->observed);
     json_number(row,"late",s->late);
     json_number(row,"estimated",s->estimated);
-    json_number(row,"reserve_ms",dns_now_ms()<s->until ? s->reserve : 0);
+    json_number(row,"reserve_ms",late_window(s,dns_now_ms()));
     for (unsigned i=0;i<6;i++) json_object_array_add(bins,json_object_new_int64(s->bins[i]));
     json_object_object_add(row,"bins",bins);
     json_object_array_add(array,row);
@@ -147,9 +147,11 @@ static struct json_object *append_server_health(struct json_object *servers,cons
     json_number(server,"timeouts",health->timeouts);
     json_number(server,"connect_ms",health->connect_ms);
     if (health->wire.measured) {
+        json_string(server,"quic_family",health->wire.ipv6 ? "IPv6" : "IPv4");
         json_number(server,"quic_rtt_ms",health->wire.rtt_ms);
         json_number(server,"reply_a_ms",health->replies[0].mean);
         json_number(server,"reply_aaaa_ms",health->replies[1].mean);
+        json_number(server,"reply_https_ms",health->replies[2].mean);
     }
     if (health->dnssec==DNSSEC_LOCAL) json_string(server,"dnssec","local");
     if (health->probe_http_version)
@@ -157,9 +159,11 @@ static struct json_object *append_server_health(struct json_object *servers,cons
     json_object_object_add(server,"connected",json_object_new_boolean(health->connected &&
         time(NULL)-health->checked<90));
     json_object_object_add(server,"reused",json_object_new_boolean(health->reused));
-    json_object_object_add(server,"tls_verified",json_object_new_boolean(health->last_success!=0 && !health->certificate_error));
     const char *protocol=!strncmp(url,"h3://",5) ? "doh3" : !strncmp(url,"https://",8) ? "doh" :
-                         !strncmp(url,"quic://",7) ? "doq" : "dot";
+                         !strncmp(url,"quic://",7) ? "doq" : !strncmp(url,"tls://",6) ? "dot" :
+                         !strncmp(url,"tcp://",6) ? "tcp" : "udp";
+    bool encrypted=strcmp(protocol,"udp") && strcmp(protocol,"tcp");
+    json_object_object_add(server,"tls_verified",json_object_new_boolean(encrypted && health->last_success!=0 && !health->certificate_error));
     json_string(server,"transport",protocol);
     json_number(server,"latency_ms",health->latency_ms);
     json_timestamp(server,"checked",health->checked);
@@ -201,7 +205,7 @@ static void add_upstreams(struct json_object *result,struct configuration *c) {
             sample->health=list[i].health;
             sample->pool=pool==1 ? "reserve" : "primary";
             sample->gateway=pool==2;
-            sample->protected_profile=pool!=2;
+            sample->protected_profile=pool!=2 && c->dnssec_mode==PROFILE_VALIDATE;
             if (pool_prefers_fast(c,pool) && i==c->choices[pool].index && !list[i].health.failed)
                 sample->preferred=c->choices[pool].reason ? c->choices[pool].reason : "order";
         }
@@ -213,7 +217,7 @@ static void add_upstreams(struct json_object *result,struct configuration *c) {
         sample->url=sample->group_url;
         sample->health=c->group_servers[i].status;
         sample->pool="group";
-        sample->protected_profile=c->group_servers[i].named && !c->group_servers[i].public_only;
+        sample->protected_profile=c->group_servers[i].validated_profile && !c->group_servers[i].public_only;
         ok=sample->url!=NULL;
     }
     pthread_mutex_unlock(&health_lock);
@@ -348,12 +352,18 @@ static void handle_control(struct worker_pool *pool,int listener,struct configur
             json_object_object_add(result,"dns_resources",resources);
             pthread_mutex_lock(&cache_lock);
             json_number(result,"cache_entries",c->cache.used);
-            json_number(result,"cache_fresh",c->cache.fresh);
+            json_number(result,"refusal_hits",c->cache.refusal_hits);
+                json_number(result,"cache_fresh",c->cache.fresh);
             json_number(result,"cache_stale",c->cache.stale);
             json_number(result,"cache_misses",c->cache.misses);
             json_number(result,"cache_expired",c->cache.expired);
             json_number(result,"cache_evicted",c->cache.evicted);
             json_number(result,"cache_prefetch",c->cache.prefetch);
+            json_number(result,"cache_prefetch_saved",c->cache.prefetch_saved);
+            json_number(result,"cache_prefetch_used",c->cache.prefetch_used);
+            json_number(result,"cache_prefetch_unused",c->cache.prefetch_unused);
+            json_number(result,"cache_prefetch_failed",c->cache.prefetch_failed);
+            json_number(result,"cache_prefetch_pending",c->cache.prefetch_saved-c->cache.prefetch_used-c->cache.prefetch_unused);
             json_number(result,"cache_refreshes",c->cache.refreshes);
             json_number(result,"cache_updated",c->cache.updated);
             json_number(result,"cache_failed",c->cache.failed);
@@ -455,6 +465,15 @@ static void handle_control(struct worker_pool *pool,int listener,struct configur
         json_object_object_add(result, "service_failed", failed);
         m_add(result,"statistics",statistics);
         pthread_rwlock_unlock(&hosts_lock);
+    } else if (!strcmp(method,"GET") && !strcmp(target,"/counters")) {
+        /* LuCI needs six numbers, not the journal and the full 24-hour history. */
+        result=json_object_new_object();
+        pthread_mutex_lock(&telemetry_lock);
+        telemetry_counters(c->telemetry,result);
+        pthread_mutex_unlock(&telemetry_lock);
+        pthread_mutex_lock(&cache_lock);
+        json_number(result,"cache_entries",c->cache.used);
+        pthread_mutex_unlock(&cache_lock);
     } else if (!strcmp(method,"GET") && !strcmp(target,"/ping")) {
         result=json_object_new_object();
         json_object_object_add(result,"running",json_object_new_boolean(true));

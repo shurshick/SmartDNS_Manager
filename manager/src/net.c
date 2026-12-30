@@ -822,6 +822,10 @@ int m_verify(struct manager *m, const char *override) {
  * An explicit user check also verifies the installed system route. */
 int m_verify_current(struct manager *m) {
   if (m_verify(m,NULL)) return -1;
+  if (!strcmp(m->conf,"/opt/etc/smartdns.conf") && !access(SDM_PRIORITY_OWNER,F_OK)) {
+    int r=m_registration_state(false);
+    if (r==0 || r==-1) return m_error(m,"Не подтверждена регистрация SmartDNS в KeeneticOS");
+  }
   if (strcmp(m->conf,"/etc/smartdns.conf") || access("/etc/openwrt_release",F_OK))
     return 0;
   size_t n=0;
@@ -831,6 +835,8 @@ int m_verify_current(struct manager *m) {
   free(route);
   if ((!mixed && !active) || !access("/var/run/smartdns-dnsmasq-reload",F_OK))
     return m_error(m,"Системный DNS ещё не переключён на SmartDNS");
+  if (m_registration_state(true)!=1)
+    return m_error(m,"Не подтверждена регистрация SmartDNS в dnsmasq");
   if (mixed) {
     J *reply=m_dns_result("127.0.0.1:53","example.com",1);
     bool ok=reply && !strcmp(m_str(reply,"rcode"),"NOERROR") && m_get(reply,"ips") &&

@@ -111,7 +111,6 @@ def package():
             files.extend([('seed/russiafancy.hosts',(ROOT/'packaging/seed/russiafancy.hosts').read_bytes(),0o644),('platform.txt',f'{platform} {arch}\n'.encode(),0o644),('LICENSE',(ROOT/'LICENSE').read_bytes(),0o644),('README.md',readme.replace('@VERSION@', VERSION).encode(),0o644)])
             files.append(('version.txt',f'{VERSION}\n'.encode(),0o644))
             for p in (ROOT/'third_party/licenses').glob('*'):files.append(('licenses/'+p.name,p.read_bytes(),0o644))
-            files.append(('certificates/roots.pem',(ROOT/'core/certs/roots.pem').read_bytes(),0o644))
             for p in (ROOT/'docs').iterdir():
                 if p.is_file() and p.name in {'THIRD_PARTY_LICENSES.md','INSTALL_KEENETIC.md' if platform=='keenetic' else 'INSTALL_OPENWRT.md'}:files.append(('docs/'+p.name,p.read_bytes(),0o644))
             sums={n:sha((WORK/arch/b).read_bytes() if isinstance(b,str) else b) for n,b,_ in files};files.append(('manifest.json',(json.dumps(sums,indent=2,sort_keys=True)+'\n').encode(),0o644))
@@ -141,6 +140,8 @@ def verify():
             signed_for_runtime.append(p)
         with tarfile.open(p,'r:gz') as t:
             names=t.getnames()
+            if 'certificates/roots.pem' in names:
+                raise RuntimeError(f'Duplicate root certificate bundle in {name}')
             if any(n.startswith('/') or '..' in pathlib.PurePosixPath(n).parts for n in names):raise RuntimeError('Unsafe tar path')
             manifest=json.load(t.extractfile('manifest.json'))
             for n,h in manifest.items():
@@ -167,6 +168,8 @@ def verify():
                 raise ValueError('Runtime must reject a modified signed archive')
     (DIST/'build-report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     with tarfile.open(DIST/f'smartdns-manager-v{VERSION}-source.tar.gz','r:gz') as t:
+        if 'core/certs/roots.pem' not in t.getnames():
+            raise RuntimeError('Missing source PEM bundle')
         for member in t.getmembers():
             if member.isfile():
                 if member.name.startswith('/') or '..' in pathlib.PurePosixPath(member.name).parts:raise RuntimeError('Unsafe source tar path')

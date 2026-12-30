@@ -34,7 +34,7 @@ struct reply_window {
 struct quic_sample {
     unsigned rtt_ms, lost, retransmits;
     uint16_t type,reply_ms;
-    bool measured;
+    bool measured,ipv6;
 };
 struct quic_counters { atomic_uint observed, late, last_lag_ms, retransmits; };
 extern struct quic_counters quic_counters;
@@ -44,6 +44,19 @@ struct late_stats {
     unsigned observed, late, bins[6], estimated, reserve;
     uint64_t until;
 };
+enum {
+    QUIC_WARM_MS=350, QUIC_COLD_MS=600, QUIC_SETUP_MS=400,
+    ATTEMPT_CAP_MS=750, NEXT_SERVER_MS=250,
+    REPLY_HOLD_S=30, LATE_FADE_MS=90000
+};
+static inline unsigned late_window(const struct late_stats *s,uint64_t now) {
+    if (now>=s->until) return 0;
+    uint64_t remaining=s->until-now;
+    return remaining>=LATE_FADE_MS ? s->reserve : (unsigned)(s->reserve*remaining/LATE_FADE_MS);
+}
+static inline bool quic_learns(uint16_t type) {
+    return type==1 || type==28 || type==65 || type==43 || type==48;
+}
 unsigned quic_reserve(const char *,uint16_t,uint64_t);
 void quic_history(void (*emit)(void *,const char *,uint16_t,const struct late_stats *),void *);
 
@@ -53,19 +66,27 @@ static inline void reply_sample(struct reply_window *w,unsigned ms,bool timeout,
     if (!ms || ms>3000) return;
     if (!timeout) w->mean=w->mean ? (3*w->mean+ms+2)/4 : ms;
     unsigned reserve=timeout ? ms+150 : ms+ms/4;
-    if (reserve>600) reserve=600;
-    if (reserve>350 && (now/1000>=w->until || reserve>=w->reserve)) {
+    if (reserve>QUIC_COLD_MS) reserve=QUIC_COLD_MS;
+    if (reserve>QUIC_WARM_MS && (now/1000>=w->until || reserve>=w->reserve)) {
         w->reserve=reserve;
-        w->until=now/1000+31;
+        w->until=now/1000+REPLY_HOLD_S+1;
     }
 }
-static inline unsigned warm_window(unsigned reserve,uint64_t left,uint64_t fair) {
-    unsigned desired=reserve>350 ? reserve : 350;
-    uint64_t cap=left>250 ? left-250 : fair;
-    return cap<desired ? (unsigned)cap : desired;
+/* Preserve the next attempt's share for both new and reused connections. */
+static inline unsigned quic_window(bool ready,unsigned reserve,unsigned connect_ms,
+                                   unsigned latency,uint64_t left,uint64_t fair) {
+    uint64_t desired=reserve>QUIC_WARM_MS ? reserve : QUIC_WARM_MS;
+    if (!ready) {
+        uint64_t setup=connect_ms>QUIC_SETUP_MS ? connect_ms : QUIC_SETUP_MS;
+        unsigned reply_floor=QUIC_COLD_MS-QUIC_SETUP_MS;
+        desired=setup+(latency>reply_floor ? latency : reply_floor);
+        if (desired>ATTEMPT_CAP_MS) desired=ATTEMPT_CAP_MS;
+    }
+    uint64_t cap=left>NEXT_SERVER_MS ? left-NEXT_SERVER_MS : fair;
+    return cap<desired ? (unsigned)cap : (unsigned)desired;
 }
 struct upstream_health {
-    struct reply_window replies[2];
+    struct reply_window replies[3];
     struct quic_sample wire;
     struct dnssec_report report;
     uint64_t probe_due, extended_after;
@@ -108,7 +129,7 @@ struct upstream {
     struct upstream_url *url_storage;
     char host[256], port[6];
     uint16_t path_offset;
-    enum { DNS_DOQ, DNS_DOT, DNS_DOH, DNS_DOH3 } protocol;
+    enum { DNS_DOQ, DNS_DOT, DNS_DOH, DNS_DOH3, DNS_UDP, DNS_TCP } protocol;
     SSL *tls;
     int fd;
     void *quic;
@@ -167,6 +188,8 @@ struct bootstrap_servers {
     size_t count;
 };
 void upstream_key(const struct upstream *, char key[2048]);
+int group_upstream_init(struct upstream *server, const char *url);
+bool group_dns_loop(const struct upstream *server, unsigned listener);
 int upstream_init(struct upstream *server, const char *url);
 /* Retain the immutable URL after copying an upstream with independent ownership. */
 void upstream_retain_url(struct upstream *server);

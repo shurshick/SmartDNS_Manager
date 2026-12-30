@@ -7,10 +7,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <ifaddrs.h>
 #include <netinet/tcp.h>
 #include <openssl/rand.h>
 #include <openssl/x509v3.h>
-#include <openssl/pem.h>
+#include <openssl/x509.h>
 #include <openssl/err.h>
 #include <poll.h>
 #include <stdio.h>
@@ -106,16 +107,20 @@ int transport_init(const char *cafile) {
     for (size_t i = 0; i < sizeof(locations)/sizeof(locations[0]); i++) {
         if (SSL_CTX_load_verify_file(tls_context, locations[i]) == 1) return 0;
     }
-    BIO *bundle=BIO_new_mem_buf(smartdns_trust_bundle,(int)smartdns_trust_bundle_size);
-    if (!bundle) return -1;
+    const unsigned char *next=smartdns_trust_bundle;
+    const unsigned char *end=next+smartdns_trust_bundle_size;
     X509_STORE *store=SSL_CTX_get_cert_store(tls_context);
     size_t added=0;
-    X509 *certificate;
-    while ((certificate=PEM_read_bio_X509(bundle,NULL,NULL,NULL))) {
+    while (next<end) {
+        const unsigned char *previous=next;
+        X509 *certificate=d2i_X509(NULL,&next,(long)(end-next));
+        if (!certificate || next<=previous) {
+            X509_free(certificate);
+            return -1;
+        }
         if (X509_STORE_add_cert(store,certificate)==1) added++;
         X509_free(certificate);
     }
-    BIO_free(bundle);
     ERR_clear_error();
     return added ? 0 : -1;
 }
@@ -265,12 +270,10 @@ static bool dns_error_reply(const uint8_t *query,const uint8_t *reply) {
 static bool valid_response(const uint8_t *q, size_t qsize, const uint8_t *r, size_t rsize) {
     return matching_response(q,qsize,r,rsize) && !dns_error_reply(q,r);
 }
-static int bootstrap_tcp(const char *server, const uint8_t *query, size_t length,
-                         uint8_t *answer, size_t *size, uint64_t deadline) {
+static int plain_tcp(const char *host,const char *port,const uint8_t *query,size_t length,
+                         uint8_t *answer, size_t *size, uint64_t deadline,struct address_timing *t) {
     if (dns_cancelled()) return -1;
-    char host[256], port[6];
-    if (numeric_address(server,host,port,"53")) return -1;
-    int fd = open_numeric(host,port,SOCK_STREAM,deadline,NULL,NULL);
+    int fd=open_numeric(host,port,SOCK_STREAM,deadline,NULL,t);
     if (fd < 0) return -1;
     uint8_t header[2]; dns_put16(header,(uint16_t)length);
     int result = socket_exact(fd,header,2,true,deadline) ||
@@ -279,23 +282,56 @@ static int bootstrap_tcp(const char *server, const uint8_t *query, size_t length
     if (!result) {
         *size = dns_u16(header);
         result = *size < 12 || socket_exact(fd,answer,*size,false,deadline) ||
-            !valid_response(query,length,answer,*size) || (dns_u16(answer+2)&0x0200);
+            !matching_response(query,length,answer,*size) || (dns_u16(answer+2)&0x0200);
     }
     close(fd); return result ? -1 : 0;
 }
-static int bootstrap_udp_until(const char *server, const uint8_t *query, size_t length,
-                       uint8_t answer[DNS_MAX_PACKET], size_t *answer_length, uint64_t deadline) {
+static int bootstrap_tcp(const char *server,const uint8_t *query,size_t length,
+                         uint8_t *answer,size_t *size,uint64_t deadline) {
+    char host[256],port[6];
+    if (numeric_address(server,host,port,"53")) return -1;
+    return plain_tcp(host,port,query,length,answer,size,deadline,NULL) || dns_error_reply(query,answer) ? -1 : 0;
+}
+static int plain_udp(const struct upstream *server,const uint8_t *query,size_t length,
+                     uint8_t answer[DNS_MAX_PACKET],size_t *answer_length,uint64_t deadline,
+                     struct address_timing *t) {
+    if (dns_cancelled()) return -1;
+    int fd=open_numeric(server->host,server->port,SOCK_DGRAM,deadline,NULL,t);
+    if (fd < 0) return -1;
+    ssize_t size = -1;
+    /* Use a fresh wire ID without copying or mutating the client packet. */
+    uint8_t id[2];
+    if (length<12 || RAND_bytes(id,sizeof(id))!=1) { close(fd); return -1; }
+    struct iovec vec[]={{id,2},{(void *)(query+2),length-2}};
+    struct msghdr msg={.msg_iov=vec,.msg_iovlen=2};
+    if (sendmsg(fd,&msg,0)==(ssize_t)length) {
+        while (dns_now_ms()<deadline && !dns_wait(fd,POLLIN,deadline)) {
+            size=recv(fd,answer,DNS_MAX_PACKET,0);
+            if (size<0) break;
+            if (size<12 || memcmp(answer,id,2)) { size=-1; continue; }
+            memcpy(answer,query,2);
+            if (matching_response(query,length,answer,(size_t)size)) break;
+            size=-1;
+        }
+    }
+    close(fd);
+    if (size<12) return -1;
+    *answer_length = (size_t)size; return 0;
+}
+static int bootstrap_udp_until(const char *server,const uint8_t *query,size_t length,
+                               uint8_t *answer,size_t *size,uint64_t deadline) {
     if (dns_cancelled()) return -1;
     char host[256], port[6];
     if (numeric_address(server,host,port,"53")) return -1;
-    int fd = open_numeric(host,port,SOCK_DGRAM,deadline,NULL,NULL);
-    if (fd < 0) return -1;
-    ssize_t size = -1;
-    if (send(fd,query,length,0) == (ssize_t)length && !dns_wait(fd,POLLIN,deadline))
-        size = recv(fd,answer,DNS_MAX_PACKET,0);
+    int fd=open_numeric(host,port,SOCK_DGRAM,deadline,NULL,NULL);
+    if (fd<0) return -1;
+    ssize_t n=-1;
+    if (send(fd,query,length,0)==(ssize_t)length && !dns_wait(fd,POLLIN,deadline))
+        n=recv(fd,answer,DNS_MAX_PACKET,0);
     close(fd);
-    if (size < 12 || !valid_response(query,length,answer,(size_t)size)) return -1;
-    *answer_length = (size_t)size; return 0;
+    if (n<12 || !valid_response(query,length,answer,(size_t)n)) return -1;
+    *size=(size_t)n;
+    return 0;
 }
 int bootstrap_exchange_udp(const char *server,const uint8_t *query,size_t length,
                        uint8_t answer[DNS_MAX_PACKET],size_t *answer_length) {
@@ -325,7 +361,7 @@ struct upstream_url {
     atomic_uint refs;
     char text[];
 };
-int upstream_init(struct upstream *s, const char *url) {
+static int parse_upstream(struct upstream *s, const char *url,bool group) {
     memset(s,0,sizeof(*s)); s->fd = -1;
     size_t url_size=strlen(url);
     if (url_size>=2048) return -1;
@@ -334,7 +370,10 @@ int upstream_init(struct upstream *s, const char *url) {
     else if (!strncmp(url,"tls://",6)) { s->protocol=DNS_DOT; authority=url+6; }
     else if (!strncmp(url,"https://",8)) { s->protocol=DNS_DOH; authority=url+8; }
     else if (!strncmp(url,"h3://",5)) { s->protocol=DNS_DOH3; authority=url+5; }
-    else return -1;
+    else if (group) {
+        s->protocol=!strncmp(url,"tcp://",6) ? DNS_TCP : DNS_UDP;
+        authority=s->protocol==DNS_TCP || !strncmp(url,"udp://",6) ? url+6 : url;
+    } else return -1;
     if (strpbrk(authority,"# \t\r\n")) return -1;
     const char *path = strchr(authority,'/');
     size_t length = path ? (size_t)(path-authority) : strlen(authority);
@@ -343,7 +382,18 @@ int upstream_init(struct upstream *s, const char *url) {
     memcpy(address,authority,length); address[length]=0;
     if (strpbrk(address,"@?")) return -1;
     bool http = s->protocol==DNS_DOH || s->protocol==DNS_DOH3;
-    if (numeric_address(address,s->host,s->port,http ? "443" : "853")) return -1;
+    bool plain=s->protocol==DNS_UDP || s->protocol==DNS_TCP;
+    if (numeric_address(address,s->host,s->port,plain ? "53" : http ? "443" : "853")) return -1;
+    if (plain) {
+        struct in_addr v4;
+        struct in6_addr v6;
+        if (*s->port=='+' || path) return -1;
+        if (inet_pton(AF_INET,s->host,&v4)==1) {
+            uint32_t ip=ntohl(v4.s_addr);
+            if (*address=='[' || !(ip>>24) || (ip>>24)>=224) return -1;
+        } else if (inet_pton(AF_INET6,s->host,&v6)!=1 || IN6_IS_ADDR_UNSPECIFIED(&v6) ||
+                   IN6_IS_ADDR_MULTICAST(&v6) || IN6_IS_ADDR_V4MAPPED(&v6)) return -1;
+    }
     if (http) {
         if (!path || strlen(path)>=1536) return -1;
         if (s->protocol==DNS_DOH3) {
@@ -359,6 +409,36 @@ int upstream_init(struct upstream *s, const char *url) {
     s->url=s->url_storage->text;
     s->path_offset=(uint16_t)(path ? (size_t)(path-url) : url_size);
     return 0;
+}
+int upstream_init(struct upstream *s,const char *url) {
+    return parse_upstream(s,url,false);
+}
+int group_upstream_init(struct upstream *s,const char *url) {
+    return parse_upstream(s,url,true);
+}
+
+/* Check interface addresses when accepting routes, outside the query path. */
+bool group_dns_loop(const struct upstream *s,unsigned listener) {
+    if (s->protocol!=DNS_UDP && s->protocol!=DNS_TCP) return false;
+    unsigned port=(unsigned)atoi(s->port);
+    if (port!=53 && port!=listener) return false;
+    struct in_addr v4;
+    struct in6_addr v6;
+    bool ipv4=inet_pton(AF_INET,s->host,&v4)==1;
+    if (ipv4 ? (ntohl(v4.s_addr)>>24)==127 :
+        inet_pton(AF_INET6,s->host,&v6)!=1 || IN6_IS_ADDR_LOOPBACK(&v6)) return true;
+    struct ifaddrs *list=NULL;
+    if (getifaddrs(&list)) return true;
+    bool local=false;
+    for (struct ifaddrs *i=list;i && !local;i=i->ifa_next) {
+        struct sockaddr *a=i->ifa_addr;
+        if (a && ipv4 && a->sa_family==AF_INET)
+            local=((struct sockaddr_in *)a)->sin_addr.s_addr==v4.s_addr;
+        if (a && !ipv4 && a->sa_family==AF_INET6)
+            local=IN6_ARE_ADDR_EQUAL(&((struct sockaddr_in6 *)a)->sin6_addr,&v6);
+    }
+    freeifaddrs(list);
+    return local;
 }
 void upstream_disconnect(struct upstream *s) {
     if (s->tls) {
@@ -995,6 +1075,26 @@ static int exchange_impl(struct upstream *s,const struct bootstrap_servers *boot
     s->health.certificate_error=false;
     s->health.tls_error=(struct tls_failure){0};
     s->health.timed_out=false;
+    if (s->protocol==DNS_UDP || s->protocol==DNS_TCP) {
+        if (s->public_only || start>=deadline) goto done;
+        struct address_timing *t=next_timing(s);
+        begin_timing(t,s,s->host,start,deadline,false);
+        if (s->protocol==DNS_UDP) {
+            result=plain_udp(s,query,length,answer,answer_length,deadline,t);
+            if (t) t->exchange_ms=(unsigned)(dns_now_ms()-start);
+        }
+        if (s->protocol==DNS_TCP || (!result && (answer[2]&2))) {
+            uint64_t now=dns_now_ms();
+            if (s->protocol==DNS_UDP) {
+                t=next_timing(s);
+                begin_timing(t,s,s->host,now,deadline,false);
+            }
+            result=now>=deadline ? -1 : plain_tcp(s->host,s->port,query,length,answer,answer_length,deadline,t);
+            if (t) t->exchange_ms=(unsigned)(dns_now_ms()-now);
+        }
+        s->health.exchange_ms=(unsigned)(dns_now_ms()-start);
+        goto done;
+    }
     if (persistent) {
         struct address_timing *t=next_timing(s);
         begin_timing(t,s,s->addresses[0],start,deadline,true);

@@ -122,6 +122,26 @@ static const char *priority_route_state(FILE *conf) {
   if (ours) return other ? "mixed" : "active";
   return other ? "fallback" : "unknown";
 }
+/* Share a short read-only sample across dashboard polls. Settings and
+ * explicit verification always bypass the sample. */
+void m_registration_status(J *out,bool wrt,bool force) {
+  static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+  static uint64_t until;
+  static int state;
+  pthread_mutex_lock(&lock);
+  if (force || dns_now_ms()>=until) {
+    state=m_registration_state(wrt);
+    until=dns_now_ms()+5000;
+  }
+  int actual=state;
+  pthread_mutex_unlock(&lock);
+  if (actual==-2) return;
+  m_text(out,"dns_registration",actual<0 ? "unknown" : actual ? "present" : "missing");
+  if (wrt && (actual<0 || (actual==0 && strcmp(m_str(out,"dot_priority"),"fallback")) ||
+              (actual==1 && !strcmp(m_str(out,"dot_priority"),"fallback"))))
+    m_text(out,"dot_priority","unknown");
+}
+
 void m_priority_status(J *out) {
   if (!access("/etc/openwrt_release",F_OK)) {
     size_t size=0;

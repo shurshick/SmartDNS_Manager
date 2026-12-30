@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "bootstrap.h"
 #include "dns_internal.h"
 
 #include "default_upstreams.h"
@@ -121,10 +122,13 @@ int sdm_config_read(const char *path, struct configuration *c) {
         } else if (!strcmp(key,"dns_profile")) {
             if (strcmp(value,"normal") && strcmp(value,"gateway")) goto done;
             c->gateway_mode=!strcmp(value,"gateway");
-        } else if (!strcmp(key,"gateway_local") || !strcmp(key,"gateway_fallback")) {
+        } else if (!strcmp(key,"dnssec") && !strcmp(value,"server")) {
+            c->dnssec_mode=PROFILE_SERVER;
+        } else if (!strcmp(key,"dnssec") || !strcmp(key,"gateway_local") || !strcmp(key,"gateway_fallback")) {
             bool enabled=!strcasecmp(value,"true") || !strcasecmp(value,"t") || !strcmp(value,"1");
             if (!enabled && strcasecmp(value,"false") && strcasecmp(value,"f") && strcmp(value,"0")) goto done;
-            if (!strcmp(key,"gateway_local")) c->gateway_local=enabled;
+            if (!strcmp(key,"dnssec")) c->dnssec_mode=enabled ? PROFILE_VALIDATE : PROFILE_OFF;
+            else if (!strcmp(key,"gateway_local")) c->gateway_local=enabled;
             else c->gateway_fallback=enabled;
         } else if (!strcmp(key,"cache_size")) {
             char *end;
@@ -177,7 +181,7 @@ int sdm_config_read(const char *path, struct configuration *c) {
         }
     }
     if (!c->bootstrap_count) {
-        const char *defaults[]={"1.1.1.1","8.8.8.8","[2606:4700:4700::1111]:53","[2001:4860:4860::8888]:53"};
+        const char *defaults[]={BOOT_DEFAULTS};
         for (size_t i=0; i<4; i++) {
             strcpy(fixed->bootstrap[i],defaults[i]);
             c->bootstrap_addresses[i]=fixed->bootstrap[i];
@@ -185,12 +189,12 @@ int sdm_config_read(const char *path, struct configuration *c) {
         c->bootstrap_count=4;
     }
     if (c->bootstrap_count==4 &&
-        (!strcmp(fixed->bootstrap[0],"77.88.8.8") || !strcmp(fixed->bootstrap[0],"77.88.8.8:53")) &&
-        !strcmp(fixed->bootstrap[1],"77.88.8.8:1253") &&
-        (!strcmp(fixed->bootstrap[2],"8.8.8.8") || !strcmp(fixed->bootstrap[2],"8.8.8.8:53")) &&
-        (!strcmp(fixed->bootstrap[3],"1.1.1.1") || !strcmp(fixed->bootstrap[3],"1.1.1.1:53"))) {
-        strcpy(fixed->bootstrap[4],"[2606:4700:4700::1111]:53");
-        strcpy(fixed->bootstrap[5],"[2001:4860:4860::8888]:53");
+        (!strcmp(fixed->bootstrap[0],BOOT_YANDEX) || !strcmp(fixed->bootstrap[0],BOOT_YANDEX ":53")) &&
+        !strcmp(fixed->bootstrap[1],BOOT_YANDEX ":1253") &&
+        (!strcmp(fixed->bootstrap[2],BOOT_GOOGLE) || !strcmp(fixed->bootstrap[2],BOOT_GOOGLE ":53")) &&
+        (!strcmp(fixed->bootstrap[3],BOOT_CF) || !strcmp(fixed->bootstrap[3],BOOT_CF ":53"))) {
+        strcpy(fixed->bootstrap[4],"[" BOOT_CF6 "]:53");
+        strcpy(fixed->bootstrap[5],"[" BOOT_GOOGLE6 "]:53");
         c->bootstrap_addresses[4]=fixed->bootstrap[4]; c->bootstrap_addresses[5]=fixed->bootstrap[5];
         c->bootstrap_count=6;
     }

@@ -10,6 +10,9 @@ USE_PROCD=1
 start_service() {
  procd_open_instance
  procd_set_param command /usr/sbin/smartdns-manager dns -c /etc/smartdns.conf
+ if [ -f /etc/smartdns-manager/quic-diagnostics.enabled ]; then
+  procd_set_param env SDM_QUIC_DIAGNOSTICS=1
+ fi
  procd_set_param respawn 3600 5 0
  procd_set_param stderr 1
  procd_set_param file /etc/smartdns.conf
@@ -29,8 +32,7 @@ service_stopped() {
 extra_command "isolation" "SmartDNS and D2K compatibility"
 iso_detect() {
  backend=absent
- if [ -f /etc/init.d/d2k ] || [ -f /opt/etc/init.d/S99d2k ] ||
-    [ -x /opt/sbin/d2kd ] || [ -x /opt/sbin/d2kc ]; then backend=stopped; fi
+ if iso_installed; then backend=stopped; fi
  if command -v nft >/dev/null; then
    if tables=$(nft list tables 2>/dev/null); then
      if printf '%s\n' "$tables" | grep -qx 'table inet d2k'; then backend=nft; return; fi
@@ -42,6 +44,10 @@ iso_detect() {
    if "$tool" -t mangle -S D2K_OUT >/dev/null 2>&1; then backend=iptables; return
    elif [ "$?" = 4 ] && [ "$backend" != absent ]; then backend=busy; fi
  done
+}
+iso_installed() {
+ [ -f /etc/init.d/d2k ] || [ -f /opt/etc/init.d/S99d2k ] ||
+   [ -x /opt/sbin/d2kd ] || [ -x /opt/sbin/d2kc ]
 }
 # Probe capabilities, not package names. Only an explicit on/repair may install.
 iso_missing() {
@@ -439,6 +445,33 @@ iso_flag() {
 iso_cleanup_tool() {
  if [ -n "$timer" ]; then timeout 1 "$tool" "$@"; else "$tool" "$@"; fi
 }
+# Only first installation may skip the lock and cleanup. An optional
+# xtables frontend may exist without a working mangle table on fw4.
+iso_install_needed() {
+ for file in "$wanted" "$active" "$active.failed" "$active.4" "$active.6" \
+             "$active.4.failed" "$active.6.failed" "$active.4.state" "$active.6.state"; do
+   [ ! -e "$file" ] || return 0
+ done
+ iso_installed && return 0
+ if command -v nft >/dev/null; then
+   tables=$(nft list tables 2>/dev/null) || return 0
+   if printf '%s\n' "$tables" | grep -qx 'table inet d2k'; then return 0; fi
+ fi
+ for tool in iptables ip6tables; do
+   command -v "$tool" >/dev/null || continue
+   timer=
+   if command -v timeout >/dev/null; then timer=yes; fi
+   if snapshot=$(iso_cleanup_tool -t mangle -S 2>/dev/null); then
+     if printf '%s\n' "$snapshot" | grep -Eq '^-(A|N) D2K_(IN|OUT)( |$)'; then return 0; fi
+   else
+     # Some frontends can still read an individual chain.
+     for chain in D2K_IN D2K_OUT; do
+       if iso_cleanup_tool -t mangle -S "$chain" >/dev/null 2>&1; then return 0; fi
+     done
+   fi
+ done
+ return 1
+}
 iso_clean_xt() (
  tool=$1 timer='' fw=iso_cleanup_tool
  case "$(command -v "$tool")" in
@@ -447,38 +480,40 @@ iso_clean_xt() (
  # Each pass also handles another stale mark or a duplicate set of rules.
  for pass in 1 2 3 4 5; do
    snapshot=$(iso_cleanup_tool -t mangle -S 2>&1) || {
+     rc=$?
      case "$snapshot" in *"Table does not exist"*) exit 0;; esac
+     echo "$tool -t mangle -S (exit $rc)" >&2
      exit 1
    }
    tagged=$(printf '%s\n' "$snapshot" | awk '
      $1=="-A" && ($2=="D2K_IN" || $2=="D2K_OUT") && /--comment "?sdm-dns-(in|out|save)"? /') || exit 1
    [ -n "$tagged" ] || exit 0
-   [ "$pass" != 5 ] || exit 1
+   [ "$pass" != 5 ] || { echo "$tool: правила sdm-dns остались в mangle" >&2; exit 1; }
    bit=
    rules=$tagged iso_xt_current
-   [ -n "$bit" ] || exit 1
-   iso_xt_rules del || exit 1
+   [ -n "$bit" ] || { echo "$tool: не определена метка sdm-dns" >&2; exit 1; }
+   iso_xt_rules del || { echo "$tool: ошибка удаления правил sdm-dns" >&2; exit 1; }
  done
 )
 iso_clean() {
  for attempt in 1 2 3; do
-   if iso_clean_once; then
+   if reason=$(iso_clean_once 2>&1); then
      rm -f "$active" "$active.failed" "$active.4" "$active.6" \
        "$active.4.failed" "$active.6.failed" "$active.4.state" "$active.6.state"
      return $?
    fi
    [ "$attempt" = 3 ] || sleep 1
  done
- echo "cleanup_failed" >&2
+ echo "${reason:-cleanup_failed}" >&2
  return 1
 }
 iso_clean_once() {
  # A backend change can leave rules in both sets of chains.
  found=no
  if command -v nft >/dev/null; then
-   tables=$(nft list tables 2>/dev/null) || return 1
+   tables=$(nft list tables 2>/dev/null) || { echo "nft list tables (exit $?)" >&2; return 1; }
    if printf '%s\n' "$tables" | grep -qx 'table inet d2k'; then
-     iso_nft || return 1
+     iso_nft || { echo "nft: не удалось проверить или удалить правила sdm-dns в inet d2k" >&2; return 1; }
      found=yes
    fi
  fi
@@ -488,7 +523,10 @@ iso_clean_once() {
      found=yes
    fi
  done
- [ "$found" = yes ] || { [ ! -f "$active.4" ] && [ ! -f "$active.6" ]; }
+ if [ "$found" = no ] && { [ -f "$active.4" ] || [ -f "$active.6" ]; }; then
+   echo "Нет доступного файрвола для проверки активной изоляции" >&2
+   return 1
+ fi
 }
 iso_try_lock() {
  if command -v flock >/dev/null; then flock -n 9
@@ -502,14 +540,18 @@ isolation() (
  active=/var/run/smartdns-dns-isolated
  umask 077
  saved4='' saved6='' mark4='' mark6=
- case "$action" in details|sync|off|on|teardown) ;; *) exit 1;; esac
+ case "$action" in
+   prepare) iso_install_needed || exit 0; action=off;;
+   details|sync|off|on|teardown) ;;
+   *) exit 1;;
+ esac
  if [ "$action" != details ]; then
    # Keep a stable inode, distinct from the mkdir lock used by older releases.
    exec 9>>"$active.flock" || exit 1
    tries=0
    case "$action" in off|teardown) tries=2;; esac
    until iso_try_lock; do
-     [ "$tries" -gt 0 ] || { echo busy; exit 1; }
+     [ "$tries" -gt 0 ] || { if [ "$1" = prepare ]; then echo "busy: $active.flock"; else echo busy; fi; exit 1; }
      tries=$((tries-1))
      sleep 1
    done

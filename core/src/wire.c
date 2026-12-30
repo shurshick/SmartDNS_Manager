@@ -156,7 +156,7 @@ size_t dns_udp_limit(const uint8_t *packet,size_t length) {
     return 512;
 }
 
-static enum dns_failure_kind classify_servfail(const uint8_t *packet, size_t length, unsigned *ede) {
+static enum dns_failure_kind classify_servfail(const uint8_t *packet, size_t length, unsigned *ede, unsigned *diagnostic) {
     unsigned validation = 0;
     struct dns_question question;
     if (dns_question(packet, length, &question)) return DNS_FAILURE_STOP;
@@ -182,6 +182,12 @@ static enum dns_failure_kind classify_servfail(const uint8_t *packet, size_t len
                 if (code == 15) {
                     if (option_length < 2) return DNS_FAILURE_STOP;
                     unsigned info = dns_u16(packet+option);
+                    if (diagnostic) {
+                        if ((info>=15 && info<=18) || info==22 || (!*diagnostic && info==23))
+                            *diagnostic=info;
+                        option += option_length;
+                        continue;
+                    }
                     /* Not Ready, No Reachable Authority, Network Error. */
                     if (info == 14 || info == 22 || info == 23) temporary = true;
                     else if (ede && ((info >= 6 && info <= 12) || info == 25)) {
@@ -202,7 +208,14 @@ static enum dns_failure_kind classify_servfail(const uint8_t *packet, size_t len
 }
 
 enum dns_failure_kind dns_classify_servfail(const uint8_t *packet, size_t length) {
-    return classify_servfail(packet, length, NULL);
+    return classify_servfail(packet, length, NULL,NULL);
+}
+
+/* Diagnostic only. Policy and validation must not trust upstream EDE. */
+unsigned dns_transport_ede(const uint8_t *packet,size_t length) {
+    unsigned code=0;
+    if (length>=12 && dns_u16(packet+10)) classify_servfail(packet,length,NULL,&code);
+    return code;
 }
 
 /* Only attribute a complete SERVFAIL with exclusively validation EDEs.
@@ -210,7 +223,7 @@ enum dns_failure_kind dns_classify_servfail(const uint8_t *packet, size_t length
 unsigned dns_validation_ede(const uint8_t *packet, size_t length) {
     if (length < 12 || (dns_u16(packet+2) & 0xfa3f) != 0x8002 || dns_u16(packet+6)) return 0;
     unsigned ede = 0;
-    classify_servfail(packet, length, &ede);
+    classify_servfail(packet, length, &ede,NULL);
     return ede;
 }
 

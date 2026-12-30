@@ -14,3 +14,45 @@ start_service() {
  procd_set_param stderr 1
  procd_close_instance
 }
+
+# Called only by the installer after publishing the optional LuCI view.
+# shellcheck disable=SC2034
+EXTRA_COMMANDS="luci_deps"
+luci_missing() {
+ [ -x /usr/bin/ucode ] || echo ucode
+ [ -r /usr/lib/ucode/fs.so ] || echo ucode-mod-fs
+ [ -x /usr/bin/nc ] || [ -x /bin/nc ] || [ -x /usr/bin/netcat ] ||
+  /bin/busybox nc --help 2>&1 | grep -q 'Usage: nc' || echo netcat
+}
+
+luci_install() {
+ # shellcheck disable=SC3043
+ local pm verb pkg missing
+ if [ -x /usr/bin/apk ]; then pm=/usr/bin/apk; verb=add
+ elif [ -x /bin/opkg ]; then pm=/bin/opkg; verb=install
+ else
+  logger -t smartdns-manager "LuCI: нет apk/opkg для установки $*. Панель доступна на порту 8092."
+  return 1
+ fi
+ # Try cached indexes even if an unrelated feed is unavailable.
+ "$pm" update || logger -t smartdns-manager "LuCI: не все индексы пакетов обновлены"
+ for pkg in "$@"; do
+  "$pm" "$verb" "$pkg" || logger -t smartdns-manager "LuCI: ошибка установки $pkg"
+ done
+ missing=$(luci_missing)
+ if [ -n "$missing" ]; then
+  logger -t smartdns-manager "LuCI: по-прежнему отсутствуют $missing. Панель доступна на порту 8092."
+ else
+  logger -t smartdns-manager "LuCI: компоненты панели установлены"
+ fi
+}
+
+luci_deps() {
+ # Only fixed package names are emitted.
+ # shellcheck disable=SC2046
+ set -- $(luci_missing)
+ [ "$#" -gt 0 ] || return 0
+ logger -t smartdns-manager "LuCI: установка $* в фоне"
+ # Never hold the SDM installation lock waiting for package feeds.
+ luci_install "$@" </dev/null >/dev/null 2>&1 &
+}

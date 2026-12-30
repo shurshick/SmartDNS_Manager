@@ -90,12 +90,14 @@ void load_ai_routes(const char *hosts_path, struct host_table *hosts) {
 /* A profile owns ordering, never connections. All its groups share endpoint
  * indices, including addresses used by other profiles. */
 static int register_group_server(struct group_health **list,size_t *count,size_t *capacity,
-                                 const char *url,bool ai,bool named) {
+                                 const char *url,bool ai,bool named,unsigned listener) {
     struct upstream parsed;
-    if (upstream_init(&parsed,url)) return -1;
+    if (ai ? upstream_init(&parsed,url) : group_upstream_init(&parsed,url)) return -1;
     char key[2048];
     upstream_key(&parsed,key);
+    bool loop=group_dns_loop(&parsed,listener);
     upstream_free(&parsed);
+    if (loop) return -1;
     struct group_health *entry=find_group_server(*list,*count,key);
     if (!entry) {
         if (*count==*capacity) {
@@ -119,7 +121,7 @@ struct named_profile *named_find(struct named_profile *p,const char *id) {
     return NULL;
 }
 static int read_named_profile(const char *name,const char *value,struct named_profile **profiles,
-                              struct group_health **list,size_t *count,size_t *capacity) {
+                              struct group_health **list,size_t *count,size_t *capacity,unsigned listener) {
     if (!name || !*name || !m_id(name) || named_find(*profiles,name)) return -1;
     struct named_profile *p=calloc(1,sizeof(*p));
     if (!p) return -1;
@@ -130,13 +132,19 @@ static int read_named_profile(const char *name,const char *value,struct named_pr
     char *mode=strtok_r(text," \t",&state),*n=strtok_r(NULL," \t",&state),*end;
     int result=-1;
     if (!mode || (strcmp(mode,"fastest") && strcmp(mode,"ordered")) || !n) goto done;
+    if (!strcmp(n,"dnssec-off") || !strcmp(n,"dnssec-server")) {
+        p->dnssec_mode=!strcmp(n,"dnssec-off") ? PROFILE_OFF : PROFILE_SERVER;
+        n=strtok_r(NULL," \t",&state);
+        if (!n) goto done;
+    }
     unsigned long primary=strtoul(n,&end,10);
     if (*end || primary<1 || primary>64) goto done;
     for (char *url=strtok_r(NULL," \t",&state);url;url=strtok_r(NULL," \t",&state)) {
         struct named_pool *pool=&p->pool[p->pool[0].count>=primary];
         if (pool->count>=64) goto done;
-        int idx=register_group_server(list,count,capacity,url,false,true);
+        int idx=register_group_server(list,count,capacity,url,false,true,listener);
         if (idx<0) goto done;
+        if (p->dnssec_mode==PROFILE_VALIDATE) (*list)[idx].validated_profile=true;
         pool->index[pool->count++]=(size_t)idx;
     }
     if (p->pool[0].count!=primary) goto done;
@@ -195,16 +203,18 @@ int update_group_servers(struct configuration *c,const struct host_table *hosts)
     struct named_profile *profiles=NULL;
     size_t count=0,capacity=0,profile_count=0;
     if (hosts->has_group_routes) {
+        const char *port=c->settings ? strrchr(c->settings->listen,':') : NULL;
+        unsigned listener=port ? (unsigned)atoi(port+1) : 5354;
         for (size_t i=0;i<hosts->meta_count;i++) {
             const struct host_meta *meta=&hosts->meta[i];
             const char *value=hosts->text+meta->value;
             if (meta->kind=='p') {
-                if (++profile_count>64 || read_named_profile(hosts->text+meta->name,value,&profiles,&next,&count,&capacity)) goto failed;
+                if (++profile_count>64 || read_named_profile(hosts->text+meta->name,value,&profiles,&next,&count,&capacity,listener)) goto failed;
                 continue;
             }
             const char *url = meta->kind == 'u' ? value :
                               meta->kind == 'a' ? hosts->ai_routes[dns_ai_profile(value)] : NULL;
-            if (url && register_group_server(&next,&count,&capacity,url,meta->kind=='a',false)<0) goto failed;
+            if (url && register_group_server(&next,&count,&capacity,url,meta->kind=='a',false,listener)<0) goto failed;
         }
         for (size_t i=0;i<hosts->meta_count;i++)
             if (hosts->meta[i].kind=='r' && !named_find(profiles,hosts->text+hosts->meta[i].value)) goto failed;
@@ -218,6 +228,7 @@ int update_group_servers(struct configuration *c,const struct host_table *hosts)
     bool changed=count!=c->group_server_count;
     for (struct named_profile *p=profiles;p;p=p->next) {
         struct named_profile *old=named_find(c->profiles,p->id);
+        if (!old || old->dnssec_mode!=p->dnssec_mode) changed=true;
         if (!old || !next || !c->group_servers) continue;
         for (unsigned j=0;j<2;j++) {
             struct named_pool *pool=&p->pool[j],*prev=&old->pool[j];

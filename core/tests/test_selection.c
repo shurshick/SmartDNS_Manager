@@ -6,11 +6,11 @@
 pthread_mutex_t health_lock=PTHREAD_MUTEX_INITIALIZER;
 
 static void test_incidents(void) {
-    struct sockaddr_in addr[3]={0};
+    union probe_target addr[PROBE_TARGETS]={0};
     int sockets[2];
     for (int i=0;i<2;i++) {
-        addr[i].sin_family=AF_INET;
-        addr[i].sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+        addr[i].v4.sin_family=AF_INET;
+        addr[i].v4.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
         sockets[i]=socket(AF_INET,SOCK_STREAM,0);
         socklen_t len=sizeof(addr[i]);
         assert(sockets[i]>=0 && !bind(sockets[i],(struct sockaddr *)&addr[i],len));
@@ -40,11 +40,19 @@ static void test_incidents(void) {
     network_set_probe_start(2,0);
     network_wait_result(true,"missing",32,800,start,&(struct dns_job){.received_us=1,.prequeue_us=275});
     int udp=socket(AF_INET,SOCK_DGRAM,0);
-    addr[2].sin_family=AF_INET;
-    addr[2].sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    addr[2].v4.sin_family=AF_INET;
+    addr[2].v4.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
     socklen_t slen=sizeof(addr[2]);
     assert(udp>=0 && !bind(udp,(struct sockaddr *)&addr[2],slen));
     assert(!getsockname(udp,(struct sockaddr *)&addr[2],&slen));
+    int v6=socket(AF_INET6,SOCK_STREAM,0);
+    if (v6>=0) {
+        addr[3].v6.sin6_family=AF_INET6;
+        addr[3].v6.sin6_addr=in6addr_loopback;
+        socklen_t len=sizeof(addr[3].v6);
+        if (bind(v6,&addr[3].sa,len)) { close(v6); v6=-1; addr[3].sa.sa_family=0; }
+        else { assert(!getsockname(v6,&addr[3].sa,&len)); assert(!listen(v6,1)); }
+    }
     network_tick(addr);
     struct sockaddr_in client;
     uint8_t packet[512];
@@ -70,6 +78,10 @@ static void test_incidents(void) {
     struct json_object *events=json_object_object_get(snap,"network_history");
     assert(json_object_array_length(events)==1);
     struct json_object *event=json_object_array_get_idx(events,0);
+    if (v6>=0) {
+        assert(!strcmp(json_object_get_string(json_object_object_get(event,"tcp_cloudflare_v6")),"ok"));
+        close(v6);
+    }
     assert(!json_object_get_boolean(json_object_object_get(event,"active")));
     assert(!strcmp(json_object_get_string(json_object_object_get(event,"tcp_cloudflare")),"ok"));
     assert(!strcmp(json_object_get_string(json_object_object_get(event,"tcp_google")),"failed"));
@@ -137,20 +149,29 @@ static void test_reserve_order(void) {
     main[0].health=(struct upstream_health){.failed=true,.timed_out=true,.last_failure=107,.observed_ms=90000}; /* Wall clock moved back 7 s. */
     reserve[1].health.last_success=1; /* Wall time also may jump forward. */
     reserve[1].health.observed_ms=80000;
-    assert(!recent_reserve(&c,100000)); /* Another primary remains untested. */
+    assert(!recent_reserve(&c,NULL,100000)); /* Another primary remains untested. */
     main[1].health=main[0].health;
-    assert(recent_reserve(&c,100000)==2);
-    assert(recent_reserve(&c,105000)==2);
-    assert(!recent_reserve(&c,105001)); /* Retry the primaries. */
+    assert(recent_reserve(&c,NULL,100000)==2);
+    struct named_profile named={.pool={{.count=1,.index={0}},{.count=2,.index={1,2}}}};
+    struct group_health entries[3]={0};
+    c.group_servers=entries;
+    entries[0].status=main[0].health;
+    entries[2].status=reserve[1].health;
+    assert(recent_reserve(&c,&named,105000)==2);
+    entries[2].retry_after=105001;
+    assert(!recent_reserve(&c,&named,105000));
+    assert(!recent_reserve(&c,&named,105001));
+    assert(recent_reserve(&c,NULL,105000)==2);
+    assert(!recent_reserve(&c,NULL,105001)); /* Retry the primaries. */
     reserve[1].health.observed_ms=39999;
-    assert(!recent_reserve(&c,100000)); /* Stale success. */
+    assert(!recent_reserve(&c,NULL,100000)); /* Stale success. */
     reserve[1].health.observed_ms=40000;
-    assert(recent_reserve(&c,100000)==2);
+    assert(recent_reserve(&c,NULL,100000)==2);
     reserve[1].health.failed=true;
-    assert(!recent_reserve(&c,100000));
+    assert(!recent_reserve(&c,NULL,100000));
     reserve[1].health.failed=false;
     main[1].health.failed=false;
-    assert(!recent_reserve(&c,100000)); /* Primary recovered. */
+    assert(!recent_reserve(&c,NULL,100000)); /* Primary recovered. */
 }
 
 int main(void) {

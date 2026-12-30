@@ -111,7 +111,7 @@ bool telemetry_resize(struct telemetry *t,size_t capacity) {
     t->capacity=capacity;
     return true;
 }
-static const char *path_names[]={"hosts","cache","upstream","fallback","gateway","gateway_fallback","ntp","group","private_ptr","truncated_query","local_ddr","local_zone"};
+static const char *path_names[]={"hosts","cache","upstream","fallback","gateway","gateway_fallback","ntp","group","private_ptr","truncated_query","local_ddr","local_zone","client_query"};
 static const char *type_names[]={"A","AAAA","PTR","HTTPS","SVCB","MX","CNAME","NS","SOA",
     "TXT","SRV","DS","DNSKEY","RRSIG","CAA","ANY","OPT","OTHER"};
 static const uint16_t type_numbers[]={1,28,12,65,64,15,5,2,6,16,33,43,48,46,257,255,41};
@@ -121,6 +121,13 @@ static const char *type_name(uint16_t type) {
     return "OTHER";
 }
 static const char *const reply_names[]={"NOERROR","FORMERR","SERVFAIL","NXDOMAIN","NOTIMP","REFUSED","OTHER"};
+
+/* RD=0 refusal is an explicit reply to a non-recursive request.
+ * Do not infer malformed input from a name or an unfamiliar RR type. */
+static bool client_reply(const struct dns_question *q,const uint8_t *query,unsigned code) {
+    return (query[2]&2) || q->class_id!=1 || !q->type || q->type==41 || q->type==65535 ||
+           (code==5 && !(query[2]&1));
+}
 
 struct json_object *telemetry_event(const uint8_t *query,size_t query_size,
     const uint8_t *answer,size_t size,const char *path,const char *rule,
@@ -138,6 +145,15 @@ struct json_object *telemetry_event(const uint8_t *query,size_t query_size,
     json_object_object_add(event,"diagnostic",json_object_new_boolean(diagnostic));
     json_object_object_add(event,"milliseconds",json_object_new_double(milliseconds));
     unsigned code=size>=12 ? dns_u16(answer+2)&15 : 2;
+    if (code==1 || code==2 || code==5) {
+        json_number(event,"qtype",q.type);
+        json_number(event,"qclass",q.class_id);
+        if (!strcmp(path,"client_query"))
+            json_string(event,"client_reason",code==5 ? "class" :
+                (!q.type || q.type==41 || q.type==65535) ? "type" : "format");
+        if (!strcmp(path,"client_query") || client_reply(&q,query,code))
+            json_object_object_add(event,"client_reply",json_object_new_boolean(true));
+    }
     unsigned ede=(query[3]&16) ? 0 : dns_validation_ede(answer,size);
     if (ede) json_number(event,"dnssec_ede",ede);
     if (!(query[2]&1) || code==1 || code==2 || code==5)
@@ -273,7 +289,7 @@ void telemetry_validation(struct telemetry *t,const char *url,const char *state,
 
 struct refusal_sample {
     char domain[DNS_MAX_NAME],type[12],server[128],reason[192],retry[128],result[24];
-    unsigned ede, count;
+    unsigned ede,upstream_ede,count;
     time_t at;
 };
 struct refusal_minute {
@@ -286,7 +302,69 @@ struct refusal_history {
     unsigned next, cursor;
     struct { char domain[DNS_MAX_NAME],type[12]; } seen[32];
 };
+struct recent_error {
+    time_t at;
+    char domain[DNS_MAX_NAME],type[12],server[128],rcode[16],reason[96];
+    unsigned ede,ms;
+    uint16_t qtype,qclass;
+    bool client;
+    char trace[192];
+};
+struct recent_errors { unsigned next; struct recent_error rows[12]; };
+static void save_error(struct telemetry *t,struct json_object *event,const char *type,double ms,bool dnssec) {
+    if (!event || !t->logging) return;
+    if (!t->recent_errors) t->recent_errors=calloc(1,sizeof(*t->recent_errors));
+    struct recent_errors *h=t->recent_errors;
+    if (!h) return;
+    struct recent_error *r=&h->rows[h->next];
+    h->next=(h->next+1)%12;
+    r->at=time(NULL); r->ms=(unsigned)ms;
+    r->ede=json_object_get_int(json_object_object_get(event,"upstream_ede"));
+    peak_text(r->domain,sizeof(r->domain),event_string(event,"domain"));
+    peak_text(r->type,sizeof(r->type),type);
+    peak_text(r->server,sizeof(r->server),event_string(event,"upstream"));
+    peak_text(r->rcode,sizeof(r->rcode),event_string(event,"rcode"));
+    struct json_object *a=json_object_object_get(event,"attempts");
+    size_t n=json_object_is_type(a,json_type_array) ? json_object_array_length(a) : 0;
+    r->qtype=json_object_get_int(json_object_object_get(event,"qtype"));
+    r->qclass=json_object_get_int(json_object_object_get(event,"qclass"));
+    r->client=json_object_get_boolean(json_object_object_get(event,"client_reply"));
+    /* First two and final attempt only. No userinfo, paths or query strings. */
+    size_t used=0;
+    r->trace[0]=0;
+    for (size_t i=0;i<n;i++) {
+        if (i==2 && n>3) i=n-1;
+        struct json_object *step=json_object_array_get_idx(a,i);
+        const char *url=event_string(step,"server"),*host=strstr(url,"://");
+        host=host ? host+3 : url;
+        size_t len=strcspn(host,"/?#");
+        if (memchr(host,'@',len)) { host="DNS"; len=3; }
+        unsigned ede=json_object_get_int(json_object_object_get(step,"upstream_ede"));
+        const char *state=event_string(step,"failure");
+        if (!*state) state=event_string(step,"validation");
+        char label[24];
+        if (ede) { snprintf(label,sizeof(label),"EDE %u",ede); state=label; }
+        if (!*state) state=event_string(step,"state");
+        int printed=snprintf(r->trace+used,sizeof(r->trace)-used,"%s%.*s %.*s %u ms",
+                            i==0 ? "" : i>2 ? " ... " : " > ",(int)(len>24?24:len),host,16,state,
+                            (unsigned)json_object_get_int(json_object_object_get(step,"milliseconds")));
+        if (printed<0 || (size_t)printed>=sizeof(r->trace)-used) break;
+        used+=(size_t)printed;
+    }
+    const char *why=dnssec ? "DNSSEC" : event_string(event,"client_reason");
+    if (json_object_get_boolean(json_object_object_get(event,"refusal_hit"))) why="DNSSEC (cache)";
+    else if (n) {
+        struct json_object *last=json_object_array_get_idx(a,n-1);
+        const char *detail=event_string(last,"failure");
+        if (!*detail) detail=event_string(last,"validation_reason");
+        if (!*detail) detail=event_string(last,"error");
+        if (*detail) why=detail;
+    }
+    peak_text(r->reason,sizeof(r->reason),why);
+}
 void telemetry_forget_names(struct telemetry *t) {
+    free(t->recent_errors);
+    t->recent_errors=NULL;
     free(t->refusals);
     t->refusals=NULL;
 }
@@ -327,6 +405,8 @@ static void record_refusal(struct telemetry *t,time_t minute,struct json_object 
     size_t n=json_object_is_type(attempts,json_type_array) ? json_object_array_length(attempts) : 0;
     const char *server=event_string(event,"upstream"), *reason="";
     unsigned ede=json_object_get_int(json_object_object_get(event,"dnssec_ede"));
+    unsigned external=json_object_get_int(json_object_object_get(event,"upstream_ede"));
+    if (json_object_get_boolean(json_object_object_get(event,"refusal_hit"))) reason="DNSSEC (cache)";
     size_t index=n;
     for (size_t i=0;i<n;i++) {
         struct json_object *a=json_object_array_get_idx(attempts,i);
@@ -342,11 +422,11 @@ static void record_refusal(struct telemetry *t,time_t minute,struct json_object 
         struct refusal_sample *s=&p->examples[i];
         if (s->count) {
             if (strcmp(s->domain,domain) || strcmp(s->type,type) ||
-                strcmp(s->server,server) || strcmp(s->reason,reason) || s->ede!=ede) continue;
+                strcmp(s->server,server) || strcmp(s->reason,reason) || s->ede!=ede || s->upstream_ede!=external) continue;
             s->count++;
             return;
         }
-        s->count=1; s->at=time(NULL); s->ede=ede;
+        s->count=1; s->at=time(NULL); s->ede=ede; s->upstream_ede=external;
         peak_text(s->domain,sizeof(s->domain),domain);
         peak_text(s->type,sizeof(s->type),type);
         peak_text(s->server,sizeof(s->server),server);
@@ -363,6 +443,7 @@ static void record_refusal(struct telemetry *t,time_t minute,struct json_object 
 
 static void validation_snapshot(const struct telemetry *t,struct json_object *out,bool details) {
     json_number(out,"servfail",t->servfail);
+    json_number(out,"client_replies",t->client_replies);
     json_number(out,"servfail_other",t->servfail-t->dnssec_refusals);
     json_number(out,"dnssec_ede",t->dnssec_ede);
     json_number(out,"dnssec_coalesced",t->dnssec_joined);
@@ -370,6 +451,24 @@ static void validation_snapshot(const struct telemetry *t,struct json_object *ou
     json_number(out,"dnssec_unclassified",t->dnssec_unclassified);
     json_number(out,"dnssec_primary",t->dnssec_refusals-t->dnssec_joined-t->dnssec_repeats-t->dnssec_unclassified);
     if (!details) return;
+    const struct recent_errors *errors=t->recent_errors;
+    if (errors && t->logging) {
+        struct json_object *list=json_object_new_array();
+        json_object_object_add(out,"recent_errors",list);
+        for (unsigned i=0;i<12;i++) {
+            const struct recent_error *r=&errors->rows[(errors->next+11-i)%12];
+            if (!r->at) break;
+            struct json_object *o=json_object_new_object();
+            json_timestamp(o,"at",r->at); json_number(o,"ms",r->ms);
+            json_string(o,"domain",r->domain); json_string(o,"type",r->type);
+            json_string(o,"server",r->server); json_string(o,"rcode",r->rcode);
+            json_string(o,"reason",r->reason); json_number(o,"upstream_ede",r->ede);
+            if (*r->trace) json_string(o,"trace",r->trace);
+            json_number(o,"qtype",r->qtype); json_number(o,"qclass",r->qclass);
+            if (r->client) json_object_object_add(o,"client_reply",json_object_new_boolean(true));
+            json_object_array_add(list,o);
+        }
+    }
     struct json_object *servers=json_object_new_array(),*history=json_object_new_array();
     json_object_object_add(out,"dnssec_servers",servers);
     json_object_object_add(out,"dnssec_history",history);
@@ -402,6 +501,7 @@ static void validation_snapshot(const struct telemetry *t,struct json_object *ou
             json_string(row,"domain",s->domain); json_string(row,"type",s->type);
             json_string(row,"server",s->server); json_string(row,"reason",s->reason);
             if (s->ede) json_number(row,"ede",s->ede);
+            if (s->upstream_ede) json_number(row,"upstream_ede",s->upstream_ede);
             if (*s->retry) {
                 json_string(row,"retry",s->retry); json_string(row,"result",s->result);
             }
@@ -411,14 +511,21 @@ static void validation_snapshot(const struct telemetry *t,struct json_object *ou
     }
 }
 
-static void count_query(struct telemetry *t,const char *path,const char *type,bool failed,bool servfail,unsigned ede,bool dnssec,double milliseconds,bool ai,
-                        const char *note,bool shared,bool delayed,bool coalesced,unsigned group,
+static void count_query(struct telemetry *t,const char *path,const char *type,bool failed,bool client,bool servfail,unsigned ede,bool dnssec,double milliseconds,bool ai,
+                        const char *note,bool shared,bool delayed,bool expired,bool coalesced,unsigned group,
                         struct json_object *event) {
     bool local=!strcmp(path,"hosts") || !strcmp(path,"private_ptr") || !strcmp(path,"local_ddr") || !strcmp(path,"local_zone"),cached=!strcmp(path,"cache");
     bool truncated=!strcmp(path,"truncated_query");
-    bool remote=!local && !cached && !truncated;
-    if (truncated) failed=false; /* Client format error, no upstream exchange. */
+    bool rejected=!strcmp(path,"client_query");
+    bool remote=!local && !cached && !truncated && !rejected;
+    client=client || rejected;
+    if (failed && (client || truncated)) {
+        t->client_replies++;
+        if (!truncated) save_error(t,event,type,milliseconds,false);
+        failed=servfail=false;
+    }
     struct telemetry_bucket *b=current_bucket(t);
+    if (failed) save_error(t,event,type,milliseconds,dnssec || ede);
     if (servfail) { t->servfail++; b->servfail++; }
     if (servfail && (dnssec || ede)) {
         t->dnssec_refusals++; b->dnssec++;
@@ -426,8 +533,11 @@ static void count_query(struct telemetry *t,const char *path,const char *type,bo
         record_refusal(t,b->minute,event,type,coalesced);
         failed=false;
     }
+    t->cache_shared+=cached && shared;
+    t->cache_expired_replies+=cached && !shared && expired;
+    t->cache_delayed+=cached && !shared && !expired && delayed;
     t->shared_replies+=shared;
-    t->ready_cache+=cached && !shared && !delayed;
+    t->ready_cache+=cached && !shared && !delayed && !expired;
     t->total++;
     t->duration+=milliseconds;
     t->errors+=failed; t->local+=local; t->cached+=cached; t->remote+=remote;
@@ -470,15 +580,15 @@ static void count_query(struct telemetry *t,const char *path,const char *type,bo
     }
 }
 void telemetry_count_reply(struct telemetry *t,const struct dns_question *q,const char *path,
-                           const uint8_t *query, const uint8_t *answer, size_t size, double milliseconds,bool ai,const char *note,bool shared,bool delayed,bool local_refusal,
+                           const uint8_t *query, const uint8_t *answer, size_t size, double milliseconds,bool ai,const char *note,bool shared,bool delayed,bool expired,bool local_refusal,
                            bool coalesced,unsigned group) {
     if (dns_service_marker(q->name)) return;
     t->sequence++;
     unsigned rcode=size>=12 ? answer[3]&15 : 2;
     bool check=rcode==2 && !(query[3]&16);
     if (!(query[2]&1)) t->rd0_replies[rcode<6 ? rcode : 6]++;
-    count_query(t,path,type_name(q->type),rcode==1 || rcode==2 || rcode==5,rcode==2,check ? dns_validation_ede(answer,size) : 0,
-                check && local_refusal,milliseconds,ai,note,shared,delayed,coalesced,group,NULL);
+    count_query(t,path,type_name(q->type),rcode==1 || rcode==2 || rcode==5,client_reply(q,query,rcode),rcode==2,check ? dns_validation_ede(answer,size) : 0,
+                check && local_refusal,milliseconds,ai,note,shared,delayed,expired,coalesced,group,NULL);
 }
 /* One allocation per retained row. Keep searchable strings separately so a
  * filtered page only decodes rows it actually returns. */
@@ -602,15 +712,15 @@ void telemetry_record(struct telemetry *t,struct json_object *event) {
         struct json_object *flag=json_object_object_get(event,"coalesced");
         bool coalesced=flag ? json_object_get_boolean(flag) : shared;
         int group=json_object_get_int(json_object_object_get(event,"coalesce_group"));
-        bool delayed=json_object_get_int64(json_object_object_get(event,"deferred_ms"))>0 ||
-                     !strcmp(event_string(event,"origin"),"stale") ||
+        bool delayed=json_object_get_int64(json_object_object_get(event,"deferred_ms"))>0;
+        bool expired=!strcmp(event_string(event,"origin"),"stale") ||
                      json_object_get_boolean(json_object_object_get(event,"expired_cache"));
-        count_query(t,path,type,failed,!strcmp(code,"SERVFAIL"),
+        count_query(t,path,type,failed,json_object_get_boolean(json_object_object_get(event,"client_reply")),!strcmp(code,"SERVFAIL"),
                     json_object_get_int(json_object_object_get(event,"dnssec_ede")),
                     json_object_get_boolean(json_object_object_get(event,"local_refusal")),
                     json_object_get_double(json_object_object_get(event,"milliseconds")),
                     json_object_get_boolean(json_object_object_get(event,"dns_ai")),
-                    json_object_get_string(json_object_object_get(event,"ai_note")),shared,delayed,
+                    json_object_get_string(json_object_object_get(event,"ai_note")),shared,delayed,expired,
                     coalesced,group>0 ? (unsigned)group : 0,event);
     }
     if (t->logging) {
@@ -776,6 +886,17 @@ char *telemetry_journal_page(const struct journal_view *v,int limit,int offset,c
     return body;
 }
 
+void telemetry_counters(const struct telemetry *t,struct json_object *out) {
+    time_t minute=time(NULL)/60;
+    const struct telemetry_bucket *b=&t->buckets[(size_t)minute%1440];
+    json_number(out,"total",t->total);
+    json_number(out,"minute",b->minute==minute ? b->total : 0);
+    json_number(out,"errors",t->errors);
+    for (size_t i=0;i<sizeof(path_names)/sizeof(*path_names);i++)
+        if (!strcmp(path_names[i],"cache")) json_number(out,"cache",t->paths[i]);
+    json_object_object_add(out,"mean_ms",json_object_new_double(t->total ? t->duration/t->total : 0));
+}
+
 struct json_object *telemetry_snapshot(struct telemetry *t,int limit,int offset,
                                       const char *search,const char *path) {
     struct json_object *out=json_object_new_object(), *rows=json_object_new_array();
@@ -793,6 +914,9 @@ struct json_object *telemetry_snapshot(struct telemetry *t,int limit,int offset,
     struct json_object *rd0=json_object_new_object();
     for (unsigned i=0;i<7;i++) json_number(rd0,reply_names[i],t->rd0_replies[i]);
     json_object_object_add(out,"rd0_replies",rd0);
+    json_number(out,"cache_shared",t->cache_shared);
+    json_number(out,"cache_expired_replies",t->cache_expired_replies);
+    json_number(out,"cache_delayed",t->cache_delayed);
     json_number(out,"ready_cache",t->ready_cache);
     json_number(out,"shared_replies",t->shared_replies);
     json_number(out,"watchdog_queries",t->watchdog_queries);

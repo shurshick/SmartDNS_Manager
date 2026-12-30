@@ -137,8 +137,11 @@ void select_server(struct configuration *root,unsigned pool,size_t measured,uint
 
 struct profile_request {
     size_t remaining;
+    uint16_t qtype;
     unsigned timeouts,connect,verified_ms,reserve_ms;
     bool ready,local_busy,using_reserve,recovered;
+    enum profile_dnssec dnssec_mode;
+    const char *authority_failure;
     bool reserve_first,rotate,adaptive,ptr,queue_timeout,skipped,security_rejected,quic;
     const char *visited[PROFILE_ENDPOINTS];
     size_t visits;
@@ -162,7 +165,7 @@ static uint64_t profile_budget(const struct profile_request *plan,
     if (plan->recovered && count>1) {
         uint64_t share=left/2;
         uint64_t normal=attempt_budget(plan->ready,latency,left,count,false);
-        if (share>750) share=750;
+        if (share>ATTEMPT_CAP_MS) share=ATTEMPT_CAP_MS;
         return normal>share ? normal : share;
     }
     /* After repeated timeouts, budget for fewer viable attempts. Fast
@@ -175,7 +178,7 @@ static uint64_t profile_budget(const struct profile_request *plan,
         uint64_t cost=latency+(plan->ready ? 0 : plan->connect);
         if (cost<PROFILE_COLD_FLOOR_MS) cost=PROFILE_COLD_FLOOR_MS;
         /* One unusually slow success must not consume the whole request. */
-        if (cost>750) cost=750;
+        if (cost>ATTEMPT_CAP_MS) cost=ATTEMPT_CAP_MS;
         while (count>1 && left<count*cost) count--;
     }
     uint64_t budget=attempt_budget(plan->ready,latency,left,count,false);
@@ -188,29 +191,16 @@ static uint64_t profile_budget(const struct profile_request *plan,
             uint64_t verified=plan->verified_ms+plan->verified_ms/4;
             if (need<verified) need=verified;
         }
-        if (plan->quic && plan->ready) {
-            unsigned warm=warm_window(plan->reserve_ms,left,fair);
-            if (warm>budget) budget=warm;
-        }
-        if (plan->quic && !plan->ready) {
-            /* Reserve setup and a full reply window even after a fast reused reply.
-             * Never consume the last 250 ms reserved for the next endpoint. */
-            /* Allow a cold TLS handshake plus scheduling on slower routers.
-             * The combined 600 ms floor matches the cold recovery probe. */
-            uint64_t setup=plan->connect>400 ? plan->connect : 400;
-            uint64_t reply=latency>200 ? latency : 200;
-            uint64_t cold=setup+reply;
-            if (cold>750) cold=750;
-            uint64_t cap=left>250 ? left-250 : fair;
-            if (cold>cap) cold=cap;
-            if (cold>budget) budget=cold;
+        if (plan->quic) {
+            unsigned window=quic_window(plan->ready,plan->reserve_ms,plan->connect,latency,left,fair);
+            if (window>budget) budget=window;
         }
         if (slow && need<fair) need=fair;
         /* Bound the cost of a cold handshake and leave room for failover. */
         if (need>fair+fair/2) need=fair+fair/2;
         if (need>budget) budget=need;
     }
-    return plan->rotate && budget>750 ? 750 : budget;
+    return plan->rotate && budget>ATTEMPT_CAP_MS ? ATTEMPT_CAP_MS : budget;
 }
 
 static uint64_t profile_deadline(struct profile_request *plan,struct configuration *c,
@@ -242,7 +232,11 @@ static int profile_attempt(struct profile_request *pending,struct configuration 
     struct bootstrap_servers boot={c->bootstrap_addresses,c->bootstrap_count};
     uint8_t flags=query[3];
     bool plain=!named && !c->gateway_mode;
-    bool protect=(named || strcmp(c->last_path,"gateway")) && (query[2]&1) && !(flags&0x10);
+    bool profile_dns=named || strcmp(c->last_path,"gateway");
+    enum profile_dnssec mode=named ? pending->dnssec_mode : shared_config(c)->dnssec_mode;
+    bool disabled=profile_dns && mode!=PROFILE_VALIDATE;
+    bool remote=profile_dns && mode==PROFILE_SERVER && (query[2]&1) && !(flags&0x10);
+    bool protect=profile_dns && !disabled && (query[2]&1) && !(flags&0x10);
     pending->skipped=false;
     const char *profile=named ? pending->profile : "";
     bool local=protect && profile_local_server(server);
@@ -275,11 +269,8 @@ static int profile_attempt(struct profile_request *pending,struct configuration 
     pending->quic=server->protocol==DNS_DOQ || server->protocol==DNS_DOH3;
     unsigned learned=0;
     if (pending->quic && pending->ready && pending->adaptive && pending->remaining>1) {
-        struct dns_question question;
-        if (!dns_question(query,size,&question)) {
-            unsigned ms=quic_reserve(server->url,question.type,now);
-            if (ms>pending->reserve_ms) pending->reserve_ms=learned=ms;
-        }
+        unsigned ms=quic_reserve(server->url,pending->qtype,now);
+        if (ms>pending->reserve_ms) pending->reserve_ms=learned=ms;
     }
     uint64_t attempt_deadline=now<c->request_deadline ? profile_deadline(pending,c,latency,now) : now;
     pending->recovered=false;
@@ -294,13 +285,18 @@ static int profile_attempt(struct profile_request *pending,struct configuration 
     trace.count=trace.timeout_ms=0;
     server->trace=c->attempts ? &trace : NULL;
     server->reserve_reply=pending->quic && pending->adaptive && pending->remaining>0;
+    /* Request the resolver's verdict without forcing DO or changing the client cache key. */
+    if (remote) query[3]|=0x20;
     int result=protect ? validate_exchange(c,server,profile,pending->revision,query,size,
                 answer,length,attempt_deadline,&info,false) :
                 named ? group_server_exchange(c,server,0,query,size,answer,length,attempt_deadline,
                                               NULL,false,false) :
                 upstream_exchange(server,&boot,*c->settings->cafile ? c->settings->cafile : NULL,
                                  query,size,answer,length,attempt_deadline);
-    if (!result) c->refresh_safe=protect && !named && !strcmp(info.state,"insecure");
+    if (remote) query[3]=flags;
+    if (!result) c->refresh_latency_ms=protect ? info.elapsed_ms : server->health.latency_ms;
+    if (!result) c->refresh_safe=!named && ((protect && !strcmp(info.state,"insecure")) ||
+        (disabled && (query[2]&1) && !(flags&0x10) && !profile_local_server(server)));
     /* Key lookups may use another stream. Train the A/AAAA estimate on
      * the first DNS reply, never on a subsequent DS or DNSKEY exchange. */
     if (protect && info.calls) server->health.wire=info.initial;
@@ -312,13 +308,31 @@ static int profile_attempt(struct profile_request *pending,struct configuration 
         pending->remaining=0;
         return -1;
     }
-    /* A local exception can return useful data, but its AD flag is not
-     * our verdict. Do not make that answer eligible for stale fallback. */
-    if (local && (!result || result==UPSTREAM_DNS_ERROR) && (answer[3]&0x20)) {
-        answer[3]&=~0x20;
-        c->ordinary_error=true;
+    bool server_ad=remote && !result && (answer[3]&0x20) && !(answer[2]&2);
+    /* Only clients signalling AD or DO receive the delegated verdict. */
+    if ((local || disabled) && (!result || result==UPSTREAM_DNS_ERROR) && (answer[3]&0x20)) {
+        struct dns_question question;
+        if (!server_ad || (!(flags&0x20) && (dns_question(query,size,&question) ||
+                                            !query_do(query,size,question.end))))
+            answer[3]&=~0x20;
+        if (local) c->ordinary_error=true;
     }
-    c->validation_refused|=protect && (!strcmp(info.state,"bogus") || !strcmp(info.state,"expired"));
+    bool rejected=protect && (!strcmp(info.state,"bogus") || !strcmp(info.state,"expired"));
+    if (rejected && c->validation_refused && strcmp(c->last_upstream,url)) c->confirmed_refusal=true;
+    c->validation_refused|=rejected;
+    if (!protect && result==UPSTREAM_DNS_ERROR && *length>=12) {
+        info.upstream_ede=dns_transport_ede(answer,*length);
+        info.no_authority=(answer[3]&15)==2 && info.upstream_ede==22;
+    }
+    if (info.upstream_ede && !c->failure_ede) c->failure_ede=info.upstream_ede;
+    /* Stop only after two distinct endpoints explicitly report EDE 22.
+     * A timeout, missing proof or one resolver's opinion is not enough. */
+    if (result && info.no_authority) {
+        if (pending->authority_failure && strcmp(pending->authority_failure,url)) {
+            pending->remaining=0;
+            c->failure_ede=22;
+        } else pending->authority_failure=url;
+    }
     /* A local exception cannot settle an ambiguous SERVFAIL or replace
      * an incomplete proof. Keep the original error for a validated retry. */
     bool unverified=(protect && result && strcmp(info.state,"transport")) ||
@@ -354,6 +368,9 @@ static int profile_attempt(struct profile_request *pending,struct configuration 
                     server->health.tls_error.stage ? tls_failure_text(&server->health.tls_error,text,sizeof(text)) :
                     exchange_error(result,answer));
         json_number(attempt,"milliseconds",protect ? info.elapsed_ms : server->health.latency_ms);
+        if (remote) json_string(attempt,"validation",result ? "server_error" :
+                                server_ad ? "server_ad" : "server_no_ad");
+        if (info.upstream_ede) json_number(attempt,"upstream_ede",info.upstream_ede);
         if (protect) {
             json_string(attempt,"validation",info.state);
             if (info.calls) {
@@ -377,6 +394,7 @@ static int profile_attempt(struct profile_request *pending,struct configuration 
             json_number(attempt,"socket_wait_ms",wait);
             const struct quic_sample *wire=&server->health.wire;
             if (pending->quic && wire->measured) {
+                json_string(attempt,"quic_family",wire->ipv6 ? "IPv6" : "IPv4");
                 json_number(attempt,"quic_reply_ms",wire->reply_ms);
                 json_number(attempt,"quic_rtt_ms",wire->rtt_ms);
                 json_number(attempt,"quic_lost",wire->lost);
@@ -449,10 +467,26 @@ static bool session_ready(const struct configuration *c,const struct upstream *s
 }
 static struct reply_window estimate(const struct upstream_health *h,unsigned type,uint64_t now) {
     struct reply_window w={0};
-    if (type==1 || type==28) w=h->replies[type==28];
+    if (type==1 || type==28 || type==65) w=h->replies[type==65 ? 2 : type==28];
     if (!w.mean) w.mean=h->reply_ms;
     if (now/1000>=w.until) w.reserve=0;
     return w;
+}
+/* Use history only to break ties between eligible peers on a security
+ * retry. Never promote another profile, an unavailable or a local server. */
+static unsigned proof_rank(struct configuration *c,const char *url) {
+    const struct telemetry *t=shared_config(c)->telemetry;
+    if (!t) return 0;
+    unsigned score=0;
+    pthread_mutex_lock(&telemetry_lock);
+    for (size_t i=0;i<32 && *t->validators[i].server;i++) {
+        const struct validation_server *v=t->validators+i;
+        if (strcmp(url,v->server)) continue;
+        if (v->secure) score=1+(unsigned)(100*v->secure/(v->secure+v->missing+v->bogus+v->expired));
+        break;
+    }
+    pthread_mutex_unlock(&telemetry_lock);
+    return score;
 }
 static int group_exchange(struct profile_request *pending, struct configuration *c,
                           struct upstream *servers, size_t count, size_t only, size_t leave,uint64_t eligible,
@@ -462,8 +496,7 @@ static int group_exchange(struct profile_request *pending, struct configuration 
     struct configuration *shared=shared_config(c);
     unsigned pool=servers==c->upstreams ? 0 : servers==c->fallbacks ? 1 : 2;
     struct upstream *health=pool==0 ? shared->upstreams : pool==1 ? shared->fallbacks : shared->gateways;
-    struct dns_question question;
-    unsigned type=dns_question(query,size,&question) ? 0 : question.type;
+    unsigned type=pending->qtype;
     uint64_t observed=dns_now_ms();
     pthread_mutex_lock(&health_lock);
     struct reply_window window[64];
@@ -512,6 +545,17 @@ static int group_exchange(struct profile_request *pending, struct configuration 
                 }
             }
         }
+        if (pending->security_rejected && only==SIZE_MAX) {
+            unsigned best=0;
+            size_t pick=position;
+            for (size_t k=position;k<count;k++) {
+                size_t idx=order[k];
+                if (servers[idx].health.failed || !(eligible & (UINT64_C(1)<<idx))) continue;
+                unsigned score=proof_rank(c,servers[idx].url);
+                if (score>best) { best=score; pick=k; }
+            }
+            size_t tmp=order[pick]; order[pick]=order[position]; order[position]=tmp;
+        }
         size_t i=order[position];
         pending->using_reserve=pool==1;
         pending->verified_ms=pool!=2 && pending->adaptive && (query[2]&1) && !(query[3]&0x10) ?
@@ -535,7 +579,7 @@ static int group_exchange(struct profile_request *pending, struct configuration 
             record_health(&health[i].health,&servers[i].health);
             if (!result || (pending->security_rejected && !servers[i].health.failed))
                 watchdog_sample(&health[i].health,true,dns_now_ms());
-            if (!c->validation_refused || !result) observe_network(&servers[i],pool==2);
+            if (!c->validation_refused || !result) observe_query(&servers[i],pool==2,query,size);
             if (pool==1 && pending->reserve_first) {
                 count_reserve_first(shared,&servers[i]);
                 pending->reserve_first=false;
@@ -571,8 +615,9 @@ static bool better_recent(const struct upstream_health *h,const struct upstream_
 }
 
 int profile_exchange(struct configuration *c,uint8_t *query,size_t size,uint8_t *answer,size_t *length,
-                            bool ptr,uint64_t *resume_at) {
+                            uint16_t qtype,uint64_t *resume_at) {
     struct configuration *root=shared_config(c);
+    bool ptr=qtype==12;
     bool ordinary=!c->gateway_mode || c->gateway_fallback;
     struct {
         struct upstream *local, *shared;
@@ -602,7 +647,7 @@ int profile_exchange(struct configuration *c,uint8_t *query,size_t size,uint8_t 
     size_t winner=dynamic && search->prefer_until>dns_now_ms() ? search->winner+1 : 0;
     bool recovering=root->retry_after!=0;
     size_t order[]={0,1,2};
-    size_t reserve=(!winner && !recovering) ? recent_reserve(root,dns_now_ms()) : 0;
+    size_t reserve=(!winner && !recovering) ? recent_reserve(root,NULL,dns_now_ms()) : 0;
     if (reserve) winner=root->upstream_count+reserve;
     if (winner) {
         order[1]=winner<=root->upstream_count ? 1 : 2;
@@ -665,7 +710,7 @@ int profile_exchange(struct configuration *c,uint8_t *query,size_t size,uint8_t 
     int result=-1;
     bool rotate=recovering && dynamic;
     size_t limit=(recovering || single) ? 1 : ptr ? PTR_ATTEMPTS : dynamic ? available : GATEWAY_ATTEMPTS;
-    struct profile_request pending={.remaining=available<limit ? available : limit,.reserve_first=reserve!=0,
+    struct profile_request pending={.qtype=qtype,.remaining=available<limit ? available : limit,.reserve_first=reserve!=0,
                                     .rotate=rotate,.adaptive=dynamic,.ptr=ptr,.preferred=winner,.recovered=winner && !reserve && !recovering};
     /* One recovery owner may try the next endpoints on transport
      * failure. Preserve rotation even for profiles larger than the budget. */
@@ -747,8 +792,9 @@ void plan_named(struct configuration *root,const char *id,bool ptr,bool single,b
     struct named_profile *p=named_find(root->profiles,id);
     if (!p) goto done;
     strcpy(plan->id,p->id);
+    plan->dnssec_mode=p->dnssec_mode;
     plan->revision=root->group_revision;
-    (void)q;
+    plan->qtype=q ? q->type : 0;
     uint64_t now=dns_now_ms();
     if (p->search.down || p->search.waiting) {
         if (!ptr && !p->search.token && now>=p->search.due) recovery_start(root,p,now);
@@ -761,20 +807,9 @@ void plan_named(struct configuration *root,const char *id,bool ptr,bool single,b
     /* Match ordinary DNS: skip a round of timeouts when the reserve has
      * recently answered, but still try the primary if the reserve fails. */
     bool reserve_first=false;
-    size_t silent=0;
-    while (silent<p->pool[0].count &&
-           recent_primary_timeout(&root->group_servers[p->pool[0].index[silent]].status,now)) silent++;
-    if (!winner && silent && silent==p->pool[0].count) {
-        struct named_pool *pool=&p->pool[1];
-        size_t preferred=pool->choice.index<pool->count ? pool->choice.index : 0;
-        for (size_t k=0;k<pool->count;k++) {
-            size_t i=!k ? preferred : k<=preferred ? k-1 : k;
-            struct group_health *entry=&root->group_servers[pool->index[i]];
-            if (entry->retry_after<=now && recent_reserve_success(&entry->status,now)) {
-                winner=p->pool[0].count+i+1;
-                break;
-            }
-        }
+    if (!winner) {
+        size_t reserve=recent_reserve(root,p,now);
+        if (reserve) winner=p->pool[0].count+reserve;
     }
     if (single) {
         const struct upstream_health *best=NULL;
@@ -846,7 +881,7 @@ static struct upstream *worker_connection(struct configuration *c,const char *ur
 int named_exchange(struct named_plan *plan,struct configuration *c,uint8_t *query,
                           size_t size,uint8_t *answer,size_t *length,uint64_t *resume_at) {
     if (plan->waiting) return recovery_wait(!plan->finished,c->request_deadline,resume_at);
-    struct profile_request pending={.reserve_first=plan->reserve_first,.profile=plan->id,.revision=plan->revision,.remaining=plan->count,.adaptive=!plan->ptr,.ptr=plan->ptr,
+    struct profile_request pending={.qtype=plan->qtype,.dnssec_mode=plan->dnssec_mode,.reserve_first=plan->reserve_first,.profile=plan->id,.revision=plan->revision,.remaining=plan->count,.adaptive=!plan->ptr,.ptr=plan->ptr,
                                     .security_rejected=plan->security_rejected};
     if (plan->security_rejected) c->ordinary_error=true;
     int result=-1;
@@ -874,10 +909,21 @@ int named_exchange(struct named_plan *plan,struct configuration *c,uint8_t *quer
                 break;
             }
         }
+        if (pending.security_rejected && !plan->failed[i]) {
+            size_t end=i<plan->split ? plan->split : plan->count, pick=i;
+            unsigned best=0;
+            for (size_t k=i;k<end && !plan->failed[k];k++) {
+                unsigned score=proof_rank(c,plan->url[k]);
+                if (score>best) { best=score; pick=k; }
+            }
+            char *url=plan->url[i]; plan->url[i]=plan->url[pick]; plan->url[pick]=url;
+            struct reply_window w=plan->window[i]; plan->window[i]=plan->window[pick]; plan->window[pick]=w;
+            unsigned ms=plan->connect[i]; plan->connect[i]=plan->connect[pick]; plan->connect[pick]=ms;
+        }
         struct upstream group;
         struct upstream *server=worker_connection(c,plan->url[i]);
         if (!server) {
-            if (upstream_init(&group,plan->url[i])) { pending.remaining--; continue; }
+            if (group_upstream_init(&group,plan->url[i])) { pending.remaining--; continue; }
             group.short_idle=true;
             server=&group;
         }
@@ -931,7 +977,7 @@ int route_exchange(struct configuration *c, const char *endpoint, uint8_t *query
     if (!server) {
         server = malloc(sizeof(*server));
         if (!server) return -1;
-        if (upstream_init(server, endpoint)) {
+        if (group_upstream_init(server, endpoint)) {
             free(server);
             return -1;
         }
@@ -949,6 +995,10 @@ int route_exchange(struct configuration *c, const char *endpoint, uint8_t *query
         return_route(server);
         return result;
     }
+    /* Manual routes have no delegated DNSSEC policy. Do not copy an
+     * unauthenticated AD assertion from a plain resolver to clients. */
+    if ((!result || result==UPSTREAM_DNS_ERROR) && (server->protocol==DNS_UDP || server->protocol==DNS_TCP))
+        answer[3]&=~0x20;
     count_attempt_timeout(c,server,result,query);
     if (c->attempts) {
         struct json_object *attempt = json_object_new_object();

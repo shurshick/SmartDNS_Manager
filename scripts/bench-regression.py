@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the released amd64 0.6.9 with a local build on isolated loopback."""
+"""Compare a pinned amd64 release with a local build on isolated loopback."""
 import argparse
 import hashlib
 import json
@@ -20,11 +20,9 @@ import urllib.request
 from contextlib import ExitStack
 
 
+from project_version import BASELINE_VERSION, baseline_hashes
+
 ROOT = Path(__file__).resolve().parents[1]
-BASELINE = ROOT / "dist-v0.6.9/smartdns-manager-v0.6.9-openwrt-amd64.tar.gz"
-BASELINE_SHA256 = next(digest for digest, name in (
-    line.split() for line in (ROOT / "scripts/baselines/v0.6.9.sha256").read_text().splitlines()
-) if name == BASELINE.name)
 CANDIDATE = ROOT / "work/build/amd64/smartdns-core"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ADDRESS = "1.1.1.1"
@@ -217,10 +215,28 @@ def summarize(samples):
     return result
 
 
+def memory_report(samples, baseline, candidate, budgets):
+    result = {}
+    for role in ("dns", "panel"):
+        rss, pss = f"{role}_peak_rss_kib", f"{role}_pss_kib"
+        peaks = [run[rss] for run in samples["candidate"]]
+        limit = budgets[rss]["limit"]
+        delta = None if None in (baseline[pss], candidate[pss]) else candidate[pss] - baseline[pss]
+        result[role] = {
+            "runs": len(peaks), "rss_over_limit": sum(value > limit for value in peaks),
+            "rss_max_kib": max(peaks), "pss_delta_kib": delta,
+        }
+        change = "unavailable" if delta is None else f"{delta:+g} KiB"
+        print(f"{role}: peak RSS median {candidate[rss]:g}, max {max(peaks):g} KiB, "
+              f"above {limit:g} KiB in {result[role]['rss_over_limit']}/{len(peaks)} runs, "
+              f"median PSS delta {change} (diagnostic)")
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, default=BASELINE)
-    parser.add_argument("--baseline-version", choices=("0.6.9", "0.8.0"), default="0.6.9")
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--baseline-version", choices=(BASELINE_VERSION, "0.6.9", "0.8.0"), default=BASELINE_VERSION)
     parser.add_argument("--candidate", type=Path, default=CANDIDATE)
     parser.add_argument("--queries", type=int, default=3000)
     parser.add_argument("--runs", type=int, default=3)
@@ -231,6 +247,9 @@ def main():
         parser.error("run in x86_64 Linux/WSL with an amd64 candidate build")
     if args.queries < 1 or args.runs < 1:
         parser.error("--queries and --runs must be positive")
+    archive_name = f"smartdns-manager-v{args.baseline_version}-openwrt-amd64.tar.gz"
+    if args.baseline is None:
+        args.baseline = ROOT / f"dist-v{args.baseline_version}" / archive_name
     candidate = args.candidate.resolve()
     if not candidate.is_file() or not os.access(candidate, os.X_OK):
         parser.error(f"candidate binary is missing or not executable: {candidate}")
@@ -239,8 +258,8 @@ def main():
     samples = {"baseline": [], "candidate": []}
     with tempfile.TemporaryDirectory(prefix="sdm-bench-") as tmp:
         directory = Path(tmp)
-        baseline_hash = BASELINE_SHA256 if args.baseline_version == '0.6.9' else (
-            'c3cbbaa5f84282e9a61acaa8183770be1ce9a704cf6325f6265ddd7a09189c9e')
+        baseline_hash = ('c3cbbaa5f84282e9a61acaa8183770be1ce9a704cf6325f6265ddd7a09189c9e'
+                         if args.baseline_version == "0.8.0" else baseline_hashes(args.baseline_version)[archive_name])
         baseline = directory / f"baseline-{args.baseline_version}"
         archived_binary(args.baseline, baseline, baseline_hash)
         baseline_binary_sha256 = sha256(baseline)
@@ -260,6 +279,7 @@ def main():
         budgets[key] = {"limit": limit, "delta": candidate_value - reference,
                         "exceeded": candidate_value > limit}
     report = {
+        "memory": memory_report(samples, baseline_result, candidate_result, budgets),
         "scenario": "UDP A against local HOSTS followed by panel runtime requests on loopback",
         "host": {"machine": platform.machine(), "kernel": platform.release()},
         "queries_per_run": args.queries, "warmup_queries": WARMUP, "panel_requests": PANEL_REQUESTS,

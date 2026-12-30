@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "bootstrap.h"
 #include "manager.h"
 #include "priority.h"
 #include <arpa/inet.h>
@@ -6,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 extern J *process_resources(void);
@@ -106,6 +108,7 @@ J *m_profile(struct manager *m) {
   m_text(p, "gateway_selection", "ordered");
   m_text(p, "endpoint", "");
   m_flag(p, "local", true);
+  m_flag(p, "dnssec", true);
   m_flag(p, "allow_fallback", false);
   m_add(p, "upstreams", primary);
   m_add(p, "fallbacks", reserve);
@@ -117,6 +120,10 @@ J *m_profile(struct manager *m) {
       continue;
     if (!strcmp(key, "dns_profile"))
       m_text(p, "mode", value);
+    else if (!strcmp(key, "dnssec") && !strcmp(value, "server"))
+      m_text(p, "dnssec", "server");
+    else if (!strcmp(key, "dnssec"))
+      m_flag(p, "dnssec", strcasecmp(value,"false") && strcasecmp(value,"f") && strcmp(value,"0"));
     else if (!strcmp(key, "server_selection"))
       m_text(p, "server_selection", value);
     else if (!strcmp(key, "gateway_selection"))
@@ -158,8 +165,8 @@ static int probe_server(struct manager *m, const char *url, uint64_t deadline) {
     free(data);
   }
   if (!count) {
-    boot_values[0] = "1.1.1.1";
-    boot_values[1] = "8.8.8.8";
+    boot_values[0] = BOOT_CF;
+    boot_values[1] = BOOT_GOOGLE;
     count = 2;
   }
   struct bootstrap_servers boot = {boot_values, count};
@@ -179,6 +186,11 @@ int m_set_profile(struct manager *m, J *p) {
   const char *selection = m_str(p, "server_selection");
   const char *gateway_selection = m_str(p, "gateway_selection");
   bool set_selection = m_get(p, "server_selection") != NULL;
+  J *dnssec = NULL;
+  bool set_dnssec = json_object_object_get_ex(p, "dnssec", &dnssec);
+  bool server_dnssec = !strcmp(m_str(p, "dnssec"), "server");
+  if (set_dnssec && !server_dnssec && !json_object_is_type(dnssec, json_type_boolean))
+    return m_error(m, "Неверное значение DNSSEC");
   bool set_gateway_selection = m_get(p, "gateway_selection") != NULL;
   if ((set_selection && strcmp(selection, "ordered") && strcmp(selection, "fastest")) ||
       (set_gateway_selection && strcmp(gateway_selection, "ordered") && strcmp(gateway_selection, "fastest")))
@@ -215,6 +227,7 @@ int m_set_profile(struct manager *m, J *p) {
     sscanf(line, "%63s", key);
     if (!strcmp(key, "dns_profile") || !strcmp(key, "gateway_endpoint") ||
         !strcmp(key, "gateway_local") || !strcmp(key, "gateway_fallback") ||
+        (set_dnssec && !strcmp(key, "dnssec")) ||
         (set_selection && !strcmp(key, "server_selection")) ||
         (set_gateway_selection && !strcmp(key, "gateway_selection")) ||
         !strcmp(key, "upstream") || !strcmp(key, "fallback"))
@@ -225,6 +238,8 @@ int m_set_profile(struct manager *m, J *p) {
   m_printf(&next, "dns_profile %s\ngateway_local %s\ngateway_fallback %s\n",
            mode, m_bool(p, "local") ? "true" : "false",
            m_bool(p, "allow_fallback") ? "true" : "false");
+  if (server_dnssec) m_printf(&next, "dnssec server\n");
+  else if (set_dnssec && !m_bool(p, "dnssec")) m_printf(&next, "dnssec false\n");
   if (!strcmp(selection, "fastest"))
     m_printf(&next, "server_selection fastest\n");
   if (!strcmp(gateway_selection, "fastest"))
@@ -474,7 +489,7 @@ checks_done:
     else {
       struct upstream server;
       if (!upstream_init(&server, url)) {
-        const char *boot_ip[] = {"1.1.1.1", "8.8.8.8"};
+        const char *boot_ip[] = {BOOT_V4};
         struct bootstrap_servers boot = {boot_ip, 2};
         uint8_t q[512], *wire = malloc(DNS_MAX_PACKET);
         size_t qn = dns_make_question(q, domain, 1, 0), an = 0;

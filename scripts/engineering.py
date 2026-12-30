@@ -15,7 +15,7 @@ import sys
 import tempfile
 import zipfile
 
-from project_version import VERSION
+from project_version import BASELINE_VERSION, VERSION, baseline_hashes
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "work/engineering"
@@ -138,11 +138,11 @@ def full(checks, args, release_build_ok):
                                                  "--log-dir", checks.output / "protocol"])
     baseline = None if args.without_baseline else args.baseline_dir.resolve()
     if baseline is None:
-        checks.record("performance", "advisory: historical baseline comparison disabled")
+        checks.record("performance", "advisory: stable baseline comparison disabled")
     else:
-        checks.run("performance", [PYTHON, "scripts/bench-regression.py", "--enforce", "--json",
+        checks.run("performance", [PYTHON, "scripts/bench-regression.py", "--enforce", "--runs", "7", "--json",
                                    checks.output / "performance.json", "--baseline",
-                                   baseline / "smartdns-manager-v0.6.9-openwrt-amd64.tar.gz"])
+                                   baseline / f"smartdns-manager-v{BASELINE_VERSION}-openwrt-amd64.tar.gz"])
     dist = checks.output / f"dist-v{VERSION}"
     if checks.run("package", [PYTHON, "scripts/build-local.py", "package", "--dist", dist]):
         if checks.run("verify-packages", [PYTHON, "scripts/build-local.py", "verify", "--dist", dist]):
@@ -159,8 +159,7 @@ def verify_distribution(checks, dist, kit, baseline):
     prefix = f"smartdns-manager-v{VERSION}-"
     packages = sorted(path for path in dist.glob(prefix + "*.tar.gz")
                       if not path.name.endswith("-source.tar.gz"))
-    baseline_hashes = {name: digest for digest, name in
-                       (line.split() for line in (ROOT / "scripts/baselines/v0.6.9.sha256").read_text().splitlines())}
+    hashes = baseline_hashes() if baseline else {}
     comparisons = {}
     with zipfile.ZipFile(kit) as archive:
         if archive.testzip():
@@ -175,13 +174,14 @@ def verify_distribution(checks, dist, kit, baseline):
             if baseline is None:
                 comparisons[path.name] = {"candidate_bytes": path.stat().st_size}
                 continue
-            reference = baseline / ("smartdns-manager-v0.6.9-" + path.name.removeprefix(prefix))
+            reference = baseline / (f"smartdns-manager-v{BASELINE_VERSION}-" + path.name.removeprefix(prefix))
             reference_bytes = reference.read_bytes()
-            if hashlib.sha256(reference_bytes).hexdigest() != baseline_hashes.get(reference.name):
+            if hashlib.sha256(reference_bytes).hexdigest() != hashes.get(reference.name):
                 raise ValueError(f"baseline package digest differs: {reference.name}")
             size = path.stat().st_size
             limit = len(reference_bytes) + max(65536, round(len(reference_bytes) * 0.05))
-            comparisons[path.name] = {"baseline_bytes": len(reference_bytes), "candidate_bytes": size,
+            comparisons[path.name] = {"baseline_version": BASELINE_VERSION,
+                                      "baseline_bytes": len(reference_bytes), "candidate_bytes": size,
                                       "limit_bytes": limit, "within_budget": size <= limit}
     (checks.output / "package-sizes.json").write_text(json.dumps(comparisons, indent=2) + "\n")
     assets = [*packages, kit]
@@ -201,10 +201,10 @@ def main():
     parser.add_argument("--protocol-harness", type=Path, help="Fresh Linux Go fixture built outside WSL")
     parser.add_argument("--matrix-jobs", type=int, default=2, help="Parallel architecture fixture runs")
     baseline = parser.add_mutually_exclusive_group()
-    baseline.add_argument("--baseline-dir", type=Path, default=ROOT / "dist-v0.6.9",
-                          help="Directory with the eight pinned 0.6.9 archives")
+    baseline.add_argument("--baseline-dir", type=Path, default=ROOT / f"dist-v{BASELINE_VERSION}",
+                          help=f"Directory with the eight pinned {BASELINE_VERSION} archives")
     baseline.add_argument("--without-baseline", action="store_true",
-                          help="Run all full checks except comparisons with historical builds")
+                          help="Run all full checks except comparisons with the stable release")
     args = parser.parse_args()
     if args.matrix_jobs < 1:
         parser.error("--matrix-jobs must be positive")

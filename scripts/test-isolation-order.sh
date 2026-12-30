@@ -85,7 +85,7 @@ EOF
  iptables -t mangle -I D2K_IN -m conntrack --ctdir REPLY -m connmark --mark 0x2000000/0x2000000 -m addrtype --dst-type LOCAL -m comment --comment sdm-dns-in -j RETURN
  rm -f "$active.4" "$active.6" "$root/etc/smartdns-manager/dns-isolation.enabled"
  touch "$root/once"
- run off
+ if [ "$platform" = openwrt ]; then run prepare; else run off; fi
  test ! -f "$root/once"
  test "$before" = "$(iptables -t mangle -S)"
  test ! -e "$active.4" && test ! -e "$active.6"
@@ -136,7 +136,7 @@ if run off; then exit 1; fi
 nft list table inet d2k | grep -q 'tcp dport 853 return'
 handle=$(nft -a list table inet d2k | awk '/tcp dport 853 return/{print $NF}')
 nft delete rule inet d2k out handle "$handle"
-run off
+run prepare
 if nft list table inet d2k | grep -q sdm-dns; then exit 1; fi
 nft list table inet d2k | grep -q 'tcp dport 443 return'
 echo 'openwrt nftables OK'

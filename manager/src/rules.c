@@ -71,6 +71,10 @@ static int validate_profiles(struct manager *m, J *profiles) {
     J *p = json_object_array_get_idx(profiles, i);
     const char *name = m_str(p, "name"), *id = m_str(p, "id");
     const char *mode = m_str(p, "server_selection");
+    J *dnssec=NULL;
+    if (json_object_is_type(p,json_type_object) && json_object_object_get_ex(p,"dnssec",&dnssec) &&
+        !json_object_is_type(dnssec,json_type_boolean) && strcmp(m_str(p,"dnssec"),"server"))
+      return m_error(m,"Неверное значение DNSSEC профиля");
     if (m_get(p,"enabled") && !json_object_is_type(m_get(p,"enabled"),json_type_boolean))
       return m_error(m, "Проверьте переключатель DNS-профиля");
     if (!m_id(id) || !*name || strlen(name) > 256 || !name[strspn(name, " \r\n\t")] ||
@@ -94,10 +98,15 @@ static int validate_profiles(struct manager *m, J *profiles) {
         const char *url = json_object_get_string(item);
         struct upstream server;
         if (!json_object_is_type(item,json_type_string) || strpbrk(url," \r\n\t") ||
-            strlen(url)!=(size_t)json_object_get_string_len(item) || upstream_init(&server,url)) {
+            strlen(url)!=(size_t)json_object_get_string_len(item) || group_upstream_init(&server,url)) {
           json_object_put(seen);
           return m_error(m, "Профиль «%s». Неверный адрес DNS, строка %zu (%s)",name,k+1,
                          pool ? "резерв" : "основные");
+        }
+        if (group_dns_loop(&server,5354)) {
+          upstream_free(&server);
+          json_object_put(seen);
+          return m_error(m,"Профиль «%s». Адрес ведёт обратно на DNS роутера",name);
         }
         char key[2048];
         upstream_key(&server,key);
@@ -280,12 +289,19 @@ int m_validate(struct manager *m, J *c) {
       struct upstream server;
       const char *url = m_str(g, "dns");
       if (!json_object_is_type(dns, json_type_string) ||
-          (*url && upstream_init(&server, url))) {
+          strlen(url)!=(size_t)json_object_get_string_len(dns) ||
+          (*url && (m_bool(g,"ai_dns") ? upstream_init(&server,url) : group_upstream_init(&server,url)))) {
         json_object_put(seen);
         return m_error(m, "Неверный адрес DNS группы");
       }
-      if (*url)
+      if (*url) {
+        bool loop=group_dns_loop(&server,5354);
         upstream_free(&server);
+        if (loop) {
+          json_object_put(seen);
+          return m_error(m,"DNS группы «%s» ведёт обратно на DNS роутера",name);
+        }
+      }
     }
     m_flag(seen, id, true);
   }
@@ -693,8 +709,11 @@ static int append_profiles(struct manager *m, struct preview *p, J *groups) {
     profile_error=m_printf(&p->hosts,"# smartdns-group-profile %s %s\n",id,ref);
     if (profile_error || m_get(emitted,ref)) continue;
     m_flag(emitted,ref,true);
-    profile_error=m_printf(&p->hosts,"# smartdns-profile %s %s %zu",ref,
-                           m_str(profile,"server_selection"),json_object_array_length(m_get(profile,"upstreams")));
+    profile_error=m_printf(&p->hosts,"# smartdns-profile %s %s %s%zu",ref,
+                           m_str(profile,"server_selection"),
+                           !strcmp(m_str(profile,"dnssec"),"server") ? "dnssec-server " :
+                           m_get(profile,"dnssec") && !m_bool(profile,"dnssec") ? "dnssec-off " : "",
+                           json_object_array_length(m_get(profile,"upstreams")));
     for (unsigned pool=0; pool<2 && !profile_error; pool++) {
       J *list=m_get(profile,profile_lists[pool]);
       for (size_t j=0; j<json_object_array_length(list) && !profile_error; j++)

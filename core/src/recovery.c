@@ -13,8 +13,8 @@ uint64_t attempt_budget(bool warm,unsigned latency,uint64_t left,size_t count,bo
     uint64_t target=latency ? (uint64_t)latency*3+(warm ? 40 : 160) : fair;
     uint64_t floor=warm ? 120 : PROFILE_COLD_FLOOR_MS;
     if (probing) {
-        if (!latency) target=warm ? 350 : 600;
-        if (target>750) target=750;
+        if (!latency) target=warm ? QUIC_WARM_MS : QUIC_COLD_MS;
+        if (target>ATTEMPT_CAP_MS) target=ATTEMPT_CAP_MS;
     } else {
         /* Leave time for every remaining endpoint, especially a hot winner
          * when a queue has already consumed much of this client's deadline. */
@@ -25,7 +25,7 @@ uint64_t attempt_budget(bool warm,unsigned latency,uint64_t left,size_t count,bo
     /* Reserve a usable share for later endpoints even when early handshakes
      * consume their full allowances. Under tight deadlines divide equally. */
     if (!probing && count>1) {
-        uint64_t remaining_share=fair<250 ? fair : 250;
+        uint64_t remaining_share=fair<NEXT_SERVER_MS ? fair : NEXT_SERVER_MS;
         uint64_t cap=left-remaining_share*(count-1);
         if (target>cap) target=cap;
     }
@@ -132,7 +132,7 @@ bool recovery_step(struct configuration *c,uint8_t *answer) {
      * A large profile continues in the background rather than using micro-timeouts. */
     unsigned slice=(NORMAL_FOLLOWER_MS-250-200)/waves;
     if (slice<250) slice=250;
-    if (slice>750) slice=750;
+    if (slice>ATTEMPT_CAP_MS) slice=ATTEMPT_CAP_MS;
     if (p) {
         strcpy(id,p->id);
         snprintf(endpoint,sizeof(endpoint),"%s",url(root,p,slot));
@@ -142,7 +142,7 @@ bool recovery_step(struct configuration *c,uint8_t *answer) {
     struct upstream *server=*id ? take_route(endpoint,false) : ordinary(c,slot);
     if (*id && !server) {
         server=calloc(1,sizeof(*server));
-        if (server && upstream_init(server,endpoint)) { free(server);server=NULL; }
+        if (server && group_upstream_init(server,endpoint)) { free(server);server=NULL; }
         if (server) server->short_idle=true;
     }
     bool ok=false,transport_ok=false;
@@ -176,7 +176,7 @@ bool recovery_step(struct configuration *c,uint8_t *answer) {
         if (ok) {
             recovery_clear(s);
             s->winner=slot;
-            s->prefer_until=dns_now_ms()+15000;
+            s->prefer_until=dns_now_ms()+PRIMARY_PAUSE_MS;
             if (!p) root->previous_profile_failure=false;
         } else if (s->next==s->count && !s->busy) {
             /* Exhausting one client deadline says nothing about untried

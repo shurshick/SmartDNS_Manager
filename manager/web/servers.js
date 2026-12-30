@@ -32,7 +32,8 @@ function upstreamExchangeDetails(s){
  if(s.timeouts===undefined)return '';
  return `<div>Успехов ${num(s.successes)} · тайм-аутов ${num(s.timeouts)}</div>
   ${s.probe_http_version?'<div>Фоновая проверка · '+esc(s.probe_http_version)+'</div>':''}
-  <div>TLS ${s.tls_verified?'подтверждён':'без подтверждения'}</div>
+  <div>${['udp','tcp'].includes(s.transport)?'Без шифрования':s.tls_verified?'TLS подтверждён':'TLS без подтверждения'}</div>
+  ${s.quic_family?'<div>Последний обмен QUIC · '+esc(s.quic_family)+'</div>':''}
   ${dnssecDetails(s)}
   <div>${s.connected?'Соединение было открыто после обмена':'Открытое соединение не зафиксировано'}${s.reused?' · повторное использование':''}</div>
   ${s.connect_ms?`<div>Установка соединения ${ms(s.connect_ms)}</div>`:''}${probeFailure(s)}`;
@@ -44,12 +45,12 @@ function serverRow(s){
  const reason={order:'по порядку',latency:'быстрее по проверкам',failure:'после сбоя',dnssec:'по проверке DNSSEC'};
  const pool=s.gateway?'Gateway':s.pool==='group'?'Группы':s.pool==='reserve'?'Резерв':'Основной';
  const [tone,state]=s.state==='up'?['ok','Доступен']:s.state==='down'?['error','Недоступен']:['warn','Не проверен'];
- const proto=dnsTransportNames[s.transport]||s.transport||'';
+ const proto=dnsTransportNames[s.transport]||s.transport?.toUpperCase()||'';
  const latency=serverLatency(s);
  const checked=date(s.checked);
  const shortTime=checked==='Ещё не было'?'—':new Date(s.checked).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});
  const count=`<b class="${s.failures?'srv-warn':''}">${num(s.failures)}</b> / ${num(s.checks)}`;
- const name=s.server.replace(/^(?:quic|tls|https|h3):\/\//i,'').replace(/\/dns-query$/,'');
+ const name=s.server.replace(/^(?:quic|tls|https|h3|udp|tcp):\/\//i,'').replace(/\/dns-query$/,'');
  const key=esc(JSON.stringify([s.pool,s.server,s.gateway]));
  return `<li data-server="${key}" class="srv-item${pool==='Основной'?' srv-primary':''}">
   <div class="srv-grid">
@@ -274,7 +275,8 @@ function editProfile(){
    <p class="muted">Домены с отдельным DNS группы идут напрямую на её сервер. Политики Gateway действуют для остальных внешних запросов.</p>
    ${toggle('allow_fallback','При отказе разрешить обход фильтрации Gateway',p.allow_fallback)}
    ${status.platform==='OpenWrt'?'<p class="muted">Разрешение также включает переход на штатный DNS OpenWrt при остановке службы или отказе всех серверов. Без разрешения в этих случаях DNS будет недоступен.</p>':''}</div>
-  <div data-normal-fields>${select('server_selection','Выбор сервера',selectionModes,p.server_selection||'ordered')}
+  <div data-normal-fields>${dnssecField(p)}
+   ${select('server_selection','Выбор сервера',selectionModes,p.server_selection||'ordered')}
    <p class="muted">В режиме «По порядку» серверы используются сверху вниз. Чтобы переместить адрес, выберите строку. Резерв используется при отказе основных.</p>
    ${poolEditor('upstreams','Основные серверы',p.upstreams)}${poolEditor('fallbacks','Резервные серверы',p.fallbacks)}
   </div><button class="primary">Применить профиль и перезапустить DNS</button></form>`);

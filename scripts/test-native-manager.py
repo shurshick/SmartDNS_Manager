@@ -35,6 +35,35 @@ def query(address,name,kind=1):
 def utc(value):
  return datetime.strptime(value,'%Y-%m-%dT%H:%M:%SZ')
 
+def clock_offset():
+ return time.time()-time.monotonic()
+
+def check_history(base,offset):
+ # Monitor the host clock without polling the panel. A backwards step can
+ # clear the ring, so collect three entirely new points after a clock step.
+ for wait in (10.6,15.6):
+  end=time.monotonic()+wait
+  drift=0
+  while True:
+   remaining=end-time.monotonic()
+   if remaining<=0:break
+   time.sleep(min(.2,remaining))
+   drift=max(drift,abs(clock_offset()-offset))
+  history=request(base,'/api/runtime?summary=1&history=1')['resource_history']
+  current=clock_offset()
+  drift=max(drift,abs(current-offset))
+  assert len(history)<=61 and all(len(p)==13 for p in history),history
+  if drift>=1:
+   print(f'Wall clock shifted by up to {drift:.3f}s during history check',flush=True)
+   offset=current
+   continue
+  assert len(history)>=3,history
+  stamps=[p[0] for p in history[-3:]]
+  assert stamps==[stamps[0],stamps[0]+5,stamps[0]+10],stamps
+  assert -1<=time.time()-stamps[-1]<7,stamps
+  return history
+ raise AssertionError('No stable wall clock interval for resource history')
+
 def test_background_reads():
  # Keep an actual DNS-AI scan waiting, with no exchanges on the public network.
  with tempfile.TemporaryDirectory(prefix='sdm-background-') as directory, socket.socket(type=socket.SOCK_DGRAM) as bootstrap:
@@ -47,6 +76,7 @@ def test_background_reads():
   (data/'dns-ai-catalog.json').write_text(json.dumps({'checked':int(time.time()),'catalog':{'schema':2,'providers':[{'id':'fixture','name':'Fixture','enabled':True,'endpoints':[{'protocol':'doh','url':'https://resolver.example/dns-query','status':'confirmed','services':['chatgpt']}]}]}}))
   conf.write_text(f'listen 127.0.0.1:{dns_port}\nhosts {data}/active.hosts\nupstream https://127.0.0.1:9/dns-query\nbootstrap 127.0.0.1:{bootstrap.getsockname()[1]}\ncache_size 256\n')
   core=subprocess.Popen([BINARY,'dns','-c',str(conf)],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+  offset=clock_offset()
   panel=subprocess.Popen([BINARY,'serve','--data',str(data),'--dns-config',str(conf),'--listen',f'127.0.0.1:{web_port}'],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
   scan=None
   try:
@@ -74,10 +104,7 @@ def test_background_reads():
    # No overview requests during two sampling periods. Both services must
    # be measured without relying on the browser's polling interval.
    assert 'resource_history' not in request(base,'/api/runtime?summary=1')
-   time.sleep(10.6)
-   history=request(base,'/api/runtime?summary=1&history=1')['resource_history']
-   assert 3<=len(history)<=61 and history[-1][0]-history[-3][0]==10,history
-   assert all(len(p)==13 for p in history)
+   history=check_history(base,offset)
    assert all(0<=v<=1000000 for v in history[-1][1:4]),history
    assert all(history[-1][i]>0 for i in [4,6,8,10]),history
    print('Resource history collected without dashboard polling',flush=True)
@@ -510,8 +537,13 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   ])
   routing['rule_groups'].update({'*.test':'zone','*.invalid':'zone','*.deep.test':'subzone'})
   invalid=copy.deepcopy(routing)
-  invalid['groups'][-1]['dns']='udp://127.0.0.1'
-  request(base,'/api/config','PUT',invalid,expected=400)
+  for address in ('udp://127.0.0.1','tcp://[::1]:5354','0.0.0.0','udp://example.org','8.8.8.8:0','8.8.8.8:65536','8.8.8.8/path'):
+   invalid['groups'][-1]['dns']=address
+   request(base,'/api/config','PUT',invalid,expected=400)
+  for address in ('8.8.8.8','192.168.1.10:5353','udp://8.8.8.8','tcp://[2001:4860:4860::8888]:53'):
+   invalid['groups'][-1]['dns']=address
+   request(base,'/api/config','PUT',invalid)
+   assert request(base,'/api/config')['groups'][-1]['dns']==address
   routing['rule_groups'].update({'*video.test':'dedicated','*.video.test':'subzone',
    'cdn.video.test':'zone','*stream.example':'zone','*lord*':'zone','lord*':'dedicated',
    '*overlord*':'subzone','*xn--e1afmkfd.xn--p1ai':'dedicated'})
@@ -581,8 +613,8 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   for group_id,domain in [('audio','music.example'),('video','video.example')]:
    named['groups'].append(dict(id=group_id,name=group_id,enabled=True,dns_profile_id='media'))
    named['rule_groups'][domain]=group_id
-  for patch in [{'upstreams':[]},{'upstreams':['udp://wrong.invalid']},{'fallbacks':[primary]},
-                {'name':' '},{'id':'extra'},{'server_selection':'invalid'}]:
+  for patch in [{'upstreams':[]},{'upstreams':['udp://wrong.invalid']},{'upstreams':['8.8.8.8','udp://8.8.8.8:53']},{'upstreams':['[::1]']},{'fallbacks':[primary]},
+                {'name':' '},{'id':'extra'},{'server_selection':'invalid'},{'dnssec':'false'},{'dnssec':None}]:
    bad=copy.deepcopy(named)
    bad['dns_profiles'][0].update(patch)
    request(base,'/api/config','PUT',bad,expected=400)
@@ -590,6 +622,9 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
    bad=copy.deepcopy(named)
    bad['groups'][-1].update(patch)
    request(base,'/api/config','PUT',bad,expected=400)
+  plain=copy.deepcopy(named)
+  plain['dns_profiles'][0].update(upstreams=['8.8.8.8'],fallbacks=['tcp://8.8.8.8'])
+  request(base,'/api/config','PUT',plain)
   request(base,'/api/config','PUT',named)
   def profile_servers():
    return [s['server'] for s in request(base,'/api/runtime?limit=1')['upstreams'] if s['pool']=='group']
@@ -744,11 +779,18 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   assert request(base,'/api/runtime?summary=1')['logging'] is True
   assert query(('127.0.0.1',dns_port),'dual.test')[-4:]==socket.inet_aton('1.1.1.1')
   profile=request(base,'/api/dns-profile')
+  assert profile['dnssec'] is True
+  for invalid in ('false',None,1):
+   request(base,'/api/dns-profile','PUT',{**profile,'dnssec':invalid},expected=400)
   assert profile['server_selection']=='ordered'
   assert profile['gateway_selection']=='ordered' and profile['gateway_endpoints']==[]
   saved_conf=conf.read_bytes()
   gateway=['https://location.cloudflare-gateway.com/dns-query','tls://location.cloudflare-gateway.com']
   try:
+   conf.write_bytes(saved_conf+b'dnssec server\n')
+   assert request(base,'/api/dns-profile')['dnssec']=='server'
+   conf.write_bytes(saved_conf+b'dnssec false\n')
+   assert request(base,'/api/dns-profile')['dnssec'] is False
    conf.write_bytes(saved_conf+f'gateway_endpoint {gateway[0]}\n'.encode())
    legacy=request(base,'/api/dns-profile')
    assert legacy['gateway_endpoints']==gateway[:1] and legacy['endpoint']==gateway[0]

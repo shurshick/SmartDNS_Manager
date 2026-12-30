@@ -16,6 +16,12 @@ int fixture_rand_bytes(unsigned char *out,int size) {
     return RAND_bytes(out,size);
 }
 int main(void) {
+    assert(quic_learns(43) && quic_learns(48) && !quic_learns(12));
+    struct late_stats ls={.reserve=700,.until=120000};
+    assert(quic_window(false,0,0,0,3000,300)==600);
+    assert(quic_window(false,0,520,280,3000,300)==750);
+    assert(quic_window(false,0,520,280,700,300)==450);
+    assert(late_window(&ls,30000)==700 && late_window(&ls,75000)==350 && !late_window(&ls,120000));
     assert(!transport_init(NULL));
     nghttp3_conn *http=NULL;
     assert(family_delay(100,300)==66 && family_delay(100,1100)==200);
@@ -29,9 +35,9 @@ int main(void) {
     assert(aaaa.mean==320 && aaaa.reserve==500 && aaaa.until==33);
     reply_sample(&aaaa,60,false,3000);
     assert(aaaa.reserve==500 && aaaa.mean==255);
-    assert(warm_window(0,3000,300)==350 && warm_window(500,3000,300)==500);
-    assert(warm_window(500,470,235)==220 && warm_window(500,200,100)==100);
-    assert(warm_window(750,1000,500)==750 && warm_window(750,800,400)==550);
+    assert(quic_window(true,0,0,0,3000,300)==350 && quic_window(true,500,0,0,3000,300)==500);
+    assert(quic_window(true,500,0,0,470,235)==220 && quic_window(true,500,0,0,200,100)==100);
+    assert(quic_window(true,750,0,0,1000,500)==750 && quic_window(true,750,0,0,800,400)==550);
     fail_at=1;
     assert(http3_init(&http,NULL)!=0 && !http && calls==1);
     fail_at=0;

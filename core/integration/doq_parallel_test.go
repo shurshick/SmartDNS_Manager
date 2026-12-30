@@ -175,8 +175,22 @@ func (p *dropDoQ) ReadFrom(buf []byte) (int, net.Addr, error) {
 	}
 }
 func TestDoQDiagnostics(t *testing.T) {
+	exerciseLateReply(t, dns.TypeAAAA, "1")
+}
+
+func TestDoQProofDiagnostics(t *testing.T) {
+	for _, typ := range []uint16{dns.TypeDS, dns.TypeDNSKEY} {
+		t.Run(dns.TypeToString[typ], func(t *testing.T) { exerciseLateReply(t, typ, "1") })
+	}
+}
+
+func TestDoQHTTPSWithoutDiagnostics(t *testing.T) {
+	exerciseLateReply(t, dns.TypeHTTPS, "0")
+}
+
+func exerciseLateReply(t *testing.T, lateType uint16, diagnostics string) {
 	nativeBinary(t)
-	t.Setenv("SDM_QUIC_DIAGNOSTICS", "1")
+	t.Setenv("SDM_QUIC_DIAGNOSTICS", diagnostics)
 	cert := httptest.NewTLSServer(nil)
 	defer cert.Close()
 	ca := filepath.Join(t.TempDir(), "ca.pem")
@@ -258,48 +272,55 @@ func TestDoQDiagnostics(t *testing.T) {
 		}
 	}
 	ask("warm.test.", dns.TypeA, 0)
-	ask("warm6.test.", dns.TypeAAAA, 0)
-	ask("slow.test.", dns.TypeAAAA, 0)
+	ask("warm6.test.", lateType, 0)
+	ask("slow.test.", lateType, 0)
 	ask("loss.test.", dns.TypeA, 0)
 	if drop.drop.Load() || hits.Load() != 1 {
 		t.Fatalf("drop pending=%v hits=%d", drop.drop.Load(), hits.Load())
 	}
-	ask("late.test.", dns.TypeAAAA, dns.RcodeServerFailure)
+	ask("late.test.", lateType, dns.RcodeServerFailure)
 	time.Sleep(750 * time.Millisecond)
 	ask("after.test.", dns.TypeA, 0)
-	ask("after6.test.", dns.TypeAAAA, 0)
+	ask("after6.test.", lateType, 0)
 	data := readNetwork(t, control)
-	t.Logf("observed=%v late=%v lag=%v retransmits=%v", data["quic_observed"], data["quic_late"], data["quic_last_lag_ms"], data["quic_retransmits"])
-	primary := data["upstreams"].([]any)[0].(map[string]any)
-	if primary["last_failure"] == nil || primary["last_failure"] == "0001-01-01T00:00:00Z" || primary["timeouts"].(float64) < 1 || primary["state"] != "up" {
-		t.Fatalf("missing timeout after successful reuse: %v", primary)
-	}
-	rows, ok := data["quic_late_history"].([]any)
-	if !ok || len(rows) != 1 {
-		t.Fatalf("late history %v", rows)
-	}
-	row := rows[0].(map[string]any)
-	bins := row["bins"].([]any)
-	estimated := row["estimated"] == float64(1)
-	lag := data["quic_last_lag_ms"].(float64)
-	index := 0
-	for _, limit := range []float64{50, 100, 200, 500, 1000} {
-		if lag > limit {
-			index++
+	estimated := false
+	var reserve any
+	if diagnostics == "1" {
+		t.Logf("observed=%v late=%v lag=%v retransmits=%v", data["quic_observed"], data["quic_late"], data["quic_last_lag_ms"], data["quic_retransmits"])
+		primary := data["upstreams"].([]any)[0].(map[string]any)
+		if primary["last_failure"] == nil || primary["last_failure"] == "0001-01-01T00:00:00Z" || primary["timeouts"].(float64) < 1 || primary["state"] != "up" {
+			t.Fatalf("missing timeout after successful reuse: %v", primary)
 		}
-	}
-	if estimated {
-		if os.Getenv("SDM_TEST_QEMU_USER_MODE") != "1" || row["reserve_ms"] != float64(0) {
-			t.Fatalf("unexpected estimate: %v", row)
+		rows, ok := data["quic_late_history"].([]any)
+		if !ok || len(rows) != 1 {
+			t.Fatalf("late history %v", rows)
 		}
-	} else if row["estimated"] != float64(0) || row["reserve_ms"].(float64) < 660 || row["reserve_ms"].(float64) > 750 {
-		t.Fatalf("invalid measured reserve: %v", row)
-	}
-	if row["server"] != "quic://"+server.Addr().String() || row["type"] != float64(dns.TypeAAAA) || len(bins) != 6 || bins[index] != float64(1) {
-		t.Fatalf("bad late sample %v", row)
-	}
-	if data["quic_late"] != float64(1) || data["quic_observed"] != float64(1) || data["quic_retransmits"] == nil || data["quic_retransmits"].(float64) < 1 {
-		t.Fail()
+		row := rows[0].(map[string]any)
+		bins := row["bins"].([]any)
+		reserve = row["reserve_ms"]
+		estimated = row["estimated"] == float64(1)
+		lag := data["quic_last_lag_ms"].(float64)
+		index := 0
+		for _, limit := range []float64{50, 100, 200, 500, 1000} {
+			if lag > limit {
+				index++
+			}
+		}
+		if estimated {
+			if os.Getenv("SDM_TEST_QEMU_USER_MODE") != "1" || row["reserve_ms"] != float64(0) {
+				t.Fatalf("unexpected estimate: %v", row)
+			}
+		} else if row["estimated"] != float64(0) || row["reserve_ms"].(float64) < 660 || row["reserve_ms"].(float64) > 750 {
+			t.Fatalf("invalid measured reserve: %v", row)
+		}
+		if row["server"] != "quic://"+server.Addr().String() || row["type"] != float64(lateType) || len(bins) != 6 || bins[index] != float64(1) {
+			t.Fatalf("bad late sample %v", row)
+		}
+		if data["quic_late"] != float64(1) || data["quic_observed"] != float64(1) || data["quic_retransmits"] == nil || data["quic_retransmits"].(float64) < 1 {
+			t.Fail()
+		}
+	} else if data["quic_observed"] != nil {
+		t.Fatal("diagnostics unexpectedly enabled")
 	}
 	r, e := control.Get("http://localhost/snapshot?limit=30")
 	if e != nil {
@@ -330,18 +351,22 @@ func TestDoQDiagnostics(t *testing.T) {
 			t.Fail()
 		}
 		if x.Domain == "after.test" && a["quic_late_budget_ms"] != nil {
-			t.Errorf("AAAA affected A %v", a)
+			t.Errorf("late reply affected A %v", a)
 		}
 		if estimated && a["quic_late_budget_ms"] != nil {
 			t.Errorf("estimated delay changed budget %v", a)
 		}
-		if !estimated && x.Domain == "after6.test" && (a["quic_late_budget_ms"] != row["reserve_ms"] || budget < 660 || budget > 750) {
+		if x.Domain == "after6.test" && !estimated && (diagnostics == "1" || os.Getenv("SDM_TEST_QEMU_USER_MODE") != "1") &&
+			(a["quic_late_budget_ms"] == nil || (reserve != nil && a["quic_late_budget_ms"] != reserve) || budget < 660 || budget > 750) {
 			t.Errorf("late budget %v", a)
 		}
 		if x.Domain == "loss.test" && a["quic_retransmits"] == float64(0) {
 			t.Fail()
 		}
-		if x.Domain == "late.test" && (budget < 362 || a["failure"] != "timeout") {
+		// DS and DNSKEY learn from measured late replies only. A successful
+		// slow reply does not populate the A/AAAA/HTTPS reply window for them.
+		if x.Domain == "late.test" && (a["failure"] != "timeout" ||
+			(lateType != dns.TypeDS && lateType != dns.TypeDNSKEY && budget < 362)) {
 			t.Fail()
 		}
 		found++

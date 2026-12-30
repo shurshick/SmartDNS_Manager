@@ -315,7 +315,8 @@ function withGroupDns(g,mode,address,transport){
 function groupDnsFields(g){
  return `<label>Источник DNS${groupDnsSelect(g)}</label>
   ${namedProfiles().length?'':'<p class="muted">Чтобы выбрать именованный профиль, сначала создайте его в разделе «DNS-профили».</p>'}
-  <div data-mode="manual">${field('dns','Отдельный DNS группы',g.dns||g.last_manual_dns||'','text','maxlength="2047" placeholder="https://dns.example.com/dns-query"')}</div>
+  <div data-mode="manual">${field('dns','Отдельный DNS группы',g.dns||g.last_manual_dns||'','text','maxlength="2047" placeholder="8.8.8.8 или https://dns.example.com/dns-query"')}
+   <p class="muted">IP без префикса — UDP, по умолчанию порт 53. Для TCP укажите tcp://8.8.8.8. Оба варианта без шифрования.</p></div>
   <div data-mode="ai">${select('ai_transport','Транспорт DNS-AI',[['auto','Автоматически'],...Object.entries(dnsTransportNames)],g.ai_transport||'auto')}
    <p class="muted">Автоподбор поддерживает домены ChatGPT, Claude, Gemini, Grok и OpenRouter.</p></div>
   <div data-mode="profile">

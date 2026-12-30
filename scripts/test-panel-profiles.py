@@ -28,6 +28,8 @@ def serve(r):
    return r.fulfill(json={'total':0,'rows':[],'imported_groups':imported})
   if name.startswith('journal-page?'):
    params=parse_qs(urlsplit(r.request.url).query,keep_blank_values=True)
+   params.setdefault('q',[''])
+   params.setdefault('path',[''])
    journal_queries.append(params)
    rows=[dict(time='2026-01-01T00:00:00Z',domain=domain,type='A',path=path,answers=['1.1.1.1'],milliseconds=0) for domain,path in [('cached.example','cache'),('upstream.example','upstream')] if params['q'][0] in domain and (not params['path'][0] or params['path'][0]==path)]
    for row in rows:
@@ -82,10 +84,10 @@ def serve(r):
    return r.fulfill(json=dict(confirmation='preview-token',added=1,changed=0,removed=0,unchanged=0,duplicates=1,conflicts=1,groups=['Дом'],rows=[row],warnings=[row]))
   if name.startswith('runtime'):
    sample=dict(at='2026-01-01T00:00:00Z',domain='a'*60+'.example',type='AAAA',count=2,server='tls://dns.example',reason='signature expired <sample>')
-   return r.fulfill(json=dict(quic_retransmits=4,quic_observed=3,quic_late=1,quic_last_lag_ms=155,quic_late_history=[dict(server="quic://resolver.example",type=28,late=1,observed=3,bins=[0,0,1,0,0,0],estimated=0,reserve_ms=555)],servfail=3,servfail_other=1,dnssec_refusals=2,local_dnssec={},total=10,
+   return r.fulfill(json=dict(quic_retransmits=4,quic_observed=3,quic_late=1,quic_last_lag_ms=155,quic_late_history=[dict(server="quic://resolver.example",type=28,late=1,observed=3,bins=[0,0,1,0,0,0],estimated=0,reserve_ms=555)],servfail=3,servfail_other=1,dnssec_refusals=2,total=10,
      buckets=[dict(minute=29453760,total=10,servfail=3,dnssec_refusals=2,attempt_timeouts=8)],
      dnssec_history=[dict(at=sample['at'],primary=1,repeats=1,coalesced=0,examples=[sample])],
-     dnssec_servers=[dict(server=sample['server'],expired=2,recovered=1)]))
+     local_dnssec=dict(truncated_proofs=2),dnssec_servers=[dict(server=sample['server'],expired=2,recovered=1)]))
   if r.request.method=='PUT':
    assert name in ('config','dns-profile')
    responses[name]=r.request.post_data_json
@@ -141,6 +143,21 @@ with sync_playwright() as pw:
  q('[data-observe=copy-main]').click()
  assert q('#named-profile-form [name=upstreams]').input_value()==main['upstreams'][0]
  page.keyboard.press('Escape')
+ for width in (390,1280):
+  page.set_viewport_size(dict(width=width,height=844))
+  page.evaluate("groupForm('')")
+  q('#group-form [name=dns_mode]').select_option('manual')
+  q('#group-form [name=dns]').fill('8.8.8.8')
+  assert q('#group-form [data-mode=manual]').get_by_text('Оба варианта без шифрования.',exact=False).is_visible()
+  assert q('#modal').evaluate("el=>el.scrollWidth<=el.clientWidth+1")
+  page.keyboard.press('Escape')
+  page.evaluate("profileForm('')")
+  q('#named-profile-form [name=upstreams]').fill('udp://8.8.8.8')
+  q('#named-profile-form [name=fallbacks]').fill('tcp://[2001:4860:4860::8888]:53')
+  assert q('#named-profile-form').get_by_text('Без шифрования',exact=False).is_visible()
+  assert q('#modal').evaluate("el=>el.scrollWidth<=el.clientWidth+1")
+  page.keyboard.press('Escape')
+ page.set_viewport_size(dict(width=390,height=844))
  page.evaluate("groupForm('', 'ai-openrouter')")
  assert q('#group-form [name=dns_mode]').input_value()=='ai'
  q('#group-form [name=domains]').fill('*.ru')
@@ -185,6 +202,7 @@ with sync_playwright() as pw:
  navigate('groups')
  q('.rule-group-summary [data-action=edit-profile]').click()
  assert q('#dns-profile-form [name=mode]').input_value()=='normal'
+ assert q('#dns-profile-form [name=dnssec]').input_value()=="local"
  page.keyboard.press('Escape')
  q('.rule-group-grid [data-observe=edit-group]').click()
  q('#group-form [name=dns_mode]').select_option('profile:media')
@@ -223,8 +241,11 @@ with sync_playwright() as pw:
  q('#catalog-target [name=target]').select_option('profile:game')
  q('#catalog-target button').click()
  assert q('#named-profile-form [name=fallbacks]').input_value()=='tls://other.test'
+ assert q('#named-profile-form [name=dnssec]').input_value()=="local"
+ q('#named-profile-form [name=dnssec]').select_option("server")
  q('#named-profile-form .primary').click()
  q('.main-profile').wait_for()
+ assert responses['config']['dns_profiles'][1]['dnssec']=='server'
  assert responses['config']['dns_profiles'][1]['fallbacks']==['tls://other.test']
  assert responses['dns-profile']==main
  main.update(mode='gateway',gateway_endpoints=['tls://secret.test'])
@@ -375,6 +396,7 @@ with sync_playwright() as pw:
  assert [(body['content'],body['confirmation']) for body in manual_imports[-2:]]==[('',''),('','remove-token')]
  navigate('diagnostics')
  q('[data-diag="dnssec"]').click()
+ q('text=С запуска службы сервер возвращал неполные данные DNSSEC').first.wait_for()
  detail=q('.dnssec-detail')
  detail.locator(':scope > details > summary').first.click()
  detail.locator('details details summary').click()

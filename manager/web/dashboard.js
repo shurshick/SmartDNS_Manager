@@ -3,7 +3,7 @@ let chartMinutes=60;
 const chartData=new WeakMap();
 const chartObserver=new ResizeObserver(entries=>{for(const {target} of entries)drawActivityChart(target)});
 const activitySeries=[
- ['total','Всего','var(--accent)'],['cache','Из кэша','var(--indigo)'],
+ ['total','Всего','var(--accent)'],['cache','Кэш и объединение','var(--indigo)'],
  ['local','Локально','var(--local-line)'],['errors','Ошибки','var(--red)']
 ];
 function activityWindow(data,minutes){
@@ -93,6 +93,117 @@ const worldMapPoints=[[78.61,23],[33.61,52.67],[15.83,30],[85.69,72.33],[52.5,15
  [27.08,4],[93.33,14],[76.11,36],[86.94,59.33],[58.61,72],[57.92,62],[64.72,17.67],
  [34.58,65.67],[72.22,28],[65.42,40.67]]
  .map(([x,y],i)=>`<i style="--x:${x}%;--y:${y}%;--period:${(3.1+(i*37%47)/10).toFixed(1)}s;--delay:-${(i*19%67)/10}s"></i>`).join('');
+function homePrism(active){
+ const outlet=(mode,d)=>`<g class="prism-beam ${mode}">
+  <path d="${d}" stroke="currentColor" stroke-width="3" vector-effect="non-scaling-stroke"/>
+  ${pulse('outlet',d)}
+ </g>`;
+ const pulse=(stage,path)=>active?`<path class="glass-pulse ${stage}" pathLength="100" d="${path}"/>`:'';
+
+ // The five pulses start at different times and meet halfway through the cycle.
+ const strands=[12,2,22,7,17].map((start,i)=>{
+  const offset=(i-2)*4.6;
+  const path=`M187 ${132+offset}C228 ${132+offset} 253 ${109+offset*.98} 303 109`;
+  const lead=(100*start/(50-start)).toFixed(2);
+  return `<g class="fiber" style="--lead:${lead}px" stroke="currentColor">
+   <path d="${path}" stroke-width="1.26"/>
+   <circle cx="187" cy="${132+offset}" r="1.4" fill="currentColor" stroke="none"/>
+   ${active?`<path class="fiber-tail" pathLength="100" d="${path}"/><path class="fiber-dot" pathLength="100" d="${path}"/>`:''}
+  </g>`;
+ }).join('');
+ return `<svg class="optic flow-root" viewBox="0 0 510 230" aria-hidden="true" fill="none" stroke-linejoin="round">
+ ${opticDefs()}
+ <g class="online">
+  <ellipse cx="367" cy="182" rx="204" ry="30" fill="url(#opticAura)" opacity=".44"/>
+  <path d="M239 182L161 195 262 182 305 210 275 182 335 190 459 182 501 207 480 182 562 196 489 178" fill="url(#opticGlass)" opacity=".56"/>
+  <g class="flow-house">
+  <path d="M23 171H145" stroke="currentColor" opacity=".55"/>
+  <ellipse cx="93" cy="177" rx="93" ry="19" fill="url(#opticAura)" opacity=".55"/>
+  <g stroke="url(#opticEdge)">
+   <path d="M26 170V96L76 54 141 67 178 107 158 105V159L126 172Z" fill="url(#opticGlass)" stroke-width="2"/>
+   <path d="M26 170L54 157H158M54 157V90L76 62M126 172V100L159 98M54 157L126 172M29 163L122 166V101L76 62 30 101Z" opacity=".76"/>
+   <path d="M12 102L75 48 137 60 179 106 140 102 76 52 16 107Z" fill="url(#opticGlass)" stroke-width="2"/>
+   <path d="M76 53L135 64 174 104M140 102L137 107 76 57 16 107M139 107L178 107M133 108V166M154 108V159" opacity=".75"/>
+  </g>
+  <g class="glass-wifi" stroke-linecap="round">
+   <defs><path id="wifi-bands" d="M49 113Q76 89 103 113M58 123Q76 107 94 123M67 133Q76 125 85 133"/></defs>
+   <use href="#wifi-bands" y="2" stroke="url(#glass-side)" stroke-width="7.5"/>
+   <use href="#wifi-bands" stroke="url(#glass-face)" stroke-width="6.6"/>
+   <use href="#wifi-bands" y="-2.4" stroke="var(--d0)" stroke-width="1.1"/>
+   <circle cx="76" cy="145" r="5" fill="#103f76"/>
+   <circle cx="76" cy="143" r="5" fill="url(#glass-arrow)" stroke="var(--d-sky)" stroke-width=".7"/>
+   <path d="M73 141Q76 138 79 141" stroke="#ebffff" stroke-width="1"/>
+  </g>
+  <path d="M25 168L75 51 35 164 129 171Z" fill="url(#opticGlass)" opacity=".6"/>
+  <use href="#opticSpark" x="30" y="169"/><use href="#opticSpark" x="78" y="51"/>
+  </g>
+  <g class="house-beam">
+   <path d="M187 120V144" stroke="currentColor" stroke-width="4" stroke-linecap="round"/>
+   <path d="M187 120V144" stroke="#16364c" stroke-width="2.6"/>
+   ${strands}
+  </g>
+ </g>
+ <g class="spectrum-in">
+  <path d="M207 109H303" stroke="var(--d-sky)" stroke-width="2.5"/>
+  ${pulse('incoming','M207 109H303')}
+ </g>
+ <g class="crystal">
+  <path d="M239 182L367 12 490 182Z" stroke="currentColor" stroke-width="7" filter="url(#opticBlur)" opacity=".34"/>
+  <path d="M239 182L367 12 490 182Z" fill="url(#opticGlass)" stroke="url(#opticEdge)" stroke-width="2.4"/>
+  <path d="M239 182L274 166 367 12 255 175 480 176 367 12 456 166 490 182Z" fill="url(#opticGlass)" stroke="url(#opticEdge)" opacity=".9"/>
+  <path d="M274 166H456L367 12ZM261 174L367 26 474 174Z" stroke="url(#opticEdge)" opacity=".64"/>
+  <path d="M367 12L314 124 255 175M367 12L456 166 423 132Z" fill="url(#opticGlass)"/>
+  <path d="M254 178L457 166 404 180Z" fill="#bffbff" opacity=".32"/>
+  <path d="M319 108L414 80 466 149Z" fill="url(#opticGlass)" opacity=".64"/>
+  <path d="M242 182L367 14 305 105 283 130Z" fill="#6efde1" opacity=".22"/>
+  <path d="M369 16L403 68 395 63Z" fill="#fff" opacity=".8"/>
+  <use href="#opticSpark" x="367" y="15"/><use href="#opticSpark" x="259" y="178"/><use href="#opticSpark" x="454" y="169"/>
+  <g stroke="url(#opticEdge)" stroke-width=".58" stroke-opacity=".62">
+    <path d="M366 26L337.5 80.5H366Z" fill="var(--d-ink)" fill-opacity=".09"/>
+    <path d="M366 26L366 80.5Q381 80.5 389 91L367 26Z" fill="url(#opticGlass)" opacity=".64"/>
+    <path d="M261 174L337.5 137.5H366Z" fill="var(--d-ink)" fill-opacity=".09"/>
+    <path d="M366 137.5Q382 137.5 389 127L474 174Z" fill="url(#opticGlass)" opacity=".72"/>
+    <path d="M337.5 137.5L274 166M389 127L456 166" opacity=".42"/>
+    </g>
+    <path d="M303 109H342" stroke="var(--d-sky)" stroke-width="2.1"/>
+    <use id="glass-d" href="#sdm-mark" transform="translate(337.5 80.5) scale(1.5) translate(-49 -3)"/>
+    <path d="M369 109H380L395 106.5 400 109" stroke="var(--d-ink)" stroke-width="2.15"/>
+    <path d="M369 109H380L395 106.5 400 109" stroke="white" opacity=".88" stroke-width=".63"/>
+    <circle cx="369" cy="109" class="prism-source" r="1.63" fill="white"/><circle cx="395" cy="106.5" r="1" fill="white"/>
+ </g>
+ <g class="fiber-joint" transform="translate(303 109)">
+  <circle r="3.35" fill="var(--d-ink)"/><circle r="1.75" fill="white"/>
+  ${active?'<g class="fiber-flash"><circle r="4" stroke="var(--d-ink)" stroke-width="1"/><use href="#opticSpark"/></g>':''}
+ </g>
+ ${active?'<use class="fiber-glint" href="#sdm-body" transform="translate(337.5 80.5) scale(1.5) translate(-49 -3)" fill="#dcfffb"/><use class="fiber-spark" href="#opticSpark" x="369" y="109"/>':''}
+ ${pulse('through','M303 109H380L395 106.5 400 109')}
+ ${outlet('prism-side','M400 109H437.18')}
+ </svg>`;
+}
+// One 100-unit loop. Fill gaps without moving dots already in flight.
+function packetPattern(count){
+ const slots=[0,50,25,75,12.5,62.5,37.5,87.5,6.25].slice(0,count).sort((a,b)=>a-b);
+ return slots.map((x,i)=>'.2 '+((slots[i+1]??100)-x-.2)).join(' ');
+}
+// Keep the CSS clock fixed. Changing its duration reinterprets all elapsed time.
+function tunePackets(path,initial=false){
+ const animation=path.getAnimations?.()[0];
+ if(!animation)return;
+ const rate=Number(path.dataset.rate),from=animation.playbackRate;
+ if(from===rate)return;
+ if(initial){animation.playbackRate=rate;return}
+ const start=performance.now();
+ function step(now){
+  if(!path.isConnected || Number(path.dataset.rate)!==rate || animation.playState!=='running')return;
+  const t=Math.max(0,Math.min(1,(now-start)/500));
+  animation.playbackRate=from+(rate-from)*t*t*(3-2*t);
+  if(t<1)requestAnimationFrame(step);
+ }
+ requestAnimationFrame(step);
+}
+document.addEventListener('animationstart',e=>{
+ if(e.animationName==='resolve')tunePackets(e.target,true);
+});
 function dnsFlow(data){
  const p=data.paths||{};
  const local=(p.hosts||0)+(p.local_ddr||0)+(p.private_ptr||0)+(p.local_zone||0);
@@ -105,20 +216,30 @@ function dnsFlow(data){
  const rest=Math.max(0,(data.total||0)-routes.reduce((n,r)=>n+r[1],0));
  if(rest)routes.push([local===rest?'Локально':'Прочие',rest,'#logs']);
  const total=Math.max(1,data.total||0);
- const paths=routes.map(([,count],i)=>{
-  if(!count)return '';
+ const tracks=mobile=>routes.map(([,count],i)=>{
   const share=Math.min(1,count/total);
+  const dots=1+Math.round(8*share);
   const y=210*(i+.5)/routes.length;
-  const start=105+(y-105)*.10;
-  const curve=`M0 ${start} C160 ${start},215 ${y},428 ${y}`;
-  return `<g class="lane lane-${i}" stroke="currentColor" fill="none" stroke-linecap="round">
-   <path class="route-line" d="${curve}" vector-effect="non-scaling-stroke" stroke-width="${(1+4*share).toFixed(2)}"/>
-   <path class="packets" d="${curve}" pathLength="100" vector-effect="non-scaling-stroke" stroke-width="4" stroke-dasharray=".1 24.9" style="--period:${(7-4*share).toFixed(2)}s"/>
+  const end=109+(i-(routes.length-1)/2)*27;
+  const d=mobile
+   ? `M437.18 109L600 ${end}`
+   : `M0 105 C100 ${105+(y-105)*.26} 210 ${y} 428 ${y}`;
+  return `<g class="lane lane-${i}" opacity="${count?1:.24}" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+   ${mobile&&count?`<path class="fan" d="M437.18 109L600 ${end-24*share}v${48*share}Z" fill="currentColor" stroke="none"/>`:''}
+   <path class="${count?'route-line':'idle'}" d="${d}" vector-effect="non-scaling-stroke" stroke-width="${(1+4*share).toFixed(2)}"/>
+   ${count?`<path class="packets" d="${d}" pathLength="100" stroke-width="4" stroke-dasharray="${packetPattern(dots)}" data-rate="${(1+3.5*share).toFixed(3)}" style="animation-delay:-${i*.67}s"/>`:''}
   </g>`;
  }).join('');
  return `<section class="traffic-flow" aria-label="Распределение запросов по способу обработки">
-  <svg aria-hidden="true" viewBox="0 0 428 210" preserveAspectRatio="none">${paths}</svg><span class="flow-root" aria-hidden="true"><svg viewBox="45 0 46 44"><use href="#sdm-mark"/></svg></span>
-  <div class="flow-labels">${routes.map(([label,count,url],i)=>`<a href="${url}" class="lane lane-${i}" title="${i===4?`Локальные ответы: ${num(local)}, NTP: ${num(p.ntp)}, остальные: ${num(Math.max(0,rest-local-(p.ntp||0)))}`:label}"><i></i><span>${label}</span><b>${num(count)}</b><small>${msNumber(100*count/total)}%</small></a>`).join('')}</div>
+  ${homePrism(data.total>0)}
+  <div class="wires" aria-hidden="true">
+   <svg viewBox="0 0 428 210" preserveAspectRatio="none">${tracks(false)}</svg>
+   <svg viewBox="0 0 510 230">
+    ${tracks(true)}
+   </svg>
+  </div>
+  <div class="spectrum" aria-hidden="true">${routes.map(([,count],i)=>`<span class="lane-${i}" style="flex:${count}"></span>`).join('')}</div>
+  <div class="flow-labels">${routes.map(([label,count,url],i)=>`<a href="${url}" class="lane lane-${i}" title="${i===4?`Локальные ответы: ${num(local)}, NTP: ${num(p.ntp)}, остальные: ${num(Math.max(0,rest-local-(p.ntp||0)))}`:label}"><i>${icon(['database','server','shield','layers','more'][i])}</i><span>${label}</span><b>${num(count)}</b><small>${msNumber(100*count/total)}%</small></a>`).join('')}</div>
  </section>`;
 }
 function statCards(data){const count=data.paths||{},minute=Math.floor(new Date(data.now).getTime()/60000),current=(data.buckets||[]).find(b=>b.minute===minute)?.total||0;
@@ -130,8 +251,8 @@ function statCards(data){const count=data.paths||{},minute=Math.floor(new Date(d
  </span>`:'Разбивка недоступна';
  const cacheTotal=count.cache??data.ready_cache??0;
 
- const cards=[['В текущую минуту',num(current),'Запросов к DNS-службе','activity','cyan'],['Всего запросов',num(data.total),'С запуска службы','globe','blue'],['Ошибки DNS',num(data.errors),errorSummary,'shield','rose'],['Средний ответ',data.total?ms(data.mean_ms):'—','Все способы обработки','activity','green'],['Ответов из кэша',data.total?msNumber(100*cacheTotal/data.total)+'%':'—',`<details class="cache-info"><summary>${num(cacheTotal)} из ${num(data.total)}</summary><span>${num(cacheTotal)} (${num(data.ready_cache??cacheTotal)} сразу) · ${num(data.shared_replies)} общих всего · ${num(data.cache_entries)} записей${data.cache_fresh!=null?' · <a href="#diagnostics?requests">Статистика кэша</a>':''}</span></details>`,'database','violet'],['Локальные правила',num(status.domains),num(status.wildcards)+' масок · '+num(count.hosts)+' ответов HOSTS','layers','amber']];
- return `<div class="cards overview-metrics">${cards.map(([label,value,sub,i])=>`<div class="card"><div class="metric-copy" data-digits="${String(value).replace(/[^0-9]/g,'').length}"><div class="label">${label}</div><div class="value">${value}</div><div class="sub">${sub}</div></div></div>`).join('')}${dnsFlow(data)}<span class="world-map" aria-hidden="true"><span class="map-surface">${worldMapPoints}</span></span></div>`}
+ const cards=[['В текущую минуту',num(current),'Запросов к DNS-службе','activity','cyan'],['Всего запросов',num(data.total),'С запуска службы','globe','blue'],['Ошибки DNS',num(data.errors),errorSummary,'alert','rose'],['Средний ответ',data.total?ms(data.mean_ms):'—','Все способы обработки','timer','green'],['Кэш и объединение',data.total?msNumber(100*cacheTotal/data.total)+'%':'—',`<details class="cache-info"><summary>${num(cacheTotal)} из ${num(data.total)}</summary><span>Сразу из кэша · ${num(data.ready_cache??cacheTotal)}${data.total&&data.ready_cache!=null?" ("+msNumber(100*data.ready_cache/data.total)+"%)":""}<br>Объединено · ${num(data.cache_shared??data.shared_replies)}<br>После ожидания · ${num(data.cache_delayed)}<br>После истечения TTL · ${num(data.cache_expired_replies)}<br>Записей · ${num(data.cache_entries)}${data.cache_fresh!=null?' · <a href="#diagnostics?requests">Статистика кэша</a>':''}</span></details>`,'database','violet'],['Локальные правила',num(status.domains),num(status.wildcards)+' масок · '+num(count.hosts)+' ответов HOSTS','settings','amber']];
+ return `<div class="cards overview-metrics">${cards.map(([label,value,sub,i])=>`<div class="card"><div class="metric-copy" data-digits="${String(value).replace(/[^0-9]/g,'').length}"><div class="metric-title">${i==='globe'?'':icon(i)}<div class="label">${label}</div></div><div class="value">${value}</div><div class="sub">${sub}</div></div></div>`).join('')}${dnsFlow(data)}<span class="world-map" aria-hidden="true"><span class="map-surface">${worldMapPoints}</span></span></div>`}
 function dashboardHosts(data){
  const enabled=status.applied_hosts_enabled;
  if(typeof enabled!=='boolean')return 'HOSTS · состояние неизвестно';
@@ -151,13 +272,13 @@ document.addEventListener('click',event=>{
 function components(data){
  const priority={active:'включён через локальный DoT',off:'выключен',fallback:'штатный DNS (резерв)',mixed:'локальный DoT и другие DNS'};
  if(status.platform==='OpenWrt') Object.assign(priority,{active:'включён через dnsmasq',mixed:'SmartDNS и штатные DNS'});
- const dot=status.dot_priority;
+ const dot=status.dot_priority,registration=registrationLabel(status);
  const endpoints=[status.dns_address,dot!=='off'&&status.dot_address?'DoT '+status.dot_address:''].filter(Boolean);
  const servers=data.upstreams||[],healthy=servers.filter(s=>s.state==='up').length;
  const enabled=cfg.sources.filter(s=>s.enabled).length;
  const stopped=status.dns_running===false;
  const brief={
-  router:dot==='active'?(status.platform==='OpenWrt'?'Приоритет через dnsmasq':'Приоритет через DoT'):priority[dot]||'Приоритет неизвестен',
+  router:registration || (dot==='active'?(status.platform==='OpenWrt'?'Приоритет через dnsmasq':'Приоритет через DoT'):priority[dot]||'Приоритет неизвестен'),
   server:servers.length?healthy+' из '+servers.length+' доступны':'Нет данных',
   download:status.state.last_error?'Ошибка обновления':'Включено '+enabled+' из '+cfg.sources.length,
   monitor:'Версия '+status.version
@@ -179,7 +300,7 @@ function components(data){
     ${stopped?ob(serviceIcon('play')+'Запустить DNS','start-dns','','small dns-start'):ob(serviceIcon('stop')+'Остановить DNS','stop-dns','','small dns-stop')}
    </div>
   </div>
-  ${row('router','DNS-служба','Приоритет SmartDNS · '+(priority[dot]||'состояние неизвестно'),[...endpoints,dashboardHosts(data)].join(' · '),'<a href="#settings">Настройки →</a>')}
+  ${row('router','DNS-служба','Приоритет SmartDNS · '+(priority[dot]||'состояние неизвестно'),[registration,...endpoints,dashboardHosts(data)].filter(Boolean).join(' · '),'<a href="#settings">Настройки →</a>')}
   ${row('server','DNS-серверы',healthy+' из '+servers.length+' доступны · '+(status.dns_profile==='gateway'?'Cloudflare Gateway':'обычный DNS'),'Основные и резервные раздельны · проверка TLS включена · опрос каждые 30 с','<a href="#profiles">Настроить серверы →</a>')}
   ${row('download','Подписки HOSTS',(status.state.last_error?'Ошибка обновления · ':'')+'Включено '+enabled+' из '+cfg.sources.length+' · '+(cfg.auto_update?'следующая проверка '+date(status.next_update):'автообновление выключено'),'Применено '+date(status.state.applied)+' · при ошибке сохраняется рабочая версия',btn('Проверить подписки','check','small'))}
   ${row('monitor','Менеджер и панель','Работает '+duration(data.manager_uptime_seconds)+' · '+memory(data.manager_rss_kib)+' · версия '+status.version,'Источники, правила, обновления и диагностика','<a href="#diagnostics">Диагностика →</a>')}
@@ -243,6 +364,7 @@ async function dashboard(){
  for(const selector of ['.overview-metrics','.dashboard-alerts','.overview-servers','.overview-event','.component-grid','.resource-panel','.chart-legend','.chart-caption']){
   patchLiveNode(content.querySelector(selector),template.content.querySelector(selector));
  }
+ content.querySelectorAll('.packets').forEach(path=>tunePackets(path));
  syncResourceTime();
  chart.dataset.minutes=String(chartMinutes);
  const old=chartData.get(chart);

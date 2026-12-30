@@ -26,8 +26,12 @@ const pathNames = {
   local_zone: 'Локальные имена',
   private_ptr: 'Локальный PTR',
   local_ddr: 'Локальный DDR',
+  client_query: 'Отклонено локально',
   truncated_query: 'Усечённый запрос клиента (TC=1)',
 };
+function clientReason(code){
+ return {format:'Некорректный формат DNS-запроса',type:'Недопустимый тип вопроса',class:'Класс DNS не поддерживается'}[code]||'';
+}
 const pathTone = {
   hosts: 'green',
   cache: 'cyan',
@@ -38,6 +42,10 @@ const pathTone = {
   ntp: 'slate',
   group: 'violet',
 };
+function registrationLabel(data) {
+ if(data.dot_priority==='fallback') return 'Работает штатный DNS';
+ return ({present:'Запись SmartDNS есть в системном DNS',missing:'Запись SmartDNS отсутствует в системном DNS',unknown:'Не удалось проверить запись SmartDNS'})[data.dns_registration]||'';
+}
 const num = (v) => Number(v || 0).toLocaleString('ru-RU'),
   ms = (v) => Number(v || 0).toLocaleString('ru-RU', { maximumFractionDigits: 1 }) + ' мс';
 const serviceIcon = (name) => `<svg class="svg-icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
@@ -141,6 +149,8 @@ document.addEventListener('click', async (e) => {
     if (a === 'tester' || a === 'explain') return await openExplanation(b.dataset.domain, b.dataset.type);
     if (a === 'rule') return await recordForm(b.dataset.domain);
     if (a === 'assign-group') return groupAssignmentForm(b.dataset.domain);
+    if (a === 'route-address') return modal('DNS-сервер',
+      `<p>${esc(b.getAttribute('aria-label'))}</p><p class="mono" style="overflow-wrap:anywhere">${esc(b.dataset.url)}</p>`);
     if (a === 'profile-new') return profileForm();
     if (a === 'profile-edit' || a === 'profile-copy') return profileForm(b.dataset.id, a === 'profile-copy');
     if (a === 'profile-delete') return await deleteProfile(b.dataset.id);

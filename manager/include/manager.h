@@ -176,6 +176,7 @@ int m_remote_task(struct manager *, const char *, const char *, const char *,
 int m_run_task(struct manager *, const char *);
 int manager_main(int, char **);
 bool m_manager_stopping(void);
+void m_keenetic_watch(const char *listen);
 int m_openwrt_guard(bool release);
 int m_install_main(int, char **);
 int m_update_main(int, char **);

@@ -32,7 +32,7 @@ struct named_pool {
     struct pool_choice choice;
     struct upstream_health *samples;
 };
-enum { PROFILE_ENDPOINTS=128 };
+enum { PROFILE_ENDPOINTS=128, PRIMARY_PAUSE_MS=15000, RESERVE_FRESH_MS=60000 };
 /* Shared only under health_lock. Indices are relative to this profile. */
 struct recovery {
     uint64_t token,due,prefer_until;
@@ -40,7 +40,10 @@ struct recovery {
     bool down,previous,waiting,incomplete;
     uint8_t order[PROFILE_ENDPOINTS];
 };
+enum profile_dnssec { PROFILE_VALIDATE, PROFILE_SERVER, PROFILE_OFF };
+bool query_do(uint8_t *,size_t,size_t);
 struct named_profile {
+    enum profile_dnssec dnssec_mode;
     struct recovery search;
     char id[49];
     struct named_pool pool[2];
@@ -48,7 +51,7 @@ struct named_profile {
 };
 struct group_health {
     char *url, *key;
-    bool public_only,wait_on_timeout,named,default_probe;
+    bool public_only,wait_on_timeout,named,default_probe,validated_profile;
     struct upstream_health status;
     uint64_t instance, retry_after; /* UINT64_MAX while a recovery exchange owns the endpoint. */
 };
@@ -77,13 +80,17 @@ struct configuration {
     size_t recovery_cursor;
     bool recovery_inflight, previous_profile_failure;
     bool gateway_mode, gateway_local, gateway_fallback;
+    enum profile_dnssec dnssec_mode;
     bool ordinary_stale, ordinary_error, ordinary_wait, validation_refused;
+    bool confirmed_refusal,refusal_hit;
+    unsigned failure_ede;
     const char *stale_status;
     struct dns_cache cache;
     size_t cache_size;
     struct telemetry *telemetry; /* Owned by the root configuration. */
     const char *ai_note;
     const char *ptr_cache;
+    unsigned refresh_latency_ms;
     bool count_client_attempts,watchdog_query,refresh_safe,refresh_saved;
     uint64_t refresh_id;
     bool ai_request,ai_attempted,attempt_timeout,attempt_short;
@@ -151,6 +158,7 @@ static inline bool short_queued_ptr(const struct configuration *c,bool ptr) {
     return ptr && c->dominant_queue_ms && c->request_deadline<=dns_now_ms()+PROFILE_COLD_FLOOR_MS;
 }
 struct named_plan {
+    uint16_t qtype;
     char *url[PROFILE_ENDPOINTS];
     struct reply_window window[PROFILE_ENDPOINTS];
     unsigned connect[PROFILE_ENDPOINTS];
@@ -161,6 +169,7 @@ struct named_plan {
     uint64_t revision;
     size_t count;
     bool ptr,waiting,finished,security_rejected,recovered;
+    enum profile_dnssec dnssec_mode;
 };
 extern atomic_bool recovery_pending;
 bool recovery_step(struct configuration *,uint8_t *);
@@ -261,7 +270,10 @@ int refresh_ai_routes(struct configuration *c,struct host_table *hosts);
 /* health.c */
 bool network_unavailable(struct configuration *,uint64_t);
 void network_snapshot(struct json_object *result);
-void network_tick(const struct sockaddr_in targets[3]);
+union probe_target { struct sockaddr sa; struct sockaddr_in v4; struct sockaddr_in6 v6; };
+enum { PROBE_TARGETS=6 };
+void network_tick(const union probe_target targets[PROBE_TARGETS]);
+void observe_query(const struct upstream *,bool,const uint8_t *,size_t);
 void observe_network(const struct upstream *s,bool private_host);
 void network_set_probe_start(unsigned worker,uint64_t started);
 void network_pause(const struct configuration *root);
@@ -279,6 +291,8 @@ struct validation_info {
     struct quic_sample initial;
     uint64_t proof_deadline,client_deadline;
     bool retry,reserve,proof_budget;
+    unsigned upstream_ede;
+    bool no_authority;
     const char *state;
     char reason[192];
     unsigned first_ms,proof_ms,calls,aux,joined,alias_hits,proof_hits,net_ms,key_ms,elapsed_ms,cpu_us,wait_ms;
@@ -297,7 +311,7 @@ void log_probe(const struct upstream *server,const char *pool,size_t index);
 /* Called with health_lock held. A nonzero slot is one-based. */
 bool recent_primary_timeout(const struct upstream_health *health,uint64_t now);
 bool recent_reserve_success(const struct upstream_health *health,uint64_t now);
-size_t recent_reserve(const struct configuration *root,uint64_t now);
+size_t recent_reserve(const struct configuration *root,const struct named_profile *p,uint64_t now);
 void count_reserve_first(const struct configuration *root,const struct upstream *reserve);
 
 /* upstream.c */
@@ -307,7 +321,7 @@ int group_server_exchange(struct configuration *c,struct upstream *server,uint64
 bool pool_prefers_fast(const struct configuration *c,unsigned pool);
 void select_server(struct configuration *root,unsigned pool,size_t measured,uint64_t now);
 int profile_exchange(struct configuration *c,uint8_t *query,size_t size,uint8_t *answer,size_t *length,
-                            bool ptr,uint64_t *resume_at);
+                            uint16_t qtype,uint64_t *resume_at);
 static inline bool shared_dot(const struct configuration *c,const struct upstream *s) {
     if (c->gateway_mode || s->protocol!=DNS_DOT) return false;
     for (size_t i=0;i<c->fallback_count;i++)

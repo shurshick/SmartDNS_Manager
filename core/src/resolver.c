@@ -1,5 +1,44 @@
 /* SPDX-License-Identifier: MIT */
 #include "dns_internal.h"
+#include <openssl/sha.h>
+
+/* cache_lock protects these short-lived markers. The packet except its ID
+ * includes DO, CD and ECS. Routes are immutable within a generation. */
+struct refusal_marker {
+    uint8_t digest[SHA256_DIGEST_LENGTH];
+    uint64_t generation,until;
+    unsigned ede;
+};
+struct refusal_cache { struct refusal_marker rows[8]; unsigned next; };
+static bool refusal_marker(struct dns_cache *cache,struct configuration *c,
+                           const uint8_t *query,size_t size,uint64_t generation,bool store) {
+    if (!cache->capacity || !c->count_client_attempts || c->refresh_id || !(query[2]&1) ||
+        (query[3]&16) || (!store && !cache->refused)) return false;
+    uint64_t now=dns_now_ms();
+    if (store && !cache->refused) cache->refused=calloc(1,sizeof(*cache->refused));
+    struct refusal_cache *ring=cache->refused;
+    if (!ring) return false;
+    uint8_t digest[SHA256_DIGEST_LENGTH];
+    bool hashed=false;
+    for (unsigned i=0;i<8;i++) {
+        struct refusal_marker *m=ring->rows+i;
+        if (m->until<=now || m->generation!=generation) continue;
+        if (!hashed && !SHA256(query+2,size-2,digest)) return false;
+        hashed=true;
+        if (memcmp(m->digest,digest,sizeof(digest))) continue;
+        if (store) return false; /* Neither concurrent failures nor hits extend expiry. */
+        c->failure_ede=m->ede;
+        c->validation_refused=c->refusal_hit=true;
+        cache->refusal_hits++;
+        return true;
+    }
+    if (store && (hashed || SHA256(query+2,size-2,digest))) {
+        struct refusal_marker *m=&ring->rows[ring->next++%8];
+        memcpy(m->digest,digest,sizeof(digest));
+        m->generation=generation; m->until=now+5000; m->ede=c->failure_ede;
+    }
+    return false;
+}
 
 /* Run one client exchange per wire question. Followers yield their worker
  * while the owner is doing I/O, including when a DNS reply has zero TTL. */
@@ -371,6 +410,11 @@ static bool private_reverse(const struct dns_question *q) {
     }
     return false;
 }
+static unsigned client_rcode(const struct dns_question *q) {
+    if (!q->type || q->type==41 || q->type==65535) return 1; /* FORMERR */
+    return q->class_id==1 ? 0 : 5; /* REFUSED, including RD=0 */
+}
+
 static size_t local_rcode(const struct dns_question *q,const uint8_t *query,uint8_t *answer,unsigned code) {
     memcpy(answer,query,q->end);
     dns_put16(answer+2,0x8080|code|(dns_u16(query+2)&0x0110));
@@ -395,7 +439,8 @@ int resolve(struct configuration *c, struct host_table *hosts,
     c->ai_note=NULL;
     c->ptr_cache=NULL;
     c->stale_status=NULL;
-    c->validation_refused=false;
+    c->validation_refused=c->confirmed_refusal=c->refusal_hit=false;
+    c->failure_ede=0;
     c->ordinary_stale=c->ordinary_error=c->ordinary_wait=false;
     c->ai_request=false;
     c->ai_attempted=false;
@@ -404,6 +449,12 @@ int resolve(struct configuration *c, struct host_table *hosts,
     c->exclusion_copy[0]=0;
     struct dns_question parsed;
     if (dns_question(query,size,&parsed) || dns_validate(query,size) || (dns_u16(query+2)&0xf800)) return -1;
+    unsigned client_code=client_rcode(&parsed);
+    if (client_code) {
+        c->last_path="client_query";
+        *length=local_rcode(&parsed,query,answer,client_code);
+        return 0;
+    }
     if (!started) started=dns_now_ms();
     c->ptr_limit=parsed.type==12 ? started+NORMAL_CLIENT_MS-REPLY_MARGIN_MS : 0;
     c->request_deadline=started+(parsed.type==12 ? PTR_CLIENT_MS : NORMAL_CLIENT_MS)-REPLY_MARGIN_MS;
@@ -497,6 +548,13 @@ int resolve(struct configuration *c, struct host_table *hosts,
     }
     /* A transport variant waits for the owner's failure marker only.
      * Never copy another client's cookie, question or positive response. */
+    if (!cached && (!waiting || !*waiting) && (!group_route || named_id) &&
+        refusal_marker(&shared->cache,c,query,size,generation,false)) {
+        c->last_path=group_route ? "group" : "upstream";
+        pthread_mutex_unlock(&cache_lock);
+        pthread_rwlock_unlock(&hosts_lock);
+        return -1;
+    }
     if (waiting && *waiting && ((*waiting)->generation!=generation || (*waiting)->profile!=ai_profile ||
         ((*waiting)->ptr_key_size && !flight_exact(*waiting,query,size)))) {
         flight_release(*waiting);
@@ -596,7 +654,7 @@ int resolve(struct configuration *c, struct host_table *hosts,
         result=-1;
         goto done;
     }
-    result=profile_exchange(c,query,size,answer,length,parsed.type==12,resume_at);
+    result=profile_exchange(c,query,size,answer,length,parsed.type,resume_at);
     if (result==GROUP_DEFERRED && !c->ordinary_stale) return result;
     /* Mirror the worker's SERVFAIL only for a real attempted reverse lookup.
      * Queue expiration, profile backoff and diagnostics never seed the cache. */
@@ -629,14 +687,14 @@ done:
                             dns_classify_servfail(answer,*length)==DNS_FAILURE_STOP ? "protected" : "ineligible";
                     }
                 } else {
-                    bool recurrent=c->refresh_id &&
-                        cache_refresh_demand(&shared->cache,query,size,c->refresh_id);
+                    unsigned credit=c->refresh_id ?
+                        cache_refresh_credit(&shared->cache,query,size,c->refresh_id) : 0;
                     if (!group_route && !c->gateway_mode) cache_forget(&shared->cache,query,size);
-                    if (cache_store(&shared->cache,query,size,answer,*length,now,c->max_ttl)>0) {
+                    if (cache_store_refresh(&shared->cache,query,size,answer,*length,now,c->max_ttl,c->refresh_id)>0) {
                         cache_set_trace(&shared->cache,query,size,c->last_path,c->last_upstream);
                         c->refresh_saved=true;
                         if (!group_route && !c->gateway_mode && c->refresh_safe && !c->watchdog_query)
-                            cache_allow_refresh(&shared->cache,query,size,recurrent);
+                            cache_allow_refresh(&shared->cache,query,size,credit,c->refresh_latency_ms);
                         else {
                             shared->cache.skip_policy++;
                             if (ai_profile) cache_mark_ai(&shared->cache,query,size,ai_profile);
@@ -645,6 +703,8 @@ done:
                     }
                 }
             } else if (c->ordinary_error) {
+                if (c->confirmed_refusal && c->validation_refused)
+                    refusal_marker(&shared->cache,c,query,size,generation,true);
                 /* A failed trust check must not leave an expired answer
                  * eligible for the next timeout. */
                 cache_forget(&shared->cache,query,size);
@@ -693,6 +753,8 @@ void decorate_event(struct json_object *event,struct configuration *c) {
     if (c->coalesce_group>1) json_number(event,"coalesce_group",c->coalesce_group);
     json_string(event,"profile",c->gateway_mode ? "gateway" : "normal");
     json_string(event,"origin",c->last_origin);
+    if (c->refusal_hit) m_flag(event,"refusal_hit",true);
+    if (c->failure_ede) json_number(event,"upstream_ede",c->failure_ede);
     if (c->validation_refused) json_object_object_add(event,"local_refusal",json_object_new_boolean(true));
     json_string(event,"exclusion",c->exclusion_copy);
     if (c->ai_note) json_string(event,"ai_note",c->ai_note);
@@ -765,7 +827,7 @@ size_t expire_ai(struct configuration *root,struct host_table *hosts,struct dns_
     if (job->watchdog) telemetry_watchdog(root->telemetry,event,answer);
     else if (logging) telemetry_record(root->telemetry,event);
     else telemetry_count_reply(root->telemetry,&q,path,query,answer,length,
-                               elapsed,true,note,shared_reply,true,false,joined,group_size);
+                               elapsed,true,note,shared_reply,true,!shared_reply,false,joined,group_size);
     if (event) json_object_put(event);
     pthread_mutex_unlock(&telemetry_lock);
     dns_put16(answer+2,dns_u16(answer+2)|0x0080);
@@ -790,10 +852,11 @@ size_t fast_local(struct configuration *config,struct host_table *hosts,
     size_t size=job->size;
     job->priority=JOB_NORMAL;
     struct dns_question q;
-    if (dns_question(query,size,&q) || (dns_u16(query+2)&0xf800)) return false;
+    if (dns_question(query,size,&q)) return false;
     bool truncated=(query[2]&2)!=0;
-    if (!truncated && dns_validate(query,size)) return false;
-    if (local_watchdog(job,&q)) {
+    bool malformed=(dns_u16(query+2)&0xf800) || (!truncated && dns_validate(query,size));
+    unsigned client_code=malformed ? 1 : client_rcode(&q);
+    if (!client_code && !truncated && local_watchdog(job,&q)) {
         job->watchdog=true;
         job->size=size=q.end;
         dns_put16(job->query+10,0);
@@ -809,7 +872,11 @@ size_t fast_local(struct configuration *config,struct host_table *hosts,
     pthread_rwlock_rdlock(&hosts_lock);
     int local=0;
     const char *local_path="hosts",*route_group=NULL;
-    if (truncated) {
+    if (client_code && (!truncated || malformed)) {
+        local=1;
+        local_path="client_query";
+        length=local_rcode(&q,query,answer,client_code);
+    } else if (truncated) {
         /* Missing sections can affect routing or DNSSEC. Do not resolve a
          * partial query, even when its question alone matches local data. */
         local=1;
@@ -838,15 +905,20 @@ size_t fast_local(struct configuration *config,struct host_table *hosts,
         local_path=local_zone(config,&q) ? "local_zone" : "private_ptr";
         length=local_rcode(&q,query,answer,3);
     }
+    bool stale_hit=false;
     if (local==1 && logging) {
         event=telemetry_event(query,size,answer,length,local_path,rule,rule ? hosts_metadata(hosts,rule,'o') : "",
                               rule ? hosts_metadata(hosts,rule,'g') : "","",peer_text,false,0);
     }
     if (local!=1) {
         pthread_mutex_lock(&cache_lock);
-        const char *origin,*upstream;
-        int cached=(job->watchdog ? cache_client_reply : cache_lookup)(&config->cache,&q,query,size,answer,&length,cache_now(),
-                                      logging ? &origin : NULL,logging ? &upstream : NULL);
+        const char *origin="",*upstream=NULL;
+        struct stale_info detail={0};
+        int cached=job->watchdog ?
+            cache_client_reply(&config->cache,&q,query,size,answer,&length,cache_now(),&origin,logging ? &upstream : NULL) :
+            cache_lookup(&config->cache,&q,query,size,answer,&length,cache_now(),&origin,logging ? &upstream : NULL,logging ? &detail : NULL);
+        if (!origin) origin="";
+        stale_hit=cached && !strcmp(origin,"stale");
         if (cached && logging) {
             const char *group = NULL;
             if (!strcmp(origin, "group"))
@@ -854,6 +926,13 @@ size_t fast_local(struct configuration *config,struct host_table *hosts,
             event=telemetry_event(query,size,answer,length,"cache","","",group,upstream,peer_text,false,0);
             if (event) {
                 json_string(event,"origin",origin);
+                if (detail.reason) {
+                    json_string(event,"refresh_reason",detail.reason);
+                    json_number(event,"cache_ttl",detail.ttl);
+                    json_number(event,"cache_age_after_ttl",detail.age);
+                    json_number(event,"cache_hits",detail.hits);
+                    json_number(event,"cache_lead",detail.lead);
+                }
                 json_object_object_add(event,"cached",json_object_new_boolean(true));
             }
             if (event && exclusion) json_string(event,"exclusion",exclusion);
@@ -885,7 +964,7 @@ size_t fast_local(struct configuration *config,struct host_table *hosts,
     pthread_mutex_lock(&telemetry_lock);
     if (job->watchdog) telemetry_watchdog(config->telemetry,event,answer);
     else if (logging) telemetry_record(config->telemetry,event);
-    else telemetry_count_reply(config->telemetry,&q,local==1 ? local_path : "cache",query,answer,length,0,false,NULL,false,false,false,false,1);
+    else telemetry_count_reply(config->telemetry,&q,local==1 ? local_path : "cache",query,answer,length,0,false,NULL,false,false,stale_hit,false,false,1);
     if (event) json_object_put(event);
     pthread_mutex_unlock(&telemetry_lock);
     dns_put16(answer+2,dns_u16(answer+2)|0x0080);

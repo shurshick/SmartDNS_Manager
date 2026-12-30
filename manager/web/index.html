@@ -1,22 +1,55 @@
 <!doctype html>
 <html lang="ru" data-theme="dark">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>SmartDNS Manager</title><link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http://www.w3.org/2000/svg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%228%22%20fill%3D%22%23101c25%22/%3E%3Cg%20transform%3D%22translate%28-23.4%203.35%29%20scale%28.575%29%22%3E%3Cpath%20fill%3D%22%235ae1c2%22%20d%3D%22M49%203H68C94%203%2094%2041%2068%2041H49V32H67C81%2032%2081%2012%2067%2012H49Z%22/%3E%3Cpath%20fill%3D%22%2377b7ff%22%20d%3D%22M49%2017H65L70%2022%2065%2027H49Z%22/%3E%3C/g%3E%3C/svg%3E"><script src="/theme.js"></script><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/diagnostics.css"><script src="/observe.js" defer></script><script src="/dashboard.js" defer data-tab></script>
-<script src="/journal.js" defer data-tab></script>
-<script src="/diagnostics.js" defer data-tab></script>
-<script src="/profiles.js" defer data-tab></script>
-<script src="/groups.js" defer data-tab></script>
-<script src="/servers.js" defer data-tab></script>
-<script src="/records.js" defer data-tab></script>
-<script src="/sources.js" defer data-tab></script>
-<script src="/update.js" defer></script><script src="/app.js" defer></script><link rel="stylesheet" href="/dashboard.css">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>SmartDNS Manager</title><link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http://www.w3.org/2000/svg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%228%22%20fill%3D%22%23101c25%22/%3E%3Cg%20transform%3D%22translate%28-23.4%203.35%29%20scale%28.575%29%22%3E%3Cpath%20fill%3D%22%235ae1c2%22%20d%3D%22M49%203H68C94%203%2094%2041%2068%2041H49V32H67C81%2032%2081%2012%2067%2012H49Z%22/%3E%3Cpath%20fill%3D%22%2377b7ff%22%20d%3D%22M49%2017H65L70%2022%2065%2027H49Z%22/%3E%3C/g%3E%3C/svg%3E"><script src="./theme.js"></script><link rel="stylesheet" href="./style.css"><link rel="stylesheet" href="./diagnostics.css"><script src="./observe.js" defer></script><script src="./dashboard.js" defer data-tab></script>
+<script src="./journal.js" defer data-tab></script>
+<script src="./diagnostics.js" defer data-tab></script>
+<script src="./profiles.js" defer data-tab></script>
+<script src="./groups.js" defer data-tab></script>
+<script src="./servers.js" defer data-tab></script>
+<script src="./records.js" defer data-tab></script>
+<script src="./sources.js" defer data-tab></script>
+<script src="./update.js" defer></script><script src="./app.js" defer></script><link rel="stylesheet" href="./dashboard.css">
 <!-- Shared layout and workspace theme. -->
-<link rel="stylesheet" href="/panel-theme.css">
-<link rel="stylesheet" href="/violet.css">
-<link rel="stylesheet" href="/live.css">
+<link rel="stylesheet" href="./panel-theme.css">
+<link rel="stylesheet" href="./violet.css">
+<link rel="stylesheet" href="./live.css">
 </head>
 <body>
 <svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs>
-<g id="sdm-mark"><path d="M49 3H68C94 3 94 41 68 41H49V32H67C81 32 81 12 67 12H49Z" fill="var(--aqua)"/><path fill="var(--blue)" d="M49 17H65L70 22 65 27H49Z"/></g>
+<path id="sdm-body" d="M49 3H68C94 3 94 41 68 41H49V32H67C81 32 81 12 67 12H49Z"/><path id="sdm-arrow" d="M49 17H65L70 22 65 27H49Z"/>
+<g id="sdm-letters"><path id="sdm-s" d="M42 3H13C-3 3-3 26 13 26H30C34 26 34 32 30 32H1V41H31C47 41 47 18 31 18H14C10 18 10 12 14 12H42Z"/><path id="sdm-m" d="M94 41V3H105L118 21 131 3H142V41H132V19L118 37 104 19V41Z"/></g>
+    <linearGradient id="glass-rim" x2=".14" y2="1"><stop offset="0" stop-color="#efffff"/><stop offset="0.25" stop-color="#86f9de"/><stop offset="0.5" stop-color="#007e80"/><stop offset="0.75" stop-color="#013c54"/><stop offset="1" stop-color="#1acabd"/></linearGradient>
+    <linearGradient id="glass-side" x2=".14" y2="1"><stop offset="0" stop-color="#024960"/><stop offset="0.2" stop-color="#2db9aa"/><stop offset="0.4" stop-color="#003b54"/><stop offset="0.6" stop-color="#078689"/><stop offset="0.8" stop-color="#002637"/><stop offset="1" stop-color="#075666"/></linearGradient>
+    <linearGradient id="glass-face" x2=".14" y2="1"><stop offset="0" stop-color="var(--d0)"/><stop offset="0.25" stop-color="var(--d1)"/><stop offset="0.5" stop-color="var(--d2)"/><stop offset="0.75" stop-color="var(--d3)"/><stop offset="1" stop-color="var(--d4)"/></linearGradient>
+    <linearGradient id="glass-arrow" x2=".14" y2="1"><stop offset="0" stop-color="#dbfbff"/><stop offset="0.3333" stop-color="#6fcaff"/><stop offset="0.6667" stop-color="#1477df"/><stop offset="1" stop-color="#1856ba"/></linearGradient>
+    <clipPath id="cutD"><use href="#sdm-body"/></clipPath>
+<g id="sdm-mark" stroke-linejoin="round" fill="none">
+    <g fill="url(#glass-side)" stroke="#164e60" stroke-width=".34">
+    <path d="M49 32L52 36H70V28L67 23Q68 32 64 32Z"/>
+    <path d="M49 12L52 16H70C84 16 84 36 70 36L67 32C81 32 81 12 67 12Z"/>
+    <path d="M49 41L52 45H71C89 45 97 25 86 13L82 8C93 20 87 41 68 41Z"/>
+    <path d="M49 27L52 31H68L73 26 70 22 65 27Z" fill="#103f76"/>
+    </g>
+    <path d="M65 27L68 31 73 26 70 22Z" fill="#1874b6"/>
+    <path d="M52 44.6H71Q83 44.2 88 34M52 15.6H70" fill="none" stroke="#62f3dc" stroke-width=".45"/>
+    <use href="#sdm-body" fill="url(#glass-rim)" stroke="var(--d-ink)" stroke-width=".42"/>
+    <path d="M50.5 4.5H68C92 4.5 92 39.5 68 39.5H50.5V33.5H67C83 33.5 83 10.5 67 10.5H50.5Z" fill="url(#glass-face)" stroke="#bcfff7" stroke-width=".34"/>
+    <g clip-path="url(#cutD)">
+    <path d="M48 3H78L53 15H48ZM69 31L93 20 84 29 49 43Z" fill="#fff" opacity=".23"/>
+    <path d="M49 3L50.5 4.5V10.5L49 12ZM49 32L50.5 33.5V39.5L49 41Z" fill="#d0fffa"/>
+    <path d="M49 12L50.5 10.5H67Q78 10.5 79 21Q76 12 67 12Z" fill="#004e5b"/>
+    <path d="M49 32L50.5 33.5H67Q78 33.5 79 22Q76 32 67 32Z" fill="#a5fff4"/>
+    <path d="M70 4Q83 5 86 17" fill="none" stroke="white" stroke-width=".85"/>
+    <path d="M50 40L68 40Q79 39 83 33" stroke="#bafff7" fill="none" stroke-width=".42"/>
+    </g>
+    <use href="#sdm-arrow" fill="url(#glass-arrow)" stroke="var(--d-sky)" stroke-width=".5"/>
+    <path d="M49 17H65L70 22 64.5 18.4H50.3V25.8L49 27Z" fill="#ebffff"/>
+    <path d="M49 27L50.3 25.7H64.4L70 22 65 27Z" fill="#248ae8"/>
+    <path d="M50.3 18.4H64.5L53 22.2H50.3Z" fill="#fff" opacity=".38"/>
+    </g>
+<linearGradient id="headsilver" x2=".16" y2="1"><stop offset="0" stop-color="var(--metal0)"/><stop offset="0.25" stop-color="var(--metal1)"/><stop offset="0.5" stop-color="var(--metal2)"/><stop offset="0.75" stop-color="var(--metal3)"/><stop offset="1" stop-color="var(--metal4)"/></linearGradient>
+<linearGradient id="headedge" x2=".16" y2="1"><stop offset="0" stop-color="var(--metal5)"/><stop offset="0.25" stop-color="var(--metal6)"/><stop offset="0.5" stop-color="var(--metal7)"/><stop offset="0.75" stop-color="var(--metal8)"/><stop offset="1" stop-color="var(--metal9)"/></linearGradient>
+
 <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></symbol>
 <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></symbol>
 <symbol id="i-list" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8 8h9M8 12h9M8 16h9M6 8h.1M6 12h.1M6 16h.1"/></symbol>
@@ -33,6 +66,9 @@
 <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></symbol>
 <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" fill="currentColor" stroke="none"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
 <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.7 14.3A9 9 0 0 1 9.7 3.3a9 9 0 1 0 11 11Z" fill="currentColor" stroke="none"/></symbol>
+<symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.2M12 12h.2M19 12h.2" stroke-width="4"/></symbol>
+<symbol id="i-alert" viewBox="0 0 24 24"><path d="M10 4Q12 1 14 4L22 18Q23 21 20 21H4Q1 21 2 18Z M12 9v5m0 3v.2"/></symbol>
+<symbol id="i-timer" viewBox="0 0 24 24"><circle cx="12" cy="14" r="8"/><path d="M10 2h4m-2 0v4m6 2 2-2m-8 8 3-4"/></symbol>
 <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
 <symbol id="art-router" viewBox="0 0 48 48">
  <path stroke="#45bdab" stroke-width="3" stroke-linecap="round" d="M8 28V12m32 16V12"/>
@@ -104,17 +140,66 @@
 <symbol id="i-server" viewBox="0 0 24 24"><path d="M3 3h18v7H3zM3 14h18v7H3zM6 6.5h2M6 17.5h2"/></symbol>
 </defs></svg>
 <a class="skip" href="#main">К содержимому</a><div class="shell">
-<div class="mast"><a class="wordmark" href="#home" aria-label="SmartDNS Manager"><svg aria-hidden="true" width="142" height="44" viewBox="0 0 142 44"><g fill="currentColor"><path d="M42 3H13C-3 3-3 26 13 26H30C34 26 34 32 30 32H1V41H31C47 41 47 18 31 18H14C10 18 10 12 14 12H42Z"/><use href="#sdm-mark"/><path d="M94 41V3H105L118 21 131 3H142V41H132V19L118 37 104 19V41Z"/></g>
+<div class="mast"><a class="wordmark" href="#home" aria-label="SmartDNS Manager"><svg aria-hidden="true" width="147" height="47" viewBox="-1 0 147 47"><g stroke-linejoin="round">
+<g fill="url(#headedge)">
+<use href="#sdm-letters" x="3" y="4"/>
+<use href="#sdm-letters" x="2.625" y="3.5"/>
+<use href="#sdm-letters" x="2.25" y="3"/>
+<use href="#sdm-letters" x="1.875" y="2.5"/>
+<use href="#sdm-letters" x="1.5" y="2"/>
+<use href="#sdm-letters" x="1.125" y="1.5"/>
+<use href="#sdm-letters" x="0.75" y="1"/>
+<use href="#sdm-letters" x="0.375" y="0.5"/>
+</g>
+<use href="#sdm-letters" fill="url(#headsilver)" stroke="var(--metal-rim)" stroke-width=".55"/>
+<path d="M2 32.7H30M13 3.8H41M14 18.7H31M94.7 40V4H104L118 22 131 4H141M104 19L118 37 132 19" fill="none" stroke="#fff" stroke-opacity=".66" stroke-width=".76"/>
+<use href="#sdm-mark"/>
+</g>
 </svg><span class="product-name">SmartDNS<small>Manager</small></span>
-<svg class="season-mark" aria-hidden="true" width="32" height="32" viewBox="-20 -22 44 44"><g>
- <g fill="none" stroke="var(--aqua)" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.4">
-  <path d="M0-15V15M-5-11 0-7 5-11M-5 11 0 7 5 11"/>
-  <path transform="rotate(60)" d="M0-15V15M-5-11 0-7 5-11M-5 11 0 7 5 11"/>
-  <path transform="rotate(-60)" d="M0-15V15M-5-11 0-7 5-11M-5 11 0 7 5 11"/>
- </g>
- <path fill="var(--amber)" d="M17-22Q18-16 23-16Q18-15 17-10Q16-15 11-16Q16-16 17-22Z"/>
- <path fill="var(--blue)" d="M-15 9Q-14 14-10 14Q-14 15-15 19Q-16 15-20 14Q-16 14-15 9Z"/>
-</g></svg></a><aside id="sidebar">
+<svg class="season-mark" aria-hidden="true" width="48" height="54" viewBox="0 0 96 108">
+ <defs>
+  <linearGradient id="fir-ribbon" x1="0" y1=".64" x2="1" y2=".37">
+   <stop stop-color="#006c68"/><stop offset=".18" stop-color="#04bea0"/><stop offset=".4" stop-color="#5af6c5"/><stop offset=".66" stop-color="#00b28c"/><stop offset="1" stop-color="#005557"/>
+  </linearGradient>
+  <linearGradient id="fir-fold" x2=".2" y2="1">
+   <stop stop-color="#021e32"/><stop offset=".57" stop-color="#075964"/><stop offset="1" stop-color="#12bbc0"/>
+  </linearGradient>
+  <linearGradient id="fir-snow" x2="1" y2="0">
+   <stop stop-color="#84cfeb"/><stop offset=".28" stop-color="#fff"/><stop offset=".7" stop-color="#e6ffff"/><stop offset="1" stop-color="#86c8dd"/>
+  </linearGradient>
+  <linearGradient id="fir-gold" x2=".84" y2="1">
+   <stop stop-color="#fff8d8"/><stop offset=".38" stop-color="#ffd96b"/><stop offset=".69" stop-color="#f8a135"/><stop offset="1" stop-color="#ffdf91"/>
+  </linearGradient>
+  <g id="fir-present">
+   <path fill="currentColor" d="M0 5L10 1 30 4V24L20 28 0 25Z"/>
+   <path fill="#071849" opacity=".45" d="M20 8L30 4V24L20 28Z"/>
+   <path fill="white" opacity=".42" d="M0 5L10 1 30 4 20 8Z"/>
+   <path fill="url(#fir-gold)" d="M8 6L18 2 22 3 12 7V27L8 26Z"/>
+   <path fill="#fff" opacity=".21" d="M0 5L20 8V13L0 10Z"/>
+   <path fill="none" stroke="url(#fir-gold)" stroke-width="2.6" d="M13 5C-1 6 2-6 13 5C20-7 29 4 13 5Z"/>
+  </g>
+ </defs>
+ <ellipse cx="48" cy="96" rx="43" ry="5" fill="#204766" opacity=".18"/>
+ <path fill="url(#fir-fold)" d="M13 80Q6 96 53 94Q93 92 83 78L68 58 26 62Z"/>
+ <path fill="url(#fir-ribbon)" d="M13 81C19 67 62 68 67 51L84 79C81 68 11 104 13 81"/>
+ <path fill="url(#fir-snow)" d="M13 81C14 65 61 66 67 51L68 58C60 73 18 70 13 85Z"/>
+ <path fill="url(#fir-fold)" d="M22 59C17 71 70 68 76 62L59 40 31 44Z"/>
+ <path fill="url(#fir-ribbon)" d="M22 60C26 49 55 48 58 34L76 62C65 52 21 80 22 60"/>
+ <path fill="url(#fir-snow)" d="M22 60C26 47 54 45 58 34L60 39C56 51 26 50 22 64Z"/>
+ <path fill="url(#fir-fold)" d="M31 40Q26 50 68 45L53 23Z"/>
+ <path fill="url(#fir-ribbon)" d="M31 41Q34 32 48 12L68 45C57 36 29 57 31 41"/>
+ <path fill="url(#fir-snow)" d="M31 41Q34 32 48 12L55 26C49 25 48 35 42 32Q35 36 31 45Z"/>
+ <path fill="url(#fir-gold)" d="M48 1L52 9 61 11 54 17 56 26 48 21 40 26 42 17 35 11 44 9Z"/>
+ <path fill="#fff9cd" d="M48 1V14L35 11 44 9Z"/>
+ <path fill="#db7424" d="M48 14L54 17 56 26Z"/>
+ <path fill="#ffc039" d="M48 14L40 26 42 17Z"/>
+ <path fill="#fff" d="M48 14L52 9 61 11Z" opacity=".68"/>
+ <path fill="#fffdf3" d="M47 36Q47 41 52 41Q47 41 47 46Q47 41 42 41Q47 41 47 36M61 66Q61 71 66 71Q61 71 61 76Q61 71 56 71Q61 71 61 66"/>
+ <circle cx="36" cy="61" r="2.4" fill="url(#fir-gold)"/>
+ <circle cx="47" cy="80" r="1.8" fill="#ffefae"/>
+ <use href="#fir-present" transform="translate(6 79) scale(.93)" color="#f74162"/>
+ <use href="#fir-present" transform="translate(91 80) scale(-.8 .8)" color="#548eff"/>
+</svg></a><aside id="sidebar">
 <div class="nav-label">ВАША СЕТЬ</div><nav aria-label="Разделы">
 <a href="#home"><span class="nav-icon violet"><svg class="nav-art" aria-hidden="true"><use href="#art-grid"/></svg></span><span>Обзор</span></a>
 <a href="#records"><span class="nav-icon blue"><svg class="nav-art" aria-hidden="true"><use href="#art-download"/></svg></span><span>Записи</span></a>

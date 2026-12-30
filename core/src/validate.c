@@ -22,7 +22,7 @@ struct job {
     struct dns_question question;
     uint64_t deadline;
     int verdict,transport;
-    bool want_do,warm,failed,cold;
+    bool want_do,warm,failed,cold,incomplete,retire_context,truncated_proof;
     uint8_t *wire,*chain;
     size_t chain_len;
     uint64_t chain_at;
@@ -39,7 +39,7 @@ static uint64_t epoch;
 static bool warming; /* One background thread, separate from the client quota. */
 static struct {
     uint64_t secure,insecure,bogus,missing,expired,transport,deadline,hits,joined,keys,cpu_us,key_ms;
-    uint64_t fallback,warm,busy;
+    uint64_t fallback,warm,busy,truncated_proofs;
     unsigned active,peak;
     uint64_t transient,evictions;
 } stats;
@@ -425,6 +425,33 @@ static size_t chain_answer(struct job *j,uint8_t *buf,size_t cap,struct dns_ques
     memcpy(buf,dst,out);
     return out;
 }
+/* Copy one endpoint under the profile lock. Never borrow a live worker socket. */
+static bool proof_peer(struct job *j,size_t *cursor,struct upstream *peer) {
+    struct configuration *root=shared_config(j->c);
+    bool found=false;
+    pthread_mutex_lock(&health_lock);
+    struct named_profile *p=NULL;
+    if (*j->slot->profile) {
+        p=named_find(root->profiles,j->slot->profile);
+        if (!p || root->group_revision!=j->slot->revision) goto done;
+    }
+    size_t reserve=p ? p->pool[1].count : root->fallback_count;
+    size_t total=reserve+(p ? p->pool[0].count : root->upstream_count);
+    while (*cursor<total) {
+        size_t i=(*cursor)++;
+        bool fallback=i<reserve;
+        if (!fallback) i-=reserve;
+        const char *url=p ? root->group_servers[p->pool[fallback].index[i]].url :
+            (fallback ? root->fallbacks : root->upstreams)[i].url;
+        if (!strcmp(url,j->server->url) || group_upstream_init(peer,url)) continue;
+        if (!profile_local_server(peer)) { found=true; break; }
+        upstream_free(peer);
+    }
+done:
+    pthread_mutex_unlock(&health_lock);
+    return found;
+}
+
 static size_t exchange(struct job *j,uint8_t *buf,size_t n,size_t cap,struct dns_question *q) {
     struct flight *owner=NULL;
     bool aux=q->type==43 || q->type==48;
@@ -463,9 +490,32 @@ static size_t exchange(struct job *j,uint8_t *buf,size_t n,size_t cap,struct dns
         group_server_exchange(c,s,0,buf,n,j->wire,&len,j->deadline,NULL,false,false) :
         upstream_exchange(s,&boot,*c->settings->cafile ? c->settings->cafile : NULL,buf,n,j->wire,&len,j->deadline);
     if (j->info->calls==1) j->info->initial=s->health.wire;
+    if ((!rc || rc==UPSTREAM_DNS_ERROR) && len>=12 && !j->info->upstream_ede) {
+        j->info->upstream_ede=dns_transport_ede(j->wire,len);
+        j->info->no_authority=(j->wire[3]&15)==2 && j->info->upstream_ede==22;
+    }
     if (rc && rc!=UPSTREAM_DNS_ERROR) {
         if (!j->info->proof_budget) j->transport=rc;
         len=0;
+    }
+    /* Retry only truncated validator lookups, never the client's own DS/DNSKEY. */
+    if (aux && len>=12 && (j->wire[2]&2) && (j->warm ||
+        q->type!=j->question.type || strcmp(q->name,j->question.name))) {
+        len=0;
+        size_t cursor=0;
+        struct upstream peer;
+        while (j->info->calls+j->info->alias_hits+j->info->proof_hits<MAX_SEND &&
+               !dns_cancelled() && dns_now_ms()<j->deadline && proof_peer(j,&cursor,&peer)) {
+            j->info->calls++;
+            j->info->aux++;
+            rc=upstream_exchange(&peer,&boot,*c->settings->cafile ? c->settings->cafile : NULL,
+                                 buf,n,j->wire,&len,j->deadline);
+            upstream_free(&peer);
+            if (!rc && len>=12 && len<=cap && !(j->wire[2]&2) &&
+                (!(j->wire[3]&15) || (j->wire[3]&15)==3) && bounded_proof(j->wire,len)) break;
+            len=0;
+        }
+        if (!len) j->truncated_proof=true;
     }
     if (len<12 || len>cap || (j->wire[2]&2) || !bounded_proof(j->wire,len)) len=0;
     if (len) {
@@ -515,6 +565,16 @@ size_t sdm_dnssec_exchange(unsigned char *buf,size_t n,size_t cap) {
     }
     j->info->calls++;
     uint64_t before=dns_now_ms();
+    /* A measured late key reply may borrow only half of the remaining
+     * failover window. Never extend the client deadline or PTR allowance. */
+    if (proof_step && j->question.type!=12 && j->info->proof_deadline &&
+        j->server->quic && j->deadline<j->info->client_deadline && before<j->deadline) {
+        unsigned extra=quic_reserve(j->server->url,q.type,before);
+        uint64_t cap=before+(j->info->client_deadline-before)/2;
+        uint64_t target=before+extra;
+        if (target>cap) target=cap;
+        if (target>j->deadline) j->deadline=target;
+    }
     size_t len=exchange(j,buf,n,cap,&q);
     if (len && !j->warm) remember_chain(j,buf,len,&q);
     if (len && j->info->calls==1 && j->info->proof_deadline>j->deadline &&
@@ -531,10 +591,19 @@ size_t sdm_dnssec_exchange(unsigned char *buf,size_t n,size_t cap) {
     if (q.type==43 || q.type==48) { j->info->aux++; j->info->key_ms+=ms; }
     /* An upstream error is not proof of an invalid signature. This
      * applies equally to the owner and followers of a shared key fetch. */
-    if (!len || ((buf[3]&15)!=0 && (buf[3]&15)!=3)) j->failed=true;
+    if (!len || ((buf[3]&15)!=0 && (buf[3]&15)!=3)) {
+        j->failed=true;
+        if (key) j->incomplete=true;
+        if (q.type==48 && !*q.name) j->retire_context=true;
+        if (key && len && (buf[3]&15)==2) {
+            j->retire_context=true;
+            snprintf(j->info->reason,sizeof(j->info->reason),"%s %.180s SERVFAIL",
+                     q.type==43?"DS":"DNSKEY",*q.name?q.name:".");
+        }
+    }
     return len;
 }
-static bool query_do(uint8_t *query,size_t size,size_t end) {
+bool query_do(uint8_t *query,size_t size,size_t end) {
     return size>=end+11 && !dns_u16(query+6) && !dns_u16(query+8) && dns_u16(query+10)==1 &&
         query[end]==0 && dns_u16(query+end+1)==41 && (query[end+7]&128);
 }
@@ -579,20 +648,27 @@ int validate_exchange(struct configuration *c,struct upstream *server,const char
     if (info->proof_budget) info->state="deadline";
     else if (j.transport) { result=j.transport; info->state="transport"; }
     else if (now>=j.deadline) info->state="deadline";
+    else if (j.incomplete) info->state="missing";
     else if (!j.failed && !rc && res && res->bogus) {
         const char *why=res->why_bogus;
+        /* Concurrent validators can still observe a failed lookup in this context. */
+        if (why && strstr(why,"SERVFAIL in cache") &&
+            (strstr(why,"no DNSKEY rrset") || strstr(why,"No DNSKEY record") || strstr(why,"no DS ")))
+            j.incomplete=j.retire_context=true;
         if (why && c->attempts) {
             /* The forwarding address belongs to the libunbound shim, not
              * the actual resolver. The attempt already identifies the URL. */
             const char *detail=strstr(why,">: ");
             detail=detail ? detail+3 : why;
+            static const char prefix[]="from 192.0.2.1 ";
+            if (!strncmp(detail,prefix,sizeof(prefix)-1)) detail+=sizeof(prefix)-1;
             const char *shim=strstr(detail," from 192.0.2.1");
             if (shim) snprintf(info->reason,sizeof(info->reason),"%.*s%s",
                               (int)(shim-detail),detail,shim+strlen(" from 192.0.2.1"));
             else snprintf(info->reason,sizeof(info->reason),"%s",detail);
         }
         info->state=why && strstr(why,"expired") ? "expired" :
-            why && (strstr(why,"no signatures") || strstr(why,"missing")) ? "missing" : "bogus";
+            j.incomplete || (why && (strstr(why,"no signatures") || strstr(why,"missing"))) ? "missing" : "bogus";
     } else if (!rc && res && j.verdict && !j.failed && res->answer_packet &&
                res->answer_len>=12 && res->answer_len<=DNS_MAX_PACKET &&
                (res->rcode==0 || res->rcode==3) && !dns_validate(res->answer_packet,res->answer_len)) {
@@ -621,6 +697,9 @@ int validate_exchange(struct configuration *c,struct upstream *server,const char
     info->elapsed_ms=now-start;
     info->cpu_us=task_cpu_us()-cpu;
     pthread_mutex_lock(&lock);
+    /* Retire only this context: libunbound can cache failed DS and DNSKEY lookups. */
+    if (j.retire_context) j.slot->epoch=epoch-1;
+    if (j.truncated_proof) stats.truncated_proofs++;
     if (warm) stats.warm++;
     else {
         stats.cpu_us+=info->cpu_us;
@@ -689,7 +768,7 @@ void validation_stats(struct json_object *out) {
     json_number(o,"proof_hits",proof_hits);
     json_number(o,"proof_saved",proof_saved);
 #define FIELD(x) json_number(o,#x,stats.x)
-    FIELD(secure); FIELD(insecure); FIELD(bogus); FIELD(expired); FIELD(missing);
+    FIELD(truncated_proofs); FIELD(secure); FIELD(insecure); FIELD(bogus); FIELD(expired); FIELD(missing);
     FIELD(transport); FIELD(deadline); FIELD(hits); FIELD(joined); FIELD(keys); FIELD(key_ms);
     FIELD(cpu_us); FIELD(fallback); FIELD(warm); FIELD(active); FIELD(busy);
     FIELD(peak); FIELD(transient); FIELD(evictions);

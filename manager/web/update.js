@@ -44,7 +44,7 @@ function managerRemovalPanel() {
 }
 
 async function updaterRequest(action, options = {}) {
-  const response = await fetch('/api/manager-update/' + action, options);
+  const response = await fetch('./api/manager-update/' + action, options);
   const data = await response.json();
   if (!response.ok) throw Error(data.message || data.error || 'Ошибка обновления');
   return data;
@@ -161,7 +161,7 @@ async function removeManager() {
   progress.textContent = 'Удаление запущено…';
   try {
     const data = await updaterRequest('uninstall', {
-      method: 'POST', headers: {'X-SmartDNS-Update': '1'}, body: removalConfirmation
+      method: 'POST', headers: {'Content-Type': 'application/vnd.smartdns.update', 'X-SmartDNS-Update': '1'}, body: removalConfirmation
     });
     if (data.stage !== 'removed') throw Error('Результат удаления не подтверждён.');
     managerUpdater.removed = true;
@@ -221,7 +221,7 @@ document.addEventListener('click', async event => {
   renderManagerUpdater();
   try {
     const data = await updaterRequest(action, {
-      method: 'POST', headers: {'X-SmartDNS-Update': '1'}, body: payload
+      method: 'POST', headers: {'Content-Type': 'application/vnd.smartdns.update', 'X-SmartDNS-Update': '1'}, body: payload
     });
     managerUpdater.message = '';
     if (action === 'check') {

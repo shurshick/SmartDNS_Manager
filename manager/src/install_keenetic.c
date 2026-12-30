@@ -151,25 +151,7 @@ int capture_dns(struct installation *i) {
     m_add(i->owner, "manuals", plain);
     return 0;
   }
-  struct buffer value = {0};
-  run_command(i, "/sbin/uci", "-q", "get", "dhcp.@dnsmasq[0].noresolv", &value);
-  if (value.data)
-    value.data[strcspn(value.data, "\r\n")] = 0;
-  m_text(i->owner, "noresolv", value.data ? value.data : "");
-  free(value.data);
-  value = (struct buffer){0};
-  run_command(i, "/sbin/uci", "-q", "get", "dhcp.@dnsmasq[0].server", &value);
-  J *servers = json_object_new_array();
-  if (value.data) {
-    char *save, *s = strtok_r(value.data, " \t\r\n", &save);
-    for (; s; s = strtok_r(NULL, " \t\r\n", &save))
-      if (*s != '/')
-        json_object_array_add(servers, json_object_new_string(s));
-  }
-  free(value.data);
-  m_add(i->owner, "servers", servers);
-  i->m.error[0] = 0;
-  return 0;
+  return wrt_capture(i);
 }
 int providers(struct installation *i, bool enable) {
   J *rows = m_get(i->owner, "providers");
@@ -464,7 +446,7 @@ int home_route(struct installation *i, bool install) {
   }
   return ndm(i,"system configuration save",NULL);
 }
-int register_plain(struct installation *i, bool install) {
+static int apply_plain(struct installation *i, bool install) {
   char command[512];
   snprintf(command, sizeof(command), "%sip name-server %s",
            install ? "" : "no ", m_str(i->owner, "target"));
@@ -473,5 +455,79 @@ int register_plain(struct installation *i, bool install) {
     return -1;
   if (registration_present(i) != (install ? 1 : 0))
     return m_error(&i->m, "Не подтверждена регистрация DNS в KeeneticOS");
-  return ndm(i, "system configuration save", NULL);
+  return 0;
+}
+int register_plain(struct installation *i, bool install) {
+  return apply_plain(i,install) || ndm(i,"system configuration save",NULL) ? -1 : 0;
+}
+
+/* The DNS process owns the timer. Never keep a pointer into reloadable settings. */
+static bool plain_owner(struct installation *i) {
+  return owner_valid(i) && m_bool(i->owner,"committed") &&
+         m_bool(i->owner,"registration_only") && !m_bool(i->owner,"priority") &&
+         !m_bool(i->owner,"home_profile") && !m_bool(i->owner,"auto_priority_pending") &&
+         !m_bool(i->owner,"priority_home_detach_pending") &&
+         !strcmp(m_str(i->owner,"target"),i->m.address);
+}
+/* The probe may overlap a priority change. Re-read both records under
+ * the installer lock before adding only our own runtime endpoint. */
+static int restore_plain(struct installation *i) {
+  json_object_put(i->owner);
+  i->owner=m_json_file(i->owner_path);
+  if (!i->owner) return m_error(&i->m,"Не удалось прочитать owner.json");
+  if (stopping || !plain_owner(i)) return 0;
+  int present=registration_present(i);
+  if (present<0) return -1;
+  if (present || stopping) return 0;
+  if (apply_plain(i,true)) return -1;
+  syslog(LOG_NOTICE,"SmartDNS: восстановлена запись DNS %s",i->m.address);
+  return 0;
+}
+static int check_plain(struct installation *i,const char *lock_path) {
+  if (stopping || !plain_owner(i)) return 0;
+  int present=registration_present(i);
+  if (present<0) return -1;
+  if (present || stopping) return 0;
+  if (plain_probe(i->m.address))
+    return m_error(&i->m,"Движок не подтвердил разрешение DNS");
+  int fd=open(lock_path,O_RDWR|O_CREAT|O_CLOEXEC,0600);
+  if (fd<0) return m_error(&i->m,"Не удалось открыть блокировку установки");
+  int rc=0;
+  if (!flock(fd,LOCK_EX|LOCK_NB)) rc=restore_plain(i);
+  else if (errno!=EWOULDBLOCK) rc=m_error(&i->m,"Ошибка блокировки установки");
+  close(fd);
+  return rc;
+}
+static void *plain_watch(void *arg) {
+  struct installation *i=arg;
+  while (!stopping) {
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC,&next);
+    next.tv_sec+=60;
+    i->m.error[0]=0;
+    i->owner=m_json_file(i->owner_path);
+    if ((!i->owner || check_plain(i,KEENETIC_LOCK)) && !stopping)
+      syslog(LOG_WARNING,"SmartDNS: проверка DNS %s: %s",i->m.address,
+             *i->m.error ? i->m.error : "Не удалось прочитать owner.json");
+    json_object_put(i->owner);
+    i->owner=NULL;
+    while (!stopping && clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&next,NULL)==EINTR) {}
+  }
+  free(i);
+  return NULL;
+}
+void m_keenetic_watch(const char *listen) {
+  struct installation *i=calloc(1,sizeof(*i));
+  if (i) {
+    i->keenetic=true;
+    strcpy(i->owner_path,SDM_PRIORITY_OWNER);
+    snprintf(i->m.address,sizeof(i->m.address),"%s",listen);
+    pthread_t tid;
+    if (!pthread_create(&tid,NULL,plain_watch,i)) {
+      pthread_detach(tid);
+      return;
+    }
+    free(i);
+  }
+  syslog(LOG_ERR,"SmartDNS: не удалось запустить контроль регистрации DNS");
 }

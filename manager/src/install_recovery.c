@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "bootstrap.h"
 #include "install_internal.h"
 
 int route_dns(struct installation *i, bool install) {
@@ -128,13 +129,8 @@ bool resolver_answers(const char *endpoint) {
   return false;
 }
 void bootstrap_config(struct installation *i, struct buffer *conf) {
-  const char *tested[] = {"1.1.1.1:53", "77.88.8.8:53", "8.8.8.8:53"};
-  const char *defaults[] = {"77.88.8.8:53",
-                            "77.88.8.8:1253",
-                            "8.8.8.8:53",
-                            "1.1.1.1:53",
-                            "[2606:4700:4700::1111]:53",
-                            "[2001:4860:4860::8888]:53"};
+  const char *tested[] = {BOOT_RECOVERY};
+  const char *defaults[] = {BOOT_INSTALL};
   J *seen = json_object_new_array(),
     *checks = m_get(i->owner, "recovery_transports");
   for (unsigned phase = 0; phase < 2; phase++) {

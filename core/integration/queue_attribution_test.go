@@ -251,7 +251,16 @@ func checkQueuedPTR(t *testing.T, logging bool, profile string) {
 	}
 	counts, incidents, history = snapshot()
 	t.Logf("unqueued, upstream timeouts %v, incidents %d, history %d", counts, incidents, history)
-	if !slices.Equal(counts, []int{1, 1, 1}) || incidents != 1 || history != 1 {
+	if !slices.Equal(counts, []int{1, 1, 1}) || incidents != 0 || history != 0 {
+		t.Fatalf("single PTR name: %v %d %d", counts, incidents, history)
+	}
+	if <-ask("2.2.3.8.in-addr.arpa.") != dns.RcodeServerFailure {
+		t.Fatal("missing second client SERVFAIL")
+	}
+	counts, incidents, history = snapshot()
+	// The second PTR can exhaust its deadline before contacting every
+	// reserve. It must add a real timeout and exactly one incident.
+	if len(counts) != 3 || slices.Min(counts) < 1 || slices.Max(counts) != 2 || incidents != 1 || history != 1 {
 		t.Fatalf("genuine mixed outage missing: %v %d %d", counts, incidents, history)
 	}
 }

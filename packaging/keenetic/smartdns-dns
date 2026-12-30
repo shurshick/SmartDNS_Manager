@@ -554,7 +554,13 @@ start() {
  if [ -s "$LOG" ]; then
   mv -f "$LOG" "$LOG.previous" || echo 'Cannot rotate the SmartDNS log; appending' >&2
  fi
- (trap '' HUP; exec /opt/sbin/smartdns-manager dns -c /opt/etc/smartdns.conf) >> "$LOG" 2>&1 < /dev/null &
+ (
+  trap '' HUP
+  if [ -f /opt/etc/smartdns-manager/quic-diagnostics.enabled ]; then
+   export SDM_QUIC_DIAGNOSTICS=1
+  fi
+  exec /opt/sbin/smartdns-manager dns -c /opt/etc/smartdns.conf
+ ) >> "$LOG" 2>&1 < /dev/null &
  echo $! > "$PID"
  sleep 1
  if alive; then return 0; fi

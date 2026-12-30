@@ -3,6 +3,7 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
 #endif
+#include "bootstrap.h"
 #include "manager.h"
 #include "priority.h"
 #include <arpa/inet.h>
@@ -188,6 +189,7 @@ static J *status(struct manager *m, bool summary) {
   json_object_object_add(v, "applied_hosts_enabled", NULL);
   applied_hosts_status(m, v);
   m_priority_status(v);
+  if (isolation_file(m)) m_registration_status(v,!strcmp(m->platform,"OpenWrt"),false);
   bool running = m_running(m);
   m_flag(v, "dns_running", running);
   uint8_t *wire = malloc(DNS_MAX_PACKET);
@@ -552,12 +554,18 @@ static J *engine_action(struct manager *m, J *a) {
   }
   if (!strcmp(command, "test")) {
     struct upstream u;
-    if (upstream_init(&u, argument)) {
+    if (group_upstream_init(&u, argument)) {
       json_object_put(profile);
       m_error(m, "Неверный DNS URL");
       return NULL;
     }
-    const char *ips[] = {"1.1.1.1", "8.8.8.8", "77.88.8.8"};
+    if (group_dns_loop(&u,5354)) {
+      upstream_free(&u);
+      json_object_put(profile);
+      m_error(m,"Адрес ведёт обратно на DNS роутера");
+      return NULL;
+    }
+    const char *ips[] = {BOOT_V4, BOOT_YANDEX};
     struct bootstrap_servers boot = {ips, 3};
     uint8_t q[512], *answer = malloc(DNS_MAX_PACKET);
     size_t qn = dns_make_question(q, "example.com", 1, 0), an = 0;
@@ -573,7 +581,8 @@ static J *engine_action(struct manager *m, J *a) {
               u.health.timed_out ? "Тайм-аут DNS" : "DNS-сервер не ответил");
       return NULL;
     }
-    return json_object_new_string("DNS-сервер ответил; TLS проверен");
+    return json_object_new_string(u.protocol==DNS_UDP || u.protocol==DNS_TCP ?
+                                  "DNS-сервер ответил без шифрования" : "DNS-сервер ответил; TLS проверен");
   }
   if (!strcmp(command, "add") || !strcmp(command, "fallback") ||
       !strcmp(command, "remove")) {
@@ -1152,6 +1161,7 @@ void m_route(struct manager *m, const char *method, const char *target,
         m_flag(data,"enabled",wrt ? !m_bool(owner,"wrt_shared") : m_bool(owner,"priority"));
         isolation_status(m,data);
         m_priority_status(data);
+        m_registration_status(data,wrt,true);
       }
       if (owner) json_object_put(owner);
     }

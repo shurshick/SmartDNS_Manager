@@ -83,7 +83,7 @@ class Handler(socketserver.BaseRequestHandler):
 
 
 @contextlib.contextmanager
-def core(command, root, cert, primary, reserves=(), rules="", logging=True):
+def core(command, root, cert, primary, reserves=(), rules="", logging=True, dnssec=True):
     with socket.socket(type=socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -92,6 +92,7 @@ def core(command, root, cert, primary, reserves=(), rules="", logging=True):
     hosts.write_text("127.0.0.1 marker.test\n" + rules)
     conf = root / "dns.conf"
     conf.write_text(f"listen 127.0.0.1:{port}\nhosts {hosts}\nca_file {cert}\n"
+                    + ("dnssec server\n" if dnssec=="server" else "" if dnssec else "dnssec false\n")
                     + "".join(f"upstream {url}\n" for url in primary)
                     + "".join(f"fallback {url}\n" for url in reserves))
     with (root / "log").open("w+") as log:
@@ -118,11 +119,11 @@ def core(command, root, cert, primary, reserves=(), rules="", logging=True):
             child.wait(timeout=10)
 
 
-def control(root, path):
+def control(root, path, method="GET"):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(4)
         sock.connect(str(root / "dns.conf.sock"))
-        sock.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode())
+        sock.sendall(f"{method} {path} HTTP/1.1\r\nContent-Length: 0\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode())
         with sock.makefile("rb") as stream:
             response = stream.read()
     return json.loads(response.split(b"\r\n\r\n", 1)[1])
@@ -137,11 +138,21 @@ def main():
     with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
         root = Path(work)
         cert, key = root / "cert.pem", root / "key.pem"
-        subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
-                        "-subj", "/CN=fixture", "-addext",
-                        "subjectAltName=IP:8.8.8.8,IP:127.0.0.1,IP:2001:4860:4860::8888",
-                        "-keyout", str(key), "-out", str(cert)], check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Only the disposable TLS certificate needs headroom for VM clock corrections.
+        san = "IP:8.8.8.8,IP:127.0.0.1,IP:2001:4860:4860::8888"
+        (root/'index').touch()
+        (root/'serial').write_text('01\n')
+        (root/'ca.cnf').write_text(
+            '[ca]\ndefault_ca=fixture\n[fixture]\ndatabase=index\nserial=serial\n'
+            'new_certs_dir=.\ndefault_md=sha256\npolicy=names\nx509_extensions=ext\n'
+            '[names]\ncommonName=supplied\n[ext]\nsubjectAltName='+san+'\n')
+        start = time.strftime('%Y%m%d%H%M%SZ', time.gmtime(time.time()-300))
+        for args in (['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=fixture',
+                      '-out', 'request.csr', '-keyout', key],
+                     ['ca', '-config', 'ca.cnf', '-batch', '-selfsign', '-notext', '-keyfile', key,
+                      '-in', 'request.csr', '-out', cert, '-startdate', start, '-days', '1']):
+            subprocess.run(['openssl', *args], cwd=root, check=True, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(cert, key)
         def server(mode, address="8.8.8.8"):
@@ -154,22 +165,25 @@ def main():
             raise SystemExit("Set SDM_FIXTURE to a fresh capture from scripts/capture-validation.py")
         names,data=json.loads(capture.read_text())
         rows={tuple(k):base64.b64decode(v) for k,(t,v) in zip(names,data['YT'])}
-        # Check the validity window of the recorded positive A RRset first.
+        # Check the validity window of the signed RRset under test first.
         # An expired recording is not a failure of the product under test.
-        sample=rows[("cloudflare.com",1)]
-        _,pos=question_name(sample)
-        for _ in range(struct.unpack_from("!H",sample,6)[0]):
-            while sample[pos] and sample[pos]<64:
-                pos+=1+sample[pos]
-            pos+=2 if sample[pos]&192==192 else 1
-            rtype,_,_,rdlen=struct.unpack_from("!HHIH",sample,pos)
-            pos+=10
-            if rtype==46 and struct.unpack_from("!H",sample,pos)[0]==1:
-                expires,starts=struct.unpack_from("!II",sample,pos+8)
-                if not starts<=time.time()<expires:
-                    raise SystemExit(f"Expired or premature DNSSEC fixture {capture}. Refresh SDM_FIXTURE with scripts/capture-validation.py")
-                break
-            pos+=rdlen
+        sample_type=48 if "--plain-groups" in sys.argv else 1
+        def check_window(name,kind):
+            sample=rows[(name,kind)]
+            _,pos=question_name(sample)
+            for _ in range(struct.unpack_from("!H",sample,6)[0]):
+                while sample[pos] and sample[pos]<64:
+                    pos+=1+sample[pos]
+                pos+=2 if sample[pos]&192==192 else 1
+                rtype,_,_,rdlen=struct.unpack_from("!HHIH",sample,pos)
+                pos+=10
+                if rtype==46 and struct.unpack_from("!H",sample,pos)[0]==kind:
+                    expires,starts=struct.unpack_from("!II",sample,pos+8)
+                    if not starts<=time.time()<expires:
+                        raise SystemExit(f"Expired or premature DNSSEC fixture {capture} ({name}, type {kind}). Refresh SDM_FIXTURE with scripts/capture-validation.py")
+                    break
+                pos+=rdlen
+        check_window("cloudflare.com",sample_type)
         good,bad=server("good"),server("bad")
         stripped=server("stripped")
         def strip(q):
@@ -186,7 +200,7 @@ def main():
                 return q[:2]+b'\x81\x82'+q[4:6]+bytes(6)+q[12:end]
             packet=bytearray(q[:2]+a[2:])
             packet[3]|=32  # untrusted AD even on unsigned and malformed replies
-            if tamper and k==('cloudflare.com',1):
+            if tamper and k==('cloudflare.com',sample_type):
                 packet[end+12]^=1
             if k[1] in (43,48):
                 time.sleep(.05 if "--profile-churn" in sys.argv else .01)
@@ -210,6 +224,239 @@ def main():
                 if do:
                     assert b'\x00\x2e\x00\x01' in reply
                 return ms
+        if "--authority" in sys.argv:
+            def no_authority(q):
+                name,end=question_name(q)
+                if name!="cloudflare.com": return respond(q)
+                return (q[:2]+struct.pack("!5H",0x8182,1,0,0,1)+q[12:end]+
+                        bytes.fromhex("00002904d0000000000006000f00020016"))
+            second=server("second")
+            bad.answer=no_authority
+            for named in (False,True):
+                for validated in (False,True):
+                    for confirmed in (False,True):
+                        second.answer=no_authority if confirmed else respond
+                        mode="" if validated else "dnssec-off "
+                        rules=(f"# smartdns-profile test ordered {mode}1 {bad.url} {second.url} {good.url}\n"
+                               "# smartdns-group-profile named test\n# smartdns-group cloudflare.com named\n")
+                        with core(binary,root,cert,[good.url] if named else [bad.url],
+                                  [] if named else [second.url,good.url],rules if named else "",dnssec=validated) as port:
+                            ask("cloudflare.com",2 if confirmed else 32 if validated else 0)
+                            state=control(root,"/runtime?limit=1")
+                            steps=state["rows"][0]["attempts"]
+                            assert len(steps)==2 and steps[0]["upstream_ede"]==22,steps
+                            assert not state["network_incidents"] and not state["refusal_hits"]
+                            if confirmed:
+                                row=state["recent_errors"][0]
+                                assert row["trace"].count("EDE 22")==2 and row["upstream_ede"]==22,row
+            print("Single EDE 22 recovery and two-endpoint stop, normal and named, DNSSEC on/off OK")
+            return
+        if "--proof-rank" in sys.argv:
+            other=server("bad")
+            other.answer=bad.answer
+            warm="nosuch-validation-78261.cloudflare.com"
+            rules=(f"# smartdns-profile auth ordered 1 {good.url}\n"
+                   f"# smartdns-group-profile warm auth\n# smartdns-group {warm} warm\n")
+            for named in (False,True):
+                plan=(f"# smartdns-profile test ordered 1 {bad.url} {other.url} {good.url}\n"
+                      "# smartdns-group-profile named test\n# smartdns-group cloudflare.com named\n")
+                with core(binary,root,cert,[other.url] if named else [bad.url],[] if named else [other.url,good.url],rules+(plan if named else "")) as port:
+                    ask(warm,32)
+                    state=control(root,"/runtime?limit=1")
+                    assert any(v["server"]==good.url and v["secure"] for v in state["dnssec_servers"]),state["dnssec_servers"]
+                    ask("cloudflare.com",32)
+                    state=control(root,"/runtime?limit=1")
+                    assert any(v["server"]==bad.url and v["bogus"] for v in state["dnssec_servers"]),state["dnssec_servers"]
+                    assert not any(v["server"]==other.url and v["bogus"] for v in state["dnssec_servers"]),state["dnssec_servers"]
+            print("Validated retry selected in main and named profiles")
+            return
+        if "--refusal-cache" in sys.argv:
+            other=server("bad")
+            other.answer=bad.answer
+            for named in (False,True):
+                rules=(f"# smartdns-profile test ordered 1 {bad.url} {other.url}\n"
+                       "# smartdns-group-profile named test\n# smartdns-group cloudflare.com named\n")
+                with core(binary,root,cert,[good.url] if named else [bad.url],
+                          [] if named else [other.url],rules if named else "") as port:
+                    ask("cloudflare.com",2)
+                    ask("cloudflare.com",2,ident=190)
+                    state=control(root,"/runtime?limit=1")
+                    assert state["refusal_hits"]==1,(state["local_dnssec"],state["recent_errors"])
+                    assert state["recent_errors"][0]["reason"]=="DNSSEC (cache)"
+                    ask("cloudflare.com",32,flags=272)  # CD passes through the fixture response
+                    assert control(root,"/cache","POST")["ok"]
+                    ask("cloudflare.com",2)
+                    assert control(root,"/runtime?limit=1")["refusal_hits"]==1
+                    time.sleep(5.1)
+                    ask("cloudflare.com",2)
+                    assert control(root,"/runtime?limit=1")["refusal_hits"]==1
+            with core(binary,root,cert,[bad.url]) as port:
+                for _ in range(2): ask("cloudflare.com",2)
+                assert not control(root,"/runtime?limit=1")["refusal_hits"]
+            print("Confirmed rejection only, CD, flush and expiry OK")
+            return
+        if "--plain-groups" in sys.argv:
+            hits=collections.Counter()
+            class UDP(socketserver.BaseRequestHandler):
+                def handle(self):
+                    q,sock=self.request
+                    hits["udp"]+=1
+                    reply=answer(q)
+                    if truncate:
+                        _,end=question_name(q)
+                        reply=q[:2]+bytes.fromhex("83800001000000000000")+q[12:end]
+                    sock.sendto(reply,self.client_address)
+            class TCP(socketserver.StreamRequestHandler):
+                def handle(self):
+                    n=self.rfile.read(2)
+                    if not n: return
+                    hits["tcp"]+=1
+                    reply=answer(self.rfile.read(int.from_bytes(n,"big")))
+                    self.wfile.write(len(reply).to_bytes(2,"big")+reply)
+            class V6(socketserver.ThreadingTCPServer):
+                address_family=socket.AF_INET6
+            tcp=stack.enter_context(socketserver.ThreadingTCPServer(("8.8.8.8",0),TCP))
+            udp=stack.enter_context(socketserver.ThreadingUDPServer(tcp.server_address,UDP))
+            v6=stack.enter_context(V6(("2001:4860:4860::8888",0),TCP))
+            for srv in (udp,tcp,v6):
+                threading.Thread(target=srv.serve_forever,daemon=True).start()
+                stack.callback(srv.shutdown)
+            addr=f"8.8.8.8:{tcp.server_address[1]}"
+            addr6=f"tcp://[2001:4860:4860::8888]:{v6.server_address[1]}"
+            group="# smartdns-group cloudflare.com named\n"
+            for endpoint,truncate in [(addr,False),("udp://"+addr,True),("tcp://"+addr,False),(addr6,False)]:
+                answer=respond
+                rules=f"# smartdns-group-dns named {endpoint}\n"+group
+                with core(binary,root,cert,[bad.url],rules=rules,dnssec=False) as port:
+                    hits.clear()
+                    ask("cloudflare.com",0,ident=301)
+                    ask("cloudflare.com",0,ident=302)
+                    assert hits["udp"]==int(not endpoint.startswith("tcp:")),hits
+                    assert hits["tcp"]==int(truncate or endpoint.startswith("tcp:")),hits
+                    assert control(root,"/runtime?summary=1")["paths"]["cache"]
+                    print(endpoint,"TC",truncate,dict(hits),"cache OK",flush=True)
+            # A failed group must never reach the working global resolver.
+            with socket.socket() as blocked:
+                blocked.bind(("8.8.8.8",0))
+                down=f"tcp://8.8.8.8:{blocked.getsockname()[1]}"
+                for reserve in (""," udp://"+addr):
+                    rules=(f"# smartdns-profile test ordered dnssec-off 1 {down}{reserve}\n"
+                           "# smartdns-group-profile named test\n"+group)
+                    with core(binary,root,cert,[good.url],rules=rules,dnssec=False) as port:
+                        hits.clear()
+                        ask("cloudflare.com",0 if reserve else 2)
+                        assert hits["udp"]==bool(reserve),hits
+                        runtime=control(root,"/runtime?summary=1")
+                        assert not runtime["paths"].get("upstream"),runtime["paths"]
+                        assert all(not s["tls_verified"] for s in runtime["upstreams"] if s["pool"]=="group")
+                print("Group isolation and UDP reserve OK",flush=True)
+            for endpoint in ("udp://"+addr,"tcp://"+addr):
+                for mode,broken,expected in [("",False,32),("",True,2),("dnssec-server ",False,32),("dnssec-off ",True,0)]:
+                    answer=bad.answer if broken else respond
+                    rules=(f"# smartdns-profile test ordered {mode}1 {endpoint}\n"
+                           "# smartdns-group-profile named test\n"+group)
+                    with core(binary,root,cert,[good.url],rules=rules,dnssec=False) as port:
+                        hits.clear()
+                        ask("cloudflare.com",expected,kind=sample_type)
+                        assert hits[endpoint[:3]],hits
+                        state=control(root,"/runtime?summary=1")
+                        if not mode and broken: assert state["local_dnssec"]["bogus"]
+                        if expected!=2:
+                            ask("cloudflare.com",expected,kind=sample_type)
+                            assert state["paths"]["cache"]<control(root,"/runtime?summary=1")["paths"]["cache"]
+                        print(endpoint,mode or "local","tampered",broken,"OK",flush=True)
+            return
+        if "--dnssec-switch" in sys.argv:
+            with core(binary,root,cert,[bad.url],dnssec=False) as port:
+                ask("cloudflare.com",0)
+                ask("cloudflare.com",0)
+                state=control(root,"/runtime?summary=1")
+                assert state["paths"]["cache"] and not state["local_dnssec"]["warm"],state
+                assert not state["local_dnssec"]["keys"]
+            for named in [False,True]:
+                delegated=(f"# smartdns-profile test ordered dnssec-server 1 {good.url}\n"
+                           "# smartdns-group-profile named test\n# smartdns-group cloudflare.com named\n")
+                with core(binary,root,cert,[good.url],rules=delegated if named else "",
+                          dnssec=False if named else "server") as port:
+                    ask("cloudflare.com",32)
+                    ask("cloudflare.com",32)
+                    ask("cloudflare.com",0,flags=256)
+                    ask("cloudflare.com",32,flags=256,do=True)
+                    ask("cloudflare.com",0,flags=272)
+                    state=control(root,"/runtime?summary=1")
+                    assert not state["local_dnssec"]["keys"] and not state["local_dnssec"]["warm"]
+                    assert any(a.get("validation")=="server_ad" for r in control(root,"/journal")
+                               for a in r.get("attempts",[]))
+            def rules(off):
+                mode="dnssec-off " if off else ""
+                return (f"# smartdns-profile test ordered {mode}1 {bad.url}\n"
+                        "# smartdns-group-profile named test\n# smartdns-group cloudflare.com named\n")
+            with core(binary,root,cert,[good.url],rules=rules(True)) as port:
+                ask("cloudflare.com",0)
+                ask("cloudflare.com",0)
+                assert control(root,"/runtime?summary=1")["paths"]["cache"]
+                ask("google.ch",0)
+                assert control(root,"/runtime?summary=1")["local_dnssec"]["insecure"]
+                (root/"hosts").write_text(rules(False))
+                assert control(root,"/reload","POST")["requested"]
+                for _ in range(120):
+                    if control(root,"/runtime?summary=1")["cache_entries"]==0: break
+                    time.sleep(.025)
+                ask("cloudflare.com",2)
+                assert control(root,"/runtime?summary=1")["local_dnssec"]["bogus"]
+            with core(binary,root,cert,[bad.url],rules=rules(False),dnssec=False) as port:
+                ask("cloudflare.com",2)
+                ask("google.ch",0)
+            print("Per-profile DNSSEC defaults, AD, cache and reload OK")
+            return
+        if "--truncated-proof" in sys.argv:
+            primary,peer=server("truncated"),server("proof")
+            seen=[]
+            def partial(q):
+                name,end=question_name(q)
+                kind=struct.unpack_from("!H",q,end-4)[0]
+                if (name,kind) in [("",48),("com",43)]:
+                    return q[:2]+struct.pack("!5H",0x83b0,1,0,0,0)+q[12:end]
+                return respond(q)
+            def proof(q):
+                name,end=question_name(q)
+                seen.append((name,struct.unpack_from("!H",q,end-4)[0]))
+                return respond(q)
+            primary.answer=partial
+            peer.answer=proof
+            with core(binary,root,cert,[primary.url],[peer.url]) as port:
+                ask("cloudflare.com",32)
+                ask("google.ch",0)
+                assert ("",48) in seen and ("com",43) in seen,seen
+                assert not any(n in ("cloudflare.com","google.ch") and k==1 for n,k in seen),seen
+                assert all(row["attempts"][0]["server"]==primary.url for row in control(root,"/journal"))
+            with core(binary,root,cert,[primary.url]) as port:
+                ask("cloudflare.com",2)
+                assert control(root,"/journal")[0]["attempts"][0]["validation"]=="missing"
+                assert control(root,"/runtime?summary=1")["local_dnssec"]["truncated_proofs"]
+                primary.answer=respond
+                ask("cloudflare.com",32)
+            # A temporary DS/DNSKEY SERVFAIL must not poison the next validation.
+            failed = set()
+            def transient(q):
+                name,end=question_name(q)
+                if name=="cloudflare.com" and struct.unpack_from("!H",q,end-4)[0]==failed_kind and not failed:
+                    failed.add(name)
+                    return q[:2]+struct.pack("!5H",0x8182,1,0,0,0)+q[12:end]
+                return respond(q)
+            primary.answer=transient
+            for failed_kind in (43,48):
+                failed.clear()
+                with core(binary,root,cert,[primary.url]) as port:
+                    ask("cloudflare.com",2)
+                    attempt=control(root,"/journal")[0]["attempts"][0]
+                    assert failed and attempt["validation"]=="missing",attempt
+                    label="DS" if failed_kind==43 else "DNSKEY"
+                    assert attempt["validation_reason"]==f"{label} cloudflare.com SERVFAIL",attempt
+                    ask("cloudflare.com",32,kind=28)
+                    assert control(root,"/journal")[0]["attempts"][0]["validation"]=="secure"
+            print("Truncated DNSKEY/DS, profile fallback and recovery OK")
+            return
         if "--profiles" in sys.argv:
             # Cold clients must receive signed answers without any client retry.
             for named in (False,True):
@@ -646,6 +893,8 @@ def main():
             ask("a5.google.ch",2)
             assert control(root,"/journal")[0]["attempts"][0]["cname_reused"]==1
         good.answer=respond
+        for alg in (13,14,15):
+            check_window(f"ab163e12.test-alg{alg}.dnscheck.tools",1)
         with core(binary,root,cert,[good.url]) as port:
             with concurrent.futures.ThreadPoolExecutor(8) as pool:
                 tasks=[pool.submit(ask,'ab163e12'+suffix+'.test-alg%d.dnscheck.tools'%alg,code)

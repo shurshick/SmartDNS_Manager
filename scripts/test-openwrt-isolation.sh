@@ -14,8 +14,43 @@ extra_command() { :; }
 . "$root/init"
 run() ( set +eu; isolation "$1" )
 state() { run details | head -1; }
-# Simulate an interrupted old release and a concurrent owner of the new lock.
 active_test=$root/var/run/smartdns-dns-isolated
+# Representative unrelated rules in a private network namespace.
+(
+ nft add table inet zapret_manager
+ nft add chain inet zapret_manager output
+ nft add rule inet zapret_manager output tcp dport 443 counter return
+ iptables -t mangle -N STEER
+ iptables -t mangle -A STEER -p udp --dport 53 -j RETURN
+ before=$(nft list ruleset)
+ real4=$(command -v iptables)
+ before4=$(iptables -t mangle -S)
+ run prepare
+ mkdir "$root/broken"
+ cat > "$root/broken/ip6tables" <<'EOF'
+#!/bin/sh
+exit 4
+EOF
+ chmod +x "$root/broken/ip6tables"
+ export PATH="$root/broken:$PATH"
+ sleep() { :; }
+ run prepare
+ test ! -e "$active_test.flock"
+ for marker in "$active_test.6" "$root/etc/smartdns-manager/dns-isolation.enabled" "$root/etc/init.d/d2k"; do
+   touch "$marker"
+   if run prepare >"$root/err" 2>&1; then exit 1; fi
+   grep -Fq 'ip6tables -t mangle -S (exit 4)' "$root/err"
+   test -f "$marker"
+   rm "$marker"
+ done
+ cp "$root/broken/ip6tables" "$root/broken/iptables"
+ run prepare
+ if run off >"$root/err" 2>&1; then exit 1; fi
+ grep -Fq 'iptables -t mangle -S (exit 4)' "$root/err"
+ test "$before" = "$(nft list ruleset)"
+ test "$before4" = "$("$real4" -t mangle -S)"
+)
+# Simulate an interrupted old release and a concurrent owner of the new lock.
 mkdir "$active_test.lock"
 mkfifo "$root/hold"
 (

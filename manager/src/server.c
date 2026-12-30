@@ -818,6 +818,22 @@ int manager_main(int argc, char **argv) {
   snprintf(m->platform, sizeof(m->platform), "%s",
            openwrt ? "OpenWrt" : "Keenetic / Netcraze");
   int result = -1;
+  if (!strcmp(mode,"luci") && openwrt && argc==3) {
+    const char *action=argv[2];
+    if (!strcmp(action,"status") || !strcmp(action,"flush")) {
+      bool read_only=!strcmp(action,"status");
+      J *reply=read_only ? m_ipc(m,"GET","/counters",NULL) : m_ipc(m,"POST","/cache",NULL);
+      if (reply) {
+        puts(json_object_to_json_string_ext(reply,JSON_C_TO_STRING_PLAIN));
+        json_object_put(reply);
+        result=0;
+      } else if (read_only && !engine_pid(m->conf)) {
+        puts("null");
+        result=0;
+      }
+    } else result=m_service(m,action);
+    goto done;
+  }
   if (!strcmp(mode, "auto-update")) {
     result = m_schedule_cli(m, argc, argv);
     goto done;

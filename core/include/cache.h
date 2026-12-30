@@ -14,7 +14,8 @@ struct cache_item {
     uint16_t key_size, answer_size; /* Each at most DNS_MAX_PACKET. */
     uint8_t ai_profile;
     bool refresh, normal_stale, optimistic, pending;
-    uint8_t hits;
+    uint8_t hits, credit, lead;
+    bool cold, prefetched;
     uint8_t owner_profile; /* Includes HTTPS, negative and DNSSEC entries in route invalidation. */
     uint64_t refresh_id;
     time_t retry_at;
@@ -28,14 +29,23 @@ struct dns_cache {
      * excluded, as are slot metadata and diagnostic upstream strings. */
     size_t bytes, budget, scan;
     uint64_t serial, fresh, stale, misses, expired, evicted, prefetch, refreshes, updated, failed;
+    uint64_t prefetch_ids[2]; /* At most two background jobs, including queued jobs. */
+    uint64_t prefetch_saved, prefetch_used, prefetch_unused, prefetch_failed;
     uint64_t eligible, with_ecs, with_padding, recurrent;
     uint64_t skip_policy, skip_flags, skip_edns, skip_answer, skip_ttl, skip_cold;
     unsigned active;
+    /* Only the shared cache owns refusal metadata. No answer is retained. */
+    struct refusal_cache *refused;
+    uint64_t refusal_hits;
+};
+struct stale_info {
+    unsigned ttl, age, hits, lead;
+    const char *reason;
 };
 int cache_lookup(struct dns_cache *,const struct dns_question *,const uint8_t *,size_t,
-                 uint8_t *,size_t *,time_t,const char **,const char **);
-void cache_allow_refresh(struct dns_cache *,const uint8_t *,size_t,bool);
-bool cache_refresh_demand(struct dns_cache *,const uint8_t *,size_t,uint64_t);
+                 uint8_t *,size_t *,time_t,const char **,const char **,struct stale_info *);
+void cache_allow_refresh(struct dns_cache *,const uint8_t *,size_t,unsigned,unsigned);
+unsigned cache_refresh_credit(struct dns_cache *,const uint8_t *,size_t,uint64_t);
 uint64_t cache_take_refresh(struct dns_cache *,time_t,uint8_t **,size_t *);
 bool cache_refresh_current(struct dns_cache *,const uint8_t *,size_t,uint64_t);
 void cache_refresh_done(struct dns_cache *,const uint8_t *,size_t,uint64_t,time_t,bool);
@@ -57,6 +67,8 @@ void cache_get_trace(struct dns_cache *cache,const uint8_t *query,size_t length,
                      const char **origin,const char **upstream);
 int cache_get(struct dns_cache *cache, const uint8_t *query, size_t length,
               uint8_t *answer, size_t *answer_length, time_t now);
+int cache_store_refresh(struct dns_cache *cache, const uint8_t *query, size_t length,
+                const uint8_t *answer, size_t answer_length, time_t now, uint32_t max_ttl, uint64_t id);
 int cache_store(struct dns_cache *cache, const uint8_t *query, size_t length,
                 const uint8_t *answer, size_t answer_length, time_t now, uint32_t max_ttl);
 enum { PTR_KEY_CAP=512 };

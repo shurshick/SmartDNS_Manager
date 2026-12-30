@@ -5,8 +5,8 @@
 /* One resolver process. All observations and snapshots hold health_lock.
  * Mixed transport timeouts and full profile pauses share a history.
  * DNS errors still prove transport reachability. */
-enum { HISTORY=8, HOSTS_PER_EVENT=10, TRANSPORTS=4, RECENT=12 };
-static const char *const protocols[TRANSPORTS]={"DoQ","DoT","DoH","DoH3"};
+enum { HISTORY=8, HOSTS_PER_EVENT=10, TRANSPORTS=DNS_TCP+1, RECENT=12 };
+static const char *const protocols[TRANSPORTS]={"DoQ","DoT","DoH","DoH3","UDP","TCP"};
 struct evidence {
     const char *failure;
     uint64_t elapsed;
@@ -26,7 +26,7 @@ struct incident {
     uint64_t received[2],timestamped[2];
     uint64_t max_queue,max_defer,max_prequeue_us,max_socket_us,prequeue_samples,growth_at,growth_us;
     struct evidence transport[TRANSPORTS];
-    const char *tcp[2], *dns;
+    const char *checks[PROBE_TARGETS];
     bool checked;
     const char *reason;
     char hosts[HOSTS_PER_EVENT][96];
@@ -38,7 +38,7 @@ static struct {
     uint64_t growth_at,growth_us;
     unsigned cursor,stored;
     uint64_t skipped,stale;
-    struct { char host[256]; uint64_t at; unsigned protocol; bool private_host;
+    struct { char host[256]; uint64_t at; unsigned protocol; uint32_t question; bool private_host;
              struct evidence sample; } recent[RECENT];
     uint64_t incidents, active_until, reserve_first, dot_first;
     time_t last_incident;
@@ -144,6 +144,9 @@ void network_wait_result(bool skipped,const char *status,uint64_t queued,uint64_
     pthread_mutex_unlock(&health_lock);
 }
 void observe_network(const struct upstream *s,bool private_host) {
+    observe_query(s,private_host,NULL,0);
+}
+void observe_query(const struct upstream *s,bool private_host,const uint8_t *query,size_t size) {
     uint64_t now=dns_now_ms();
     if (!s->health.failed) {
         if (network.recent[0].at) memset(network.recent,0,sizeof(network.recent));
@@ -177,19 +180,30 @@ void observe_network(const struct upstream *s,bool private_host) {
     network.recent[slot].at=now;
     network.recent[slot].private_host=private_host;
     network.recent[slot].protocol=s->protocol;
+    /* Independent probes count separately. Never retain client names here. */
+    struct dns_question q;
+    uint32_t key=0;
+    if (query && !dns_question(query,size,&q)) {
+        key=2166136261u;
+        for (const char *p=q.name;*p;p++) key=(key^(unsigned char)*p)*16777619u;
+        if (!key) key=1;
+    }
+    network.recent[slot].question=key;
+    bool independent=!key;
     network.recent[slot].sample=evidence(s,private_host);
     unsigned count=0,transports=0;
     for (size_t i=0;i<RECENT;i++) {
         if (!network.recent[i].at || now-network.recent[i].at>10000) continue;
+        if (network.recent[i].question!=key) independent=true;
         bool unique=true;
         for (size_t j=0;j<i;j++)
             if (network.recent[j].at && now-network.recent[j].at<=10000 &&
                 !strcasecmp(network.recent[j].host,network.recent[i].host)) unique=false;
         count+=unique;
         unsigned proto=network.recent[i].protocol;
-        transports|=(proto==DNS_DOQ || proto==DNS_DOH3) ? 1U : 2U;
+        transports|=(proto==DNS_DOQ || proto==DNS_DOH3 || proto==DNS_UDP) ? 1U : 2U;
     }
-    if (count>=3 && transports==3) {
+    if (independent && count>=3 && transports==3) {
         if (network.active_until<=now) {
             network.incidents++;
             network.last_incident=time(NULL);
@@ -210,13 +224,17 @@ void observe_network(const struct upstream *s,bool private_host) {
 }
 
 /* Non-blocking controls run from the main loop, independently of upstream workers. */
-static const char *network_tcp_step(int *fd,const struct sockaddr_in *addr,bool expired) {
+static socklen_t probe_size(const union probe_target *addr) {
+    return addr->sa.sa_family==AF_INET6 ? sizeof(addr->v6) : sizeof(addr->v4);
+}
+static const char *network_tcp_step(int *fd,const union probe_target *addr,bool expired) {
     const char *result="local_error";
     if (*fd<0) {
-        *fd=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+        *fd=socket(addr->sa.sa_family,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
         if (*fd<0) return result;
-        if (!connect(*fd,(const struct sockaddr *)addr,sizeof(*addr))) result="ok";
+        if (!connect(*fd,&addr->sa,probe_size(addr))) result="ok";
         else if (errno==EINPROGRESS) return NULL;
+        else if (errno==ENETUNREACH || errno==EADDRNOTAVAIL) result="no_route";
         else result="failed";
     } else {
         struct pollfd p={.fd=*fd,.events=POLLOUT};
@@ -236,17 +254,18 @@ static const char *network_tcp_step(int *fd,const struct sockaddr_in *addr,bool 
 
 /* Only a fixed public test name leaves this socket. Responses are used for
  * incident evidence and never enter the resolver or its cache. */
-static const char *network_dns_step(int *fd,const struct sockaddr_in *target,
+static const char *network_dns_step(int *fd,const union probe_target *target,
                                     uint16_t *id,bool expired) {
     const char *result="local_error";
     if (*fd<0) {
         uint8_t query[512];
         if (RAND_bytes((unsigned char *)id,sizeof(*id))!=1) return result;
         size_t size=dns_make_question(query,"example.com",1,*id);
-        *fd=socket(AF_INET,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+        *fd=socket(target->sa.sa_family,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
         if (*fd<0) return result;
-        if (!connect(*fd,(const struct sockaddr *)target,sizeof(*target)) &&
-            send(*fd,query,size,0)==(ssize_t)size) return NULL;
+        if (connect(*fd,&target->sa,probe_size(target))) {
+            if (errno==ENETUNREACH || errno==EADDRNOTAVAIL) result="no_route";
+        } else if (send(*fd,query,size,0)==(ssize_t)size) return NULL;
     } else {
         uint8_t reply[512];
         ssize_t size=recv(*fd,reply,sizeof(reply),0);
@@ -268,18 +287,19 @@ static const char *network_dns_step(int *fd,const struct sockaddr_in *target,
     return result;
 }
 
-void network_tick(const struct sockaddr_in targets[3]) {
-    static int fd[3]={-1,-1,-1};
-    static uint16_t id;
+void network_tick(const union probe_target targets[PROBE_TARGETS]) {
+    static int fd[PROBE_TARGETS]={-1,-1,-1,-1,-1,-1};
+    static uint16_t id[2];
     static uint64_t incident_begin;
     static uint64_t deadline,next;
     static unsigned index;
     if (!targets) {
-        for (unsigned i=0;i<3;i++) if (fd[i]>=0) { close(fd[i]); fd[i]=-1; }
+        for (unsigned i=0;i<PROBE_TARGETS;i++) if (fd[i]>=0) { close(fd[i]); fd[i]=-1; }
         return;
     }
     uint64_t now=dns_now_ms();
-    bool starting=fd[0]<0 && fd[1]<0 && fd[2]<0;
+    bool starting=true;
+    for (unsigned i=0;i<PROBE_TARGETS;i++) if (fd[i]>=0) starting=false;
     if (starting) {
         if (now<next) return;
         pthread_mutex_lock(&health_lock);
@@ -291,23 +311,22 @@ void network_tick(const struct sockaddr_in targets[3]) {
         }
         index=network.cursor;
         incident_begin=e->begin;
-        e->dns="pending";
         e->checked=true;
-        e->tcp[0]=e->tcp[1]="pending";
+        for (unsigned i=0;i<PROBE_TARGETS;i++)
+            if (targets[i].sa.sa_family) e->checks[i]="pending";
         pthread_mutex_unlock(&health_lock);
         deadline=now+1200;
         next=now+5000;
     }
-    for (unsigned i=0;i<3;i++) {
-        if (!starting && fd[i]<0) continue;
-        const char *state=i==2 ? network_dns_step(&fd[i],&targets[i],&id,now>=deadline) :
+    for (unsigned i=0;i<PROBE_TARGETS;i++) {
+        if (!targets[i].sa.sa_family || (!starting && fd[i]<0)) continue;
+        const char *state=i%3==2 ? network_dns_step(&fd[i],&targets[i],&id[i/3],now>=deadline) :
                             network_tcp_step(&fd[i],&targets[i],now>=deadline);
         if (state) {
             pthread_mutex_lock(&health_lock);
             struct incident *e=&network.history[index];
             if (e->checked && e->begin==incident_begin) {
-                if (i==2) e->dns=state;
-                else e->tcp[i]=state;
+                e->checks[i]=state;
             }
             pthread_mutex_unlock(&health_lock);
         }
@@ -339,8 +358,8 @@ void record_health(struct upstream_health *target,const struct upstream_health *
     target->latency_ms=sample->latency_ms;
     if (sample->wire.measured) {
         target->wire=sample->wire;
-        if ((sample->wire.type==1 || sample->wire.type==28) && (!sample->failed || sample->timed_out))
-            reply_sample(&target->replies[sample->wire.type==28],sample->wire.reply_ms,
+        if ((sample->wire.type==1 || sample->wire.type==28 || sample->wire.type==65) && (!sample->failed || sample->timed_out))
+            reply_sample(&target->replies[sample->wire.type==65 ? 2 : sample->wire.type==28],sample->wire.reply_ms,
                          sample->timed_out,target->observed_ms);
     }
     if (!sample->failed) {
@@ -384,8 +403,7 @@ bool record_probe(struct upstream_health *target,const struct upstream_health *s
 
 void log_probe(const struct upstream *server,const char *pool,size_t index) {
     char text[512];
-    const char *protocol=server->protocol==DNS_DOT ? "DoT" : server->protocol==DNS_DOH ? "DoH" :
-                         server->protocol==DNS_DOQ ? "DoQ" : "DoH3";
+    const char *protocol=protocols[server->protocol];
     /* A Gateway hostname and a DoH path can contain personal identifiers. */
     fprintf(stderr,"SmartDNS probe %s[%zu] %s host=%s port=%s: %s\n",pool,index+1,protocol,
             !strcmp(pool,"gateway") ? "<private>" : server->host,server->port,
@@ -395,24 +413,28 @@ void log_probe(const struct upstream *server,const char *pool,size_t index) {
 /* Caller holds health_lock. A successful primary probe restores normal order.
  * Expire old timeouts even when periodic probes are disabled. */
 bool recent_primary_timeout(const struct upstream_health *h,uint64_t now) {
-    return h->failed && h->timed_out && now-h->observed_ms<=15000;
+    return h->failed && h->timed_out && now-h->observed_ms<=PRIMARY_PAUSE_MS;
 }
 bool recent_reserve_success(const struct upstream_health *h,uint64_t now) {
     return upstream_dnssec_status(h,now)!=DNSSEC_REJECTED &&
-        !h->failed && h->last_success && now-h->observed_ms<=60000;
+        !h->failed && h->last_success && now-h->observed_ms<=RESERVE_FRESH_MS;
 }
-size_t recent_reserve(const struct configuration *root,uint64_t now) {
-    if (root->gateway_mode || !root->upstream_count) return 0;
-    for (size_t i=0;i<root->upstream_count;i++) {
-        const struct upstream_health *h=&root->upstreams[i].health;
+size_t recent_reserve(const struct configuration *root,const struct named_profile *p,uint64_t now) {
+    size_t main_count=p ? p->pool[0].count : root->upstream_count;
+    size_t count=p ? p->pool[1].count : root->fallback_count;
+    if ((!p && root->gateway_mode) || !main_count || !count) return 0;
+    for (size_t i=0;i<main_count;i++) {
+        const struct upstream_health *h=p ? &root->group_servers[p->pool[0].index[i]].status :
+                                             &root->upstreams[i].health;
         if (!recent_primary_timeout(h,now)) return 0;
     }
-    size_t preferred=root->prefer_fast ? root->choices[1].index : 0;
-    if (preferred>=root->fallback_count) preferred=0;
-    for (size_t k=0;k<root->fallback_count;k++) {
+    size_t preferred=p ? p->pool[1].choice.index : root->prefer_fast ? root->choices[1].index : 0;
+    if (preferred>=count) preferred=0;
+    for (size_t k=0;k<count;k++) {
         size_t i=!k ? preferred : k<=preferred ? k-1 : k;
-        const struct upstream_health *h=&root->fallbacks[i].health;
-        if (recent_reserve_success(h,now)) return i+1;
+        const struct group_health *entry=p ? &root->group_servers[p->pool[1].index[i]] : NULL;
+        if (entry && entry->retry_after>now) continue;
+        if (recent_reserve_success(entry ? &entry->status : &root->fallbacks[i].health,now)) return i+1;
     }
     return 0;
 }
@@ -448,7 +470,12 @@ void network_snapshot(struct json_object *result) {
         json_number(row,"duration_ms",(e->end ? e->end : now)-e->begin);
         json_number(row,"skipped",e->skipped);
         json_number(row,"stale",e->stale);
-        if (e->dns) json_string(row,"dns_cloudflare",e->dns);
+        static const char *const keys[PROBE_TARGETS]={
+            "tcp_cloudflare","tcp_google","dns_cloudflare",
+            "tcp_cloudflare_v6","tcp_google_v6","dns_cloudflare_v6"
+        };
+        for (unsigned j=0;j<PROBE_TARGETS;j++)
+            if (e->checks[j]) json_string(row,keys[j],e->checks[j]);
         json_number(row,"stale_misses",e->misses);
         struct json_object *misses=json_object_new_object();
         for (unsigned j=0;j<MISS_REASONS;j++)
@@ -491,8 +518,6 @@ void network_snapshot(struct json_object *result) {
             json_object_object_add(details,protocols[j],entry);
         }
         json_object_object_add(row,"transports",details);
-        for (unsigned j=0;j<2;j++)
-            if (e->tcp[j]) json_string(row,j ? "tcp_google" : "tcp_cloudflare",e->tcp[j]);
         json_object_object_add(row,"active",json_object_new_boolean(!e->end));
         for (unsigned j=0;j<e->count;j++) json_object_array_add(hosts,json_object_new_string(e->hosts[j]));
         json_object_object_add(row,"hosts",hosts);

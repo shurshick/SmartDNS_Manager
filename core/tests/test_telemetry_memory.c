@@ -39,7 +39,7 @@ static int counters_match(void) {
         size_t size = dns_make_question(packet,name,types[i],1);
         struct dns_question q;
         if (dns_question(packet,size,&q)) return 0;
-        dns_put16(packet+2,(i%2 ? 0x8180 : 0x8080)|codes[i]);
+        dns_put16(packet+2,(i%2 || i==4 ? 0x8180 : 0x8080)|codes[i]);
         struct json_object *event = telemetry_event(packet,size,packet,size,paths[i],"","","","","",false,i);
         if (i==7) json_object_object_add(event,"dns_ai",json_object_new_boolean(true));
         bool joined=i==6 || i==7;
@@ -50,18 +50,27 @@ static int counters_match(void) {
         }
         telemetry_record(&logged,event);
         json_object_put(event);
-        telemetry_count_reply(&quiet,&q,paths[i],packet,packet,size,i,i==7,NULL,joined,false,false,joined,joined ? 3 : 1);
+        telemetry_count_reply(&quiet,&q,paths[i],packet,packet,size,i,i==7,NULL,joined,false,false,false,joined,joined ? 3 : 1);
     }
     int ok = quiet.used == 0 && logged.used == 7 && quiet.sequence == logged.sequence &&
-        quiet.rd0_replies[0]==1 && quiet.rd0_replies[1]==1 && quiet.rd0_replies[5]==1 && quiet.rd0_replies[2]==1 &&
+        quiet.rd0_replies[0]==1 && quiet.rd0_replies[1]==1 && quiet.rd0_replies[5]==0 && quiet.rd0_replies[2]==1 &&
         !memcmp(quiet.rd0_replies,logged.rd0_replies,sizeof(quiet.rd0_replies)) && quiet.total == 7 && quiet.errors == 5 && quiet.duration == logged.duration &&
         quiet.ptr_errors==1 && quiet.ai_errors==1 && quiet.cached_ptr_errors==1 &&
         logged.ptr_errors==1 && logged.ai_errors==1 && logged.cached_ptr_errors==1 &&
-        quiet.ready_cache==1 && quiet.shared_replies==2 &&
+        quiet.cache_shared==1 && logged.cache_shared==1 && quiet.ready_cache==1 && quiet.shared_replies==2 &&
         quiet.ready_cache==logged.ready_cache && quiet.shared_replies==logged.shared_replies &&
         quiet.cached == logged.cached && quiet.local == logged.local && quiet.remote == logged.remote &&
         !memcmp(quiet.paths,logged.paths,sizeof(quiet.paths)) && !memcmp(quiet.types,logged.types,sizeof(quiet.types));
     struct json_object *snap=telemetry_snapshot(&quiet,0,0,"","");
+    struct json_object *counts=json_object_new_object();
+    telemetry_counters(&quiet,counts);
+    const char *fields[]={"total","errors","mean_ms"};
+    for (size_t i=0;i<3;i++)
+        ok=ok && json_object_equal(json_object_object_get(snap,fields[i]),json_object_object_get(counts,fields[i]));
+    ok=ok && json_object_object_length(counts)==5 && json_object_object_get(counts,"minute") &&
+        json_object_equal(json_object_object_get(counts,"cache"),
+                          json_object_object_get(json_object_object_get(snap,"paths"),"cache"));
+    json_object_put(counts);
     struct json_object *peak=json_object_array_get_idx(json_object_object_get(snap,"error_peaks"),0);
     ok=ok && peak && json_object_get_int(json_object_object_get(peak,"errors"))==5 &&
        json_object_get_int(json_object_object_get(peak,"ptr"))==1 &&
@@ -247,7 +256,10 @@ static bool dnssec_history(void) {
     struct json_object *h=json_object_array_get_idx(json_object_object_get(s,"dnssec_history"),0);
     struct json_object *examples=json_object_object_get(h,"examples");
     struct json_object *first=json_object_array_get_idx(examples,0);
-    bool ok=t.servfail==5 && t.errors==1 && t.dnssec_refusals==4 && t.dnssec_ede==1 &&
+    struct json_object *errors=json_object_object_get(s,"recent_errors");
+    bool ok=errors && json_object_array_length(errors)==5 &&
+        !strcmp(json_object_get_string(json_object_object_get(json_object_array_get_idx(errors,0),"domain")),"external.test") &&
+        t.servfail==5 && t.errors==1 && t.dnssec_refusals==4 && t.dnssec_ede==1 &&
         t.dnssec_joined==1 && t.dnssec_repeats==1 &&
         json_object_get_int(json_object_object_get(s,"dnssec_primary"))==2 &&
         json_object_get_int(json_object_object_get(s,"servfail_other"))==1 &&
@@ -256,7 +268,7 @@ static bool dnssec_history(void) {
         !strcmp(json_object_get_string(json_object_object_get(first,"reason")),"signature expired");
     json_object_put(s);
     telemetry_clear(&t);
-    return ok && !t.refusals && t.dnssec_refusals==4;
+    return ok && !t.recent_errors && !t.refusals && t.dnssec_refusals==4;
 }
 
 int main(void) {

@@ -20,7 +20,7 @@ let cfg,
   pending = null,
   working = 0;
 async function api(path, options = {}) {
-  const r = await fetch('/api/' + path, {
+  const r = await fetch('./api/' + path, {
     ...options,
     headers: { 'Content-Type': 'application/json', ...options.headers },
   });
@@ -65,7 +65,7 @@ function btn(text, action, cl = '') {
   return `<button class="${cl}" data-action="${action}">${esc(text)}</button>`;
 }
 function link(text, kind, id = '') {
-  return `<a class="button small" href="/api/export?kind=${kind}&id=${encodeURIComponent(id)}">${esc(text)}</a>`;
+  return `<a class="button small" href="./api/export?kind=${kind}&id=${encodeURIComponent(id)}">${esc(text)}</a>`;
 }
 function toggle(name, text, value) {
   return `<label class="toggle"><input type="checkbox" name="${name}" ${value ? 'checked' : ''}>${esc(text)}</label>`;
@@ -95,6 +95,20 @@ function modal(title, html) {
   $('#modal-body').innerHTML = html;
   $('#modal').showModal();
 }
+function opticDefs(){return ` <defs>
+  <linearGradient id="opticGlass" x2=".8" y2="1">
+   <stop stop-color="#1db8ce" stop-opacity=".65"/><stop offset=".26" stop-color="#b9ffff" stop-opacity=".28"/>
+   <stop offset=".47" stop-color="#43dcca" stop-opacity=".04"/><stop offset=".78" stop-color="#4f86df" stop-opacity=".19"/>
+   <stop offset="1" stop-color="#a7eaff" stop-opacity=".5"/>
+  </linearGradient>
+  <linearGradient id="opticEdge" x2="1" y2=".3">
+   <stop stop-color="currentColor"/><stop offset=".18" stop-color="#fff"/><stop offset=".39" stop-color="currentColor"/>
+   <stop offset=".63" stop-color="#74bedb"/><stop offset=".86" stop-color="#fff"/><stop offset="1" stop-color="currentColor"/>
+  </linearGradient>
+  <radialGradient id="opticAura"><stop stop-color="currentColor" stop-opacity=".65"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></radialGradient>
+  <filter id="opticBlur" x="-30%" y="-100%" width="160%" height="300%" filterUnits="userSpaceOnUse"><feGaussianBlur stdDeviation="3"/></filter>
+  <g id="opticSpark"><ellipse rx="23" ry="3" fill="url(#opticAura)"/><ellipse rx="2" ry="11" fill="url(#opticAura)"/><circle r="1.8" fill="white"/></g>
+ </defs>`;}
 const icon = (name) => `<svg class="svg-icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const sectionIcons = {
   home: 'grid',
@@ -364,6 +378,7 @@ async function settings(backups) {
         hint.textContent =
           'Режим добавляет локальный DoT. Если в системном профиле есть другие DoH или DoT, Keenetic может использовать и их.';
       }
+      if (mode.dot_priority !== 'fallback' && registrationLabel(mode)) hint.textContent = registrationLabel(mode)+'. '+hint.textContent;
       section.append(hint);
       addIsolationSetting(section, mode);
     } catch (err) {
@@ -384,6 +399,9 @@ async function settings(backups) {
       hint.textContent = mode.dot_priority === 'fallback' ? 'Сейчас работает штатный DNS. После восстановления SmartDNS вернётся автоматически.'
         : mode.enabled ? 'dnsmasq направляет запросы в SmartDNS. Для Gateway нужен включённый приоритет.'
         : 'dnsmasq может использовать SmartDNS и штатные DNS. Часть запросов может пройти мимо правил SmartDNS.';
+      if (mode.dot_priority !== 'fallback' && registrationLabel(mode)) {
+        hint.textContent = registrationLabel(mode)+'.'+(mode.dns_registration==='present'?' '+hint.textContent:'');
+      }
       section.append(hint);
       if (status.dns_profile === 'gateway') section.querySelector('input[name=dns_priority]').disabled = true;
       addIsolationSetting(section, mode);
@@ -788,6 +806,7 @@ document.addEventListener('submit', async (e) => {
           method: 'PUT',
           body: JSON.stringify({
             mode: v.mode,
+            dnssec: dnssecSetting(f),
             server_selection: v.server_selection,
             gateway_selection: v.gateway_selection,
             gateway_endpoints: v.gateway_endpoints.split(/\s+/).filter(Boolean),

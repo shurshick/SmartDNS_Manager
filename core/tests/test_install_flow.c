@@ -70,8 +70,10 @@ static void test_publish_modes(struct installation *i, const char *dir) {
 /* A failed cleanup must not start a service or reach verification. */
 int m_service(struct manager *m,const char *op) { (void)m;(void)op;abort(); }
 int m_verify(struct manager *m,const char *op) { (void)m;(void)op;abort(); }
-static bool block_cleanup;
+static bool block_cleanup, preparing;
 static unsigned cleanup_calls;
+static unsigned plain_reads,plain_adds;
+static bool fail_plain_read,ignore_plain_add;
 static bool alive=true,registered=false,https_on=true,tls_on=true;
 static bool require_stopped=false,empty_answer=false;
 static bool example_unavailable=false;
@@ -96,7 +98,8 @@ int fake_exec(const char *path,char *const args[],struct buffer *out,unsigned se
   if(!strcmp(path,"test-dns")) {
     if(!strcmp(args[1],"isolation-off") || !strcmp(args[1],"isolation")) {
       if(!strcmp(args[1],"isolation-off")) assert(!args[2]);
-      else assert(args[2] && !strcmp(args[2],"off") && !args[3]);
+      else assert(args[2] && !strcmp(args[2],preparing ? "prepare" : "off") && !args[3]);
+      if (block_cleanup) m_printf(out,"ip6tables -t mangle -S (exit 4)\n");
       cleanup_calls++;
       return block_cleanup ? -1 : 0;
     }
@@ -155,6 +158,8 @@ int fake_exec(const char *path,char *const args[],struct buffer *out,unsigned se
     return 0;
   }
   if(!strcmp(cmd,"show ip name-server")) {
+    plain_reads++;
+    if (fail_plain_read) return -1;
     const char *config=registered?"server:\n address: 192.0.2.1\n port: 5354\n service: Dns::Manager\n":"server:\n address: 8.8.8.8\n global: 0\n service: Dns::Manager\n";
     return m_buffer(out,config,strlen(config));
   }
@@ -163,7 +168,10 @@ int fake_exec(const char *path,char *const args[],struct buffer *out,unsigned se
   if(!strcmp(cmd,"dns-proxy https upstream https://1.1.1.1/dns-query dnsm"))https_on=true;
   if(!strcmp(cmd,"dns-proxy tls upstream 8.8.8.8 853 sni dns.google spki ABC"))tls_on=true;
   if(!strcmp(cmd,"no ip name-server 192.0.2.1:5354"))registered=false;
-  if(!strcmp(cmd,"ip name-server 192.0.2.1:5354"))registered=true;
+  if(!strcmp(cmd,"ip name-server 192.0.2.1:5354")) {
+    plain_adds++;
+    if (!ignore_plain_add) registered=true;
+  }
   return 0;
 }
 static bool isolated_ndm;
@@ -281,10 +289,13 @@ int main(void) {
     block_cleanup=true;
     assert(finish_uninstall(&fixture)!=0);
     assert(stops==0);
+    preparing=true;
     assert(activate_services(&fixture,NULL,false,false,false)!=0);
     assert(strstr(fixture.m.error,"очистку правил изоляции"));
     block_cleanup=false;
-    assert(!clear_isolation(&fixture));
+    assert(strstr(fixture.m.error,"ip6tables -t mangle -S"));
+    preparing=false;
+    assert(!clear_isolation(&fixture,false));
   }
   assert(cleanup_calls==6);
   const char *files[] = {"/opt/sbin/smartdns-manager", "/opt/etc/init.d/smartdns-dns"};
@@ -309,6 +320,42 @@ int main(void) {
   char dir[]="/tmp/sdm-defaults-XXXXXX";
   assert(mkdtemp(dir));
   test_publish_modes(&i, dir);
+  char menu[256],view[256],acl[256],proxy[256];
+  snprintf(proxy,sizeof(proxy),"%s/sdm.uc",dir);
+  snprintf(acl,sizeof(acl),"%s/acl.json",dir);
+  snprintf(menu,sizeof(menu),"%s/menu.json",dir);
+  snprintf(view,sizeof(view),"%s/view.js",dir);
+  assert(!luci_files(menu,view,acl,proxy,false) && !luci_files(menu,view,acl,proxy,false));
+  J *tree=m_json_file(menu);
+  assert(tree && !strcmp(m_str(m_get(m_get(tree,"admin/services/smartdns-manager"),"action"),"path"),"smartdns-manager"));
+  assert(m_get(tree,"admin/services/sdm-panel/*") && !stat(proxy,&(struct stat){0}));
+  json_object_put(tree);
+  tree=m_json_file(acl);
+  J *rules=m_get(tree,"luci-app-smartdns-manager");
+  J *read_commands=m_get(m_get(rules,"read"),"file");
+  J *write_commands=m_get(m_get(rules,"write"),"file");
+  assert(read_commands && json_object_object_length(read_commands)==1 &&
+         m_get(read_commands,"/usr/sbin/smartdns-manager luci status"));
+  assert(write_commands && json_object_object_length(write_commands)==4 &&
+         m_get(write_commands,"/usr/sbin/smartdns-manager luci flush"));
+  json_object_put(tree);
+  struct stat st;
+  assert(!stat(view,&st) && (st.st_mode&0777)==0644);
+  assert(!luci_files(menu,view,acl,proxy,true) && !luci_files(menu,view,acl,proxy,true));
+  assert(lstat(proxy,&st) && errno==ENOENT);
+  assert(lstat(acl,&st) && errno==ENOENT);
+  assert(!m_write(proxy,"custom",6) && luci_files(menu,view,acl,proxy,false)<0);
+  assert(!stat(proxy,&st) && st.st_size==6 && !unlink(proxy));
+  assert(lstat(menu,&st) && errno==ENOENT);
+  assert(lstat(acl,&st) && errno==ENOENT);
+  assert(!m_write(menu,"custom",6) && luci_files(menu,view,acl,proxy,false)<0);
+  assert(lstat(view,&st) && errno==ENOENT);
+  assert(luci_files(menu,view,acl,proxy,true)<0 && !stat(menu,&st) && st.st_size==6);
+  assert(!unlink(menu) && !symlink("missing",view));
+  assert(luci_files(menu,view,acl,proxy,false)<0 && !lstat(view,&st) && S_ISLNK(st.st_mode));
+  assert(!unlink(view));
+  assert(lstat(proxy,&st) && errno==ENOENT);
+  assert(lstat(acl,&st) && errno==ENOENT);
   snprintf(i.m.conf,sizeof(i.m.conf),"%s/dns.conf",dir);
   unsetenv("SDM_INITIAL_UPSTREAM");
   assert(!initial_config(&i));
@@ -470,6 +517,46 @@ int main(void) {
   i.owner=m_json_file(i.owner_path);
   assert(m_get(i.owner,"priority") && !m_bool(i.owner,"priority"));
   assert(!auto_priority_eligible(&i) && !set_priority_choice(&i,false));
+  char lock[]="/tmp/sdm-plain-XXXXXX";
+  fd=mkstemp(lock);
+  assert(fd>=0);
+  registration_only=true;
+  registered=false;
+  plain_adds=plain_reads=0;
+  strcpy(i.m.address,"192.0.2.1:5354");
+  const char *skip[]={"priority","home_profile","auto_priority_pending","priority_home_detach_pending"};
+  for (size_t j=0;j<4;j++) {
+    m_flag(i.owner,skip[j],true);
+    assert(!check_plain(&i,lock));
+    m_flag(i.owner,skip[j],false);
+  }
+  stopping=true;
+  assert(!check_plain(&i,lock));
+  stopping=false;
+  assert(!plain_reads);
+  fail_plain_read=true;
+  assert(check_plain(&i,lock)<0 && !plain_adds);
+  fail_plain_read=false;
+  transports=0;
+  assert(check_plain(&i,lock)<0 && !plain_adds);
+  transports=3;
+  assert(!flock(fd,LOCK_EX) && !check_plain(&i,lock) && !plain_adds);
+  close(fd);
+  ignore_plain_add=true;
+  assert(check_plain(&i,lock)<0 && plain_adds==1 && !registered);
+  ignore_plain_add=false;
+  assert(!check_plain(&i,lock) && registered && plain_adds==2);
+  before=queries;
+  assert(!check_plain(&i,lock) && plain_adds==2 && before==queries);
+  registered=false;
+  assert(!check_plain(&i,lock) && registered && plain_adds==3);
+  registered=false;
+  m_flag(i.owner,"priority",true);
+  assert(!m_json_save(i.owner_path,i.owner));
+  m_flag(i.owner,"priority",false);
+  assert(!check_plain(&i,lock) && !registered && plain_adds==3);
+  m_flag(i.owner,"priority",false);
+  unlink(lock);
   m_flag(i.owner,"home_profile",true);
   assert(set_priority_choice(&i,true)<0);
   unlink(i.owner_path);

@@ -1,0 +1,60 @@
+Upstream json-c/json-c commit 2094974201fc75b07673110cc40a3e144cbd3b0d
+--- a/json_object.c
++++ b/json_object.c
+@@ -753,11 +753,21 @@ int json_object_object_add_ex(struct json_object *jso, const char *const key,
+ 
+ 	if (!existing_entry)
+ 	{
+-		const void *const k =
+-		    (opts & JSON_C_OBJECT_ADD_CONSTANT_KEY) ? (const void *)key : strdup(key);
+-		if (k == NULL)
++		char *key_copy = NULL;
++		const void *k = key;
++		if (!(opts & JSON_C_OBJECT_ADD_CONSTANT_KEY))
++		{
++			key_copy = strdup(key);
++			if (key_copy == NULL)
++				return -1;
++			k = key_copy;
++		}
++		if (lh_table_insert_w_hash(JC_OBJECT(jso)->c_object, k, val, hash, opts) < 0)
++		{
++			free(key_copy);
+ 			return -1;
+-		return lh_table_insert_w_hash(JC_OBJECT(jso)->c_object, k, val, hash, opts);
++		}
++		return 0;
+ 	}
+ 	existing_value = (json_object *)lh_entry_v(existing_entry);
+ 	if (existing_value)
+Upstream json-c/json-c commit e0a173518f20640511def9842cea33183ddfe992
+--- a/json_tokener.c
++++ b/json_tokener.c
+@@ -1225,6 +1225,7 @@ struct json_object *json_tokener_parse_ex(struct json_tokener *tok, const char *
+ 				tok->err = json_tokener_error_memory;
+ 				goto out;
+ 			}
++			obj = NULL; /* ownership transferred to the array */
+ 			saved_state = json_tokener_state_array_sep;
+ 			state = json_tokener_state_eatws;
+ 			goto redo_char;
+@@ -1350,6 +1351,7 @@ struct json_object *json_tokener_parse_ex(struct json_tokener *tok, const char *
+ 				tok->err = json_tokener_error_memory;
+ 				goto out;
+ 			}
++			obj = NULL; /* ownership transferred to the object */
+ 			free(obj_field_name);
+ 			obj_field_name = NULL;
+ 			saved_state = json_tokener_state_object_sep;
+@@ -1417,6 +1419,11 @@ struct json_object *json_tokener_parse_ex(struct json_tokener *tok, const char *
+ 		return ret;
+ 	}
+ 
++	/* If a completed value could not be transferred into its parent container
++	 * (e.g. json_object_object_add() failed above), obj still holds its last
++	 * reference and must be released here to avoid leaking it. */
++	json_object_put(obj);
++
+ 	MC_DEBUG("json_tokener_parse_ex: error %s at offset %d\n", json_tokener_errors[tok->err],
+ 	         tok->char_offset);
+ 	return NULL;

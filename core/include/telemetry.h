@@ -46,15 +46,16 @@ struct telemetry {
         } failures[6];
     } peaks[16], current_peak;
     unsigned peak_next;
-    uint64_t shared_replies,ready_cache;
+    uint64_t shared_replies,ready_cache,cache_shared,cache_delayed,cache_expired_replies;
+    struct recent_errors *recent_errors;
     uint64_t sequence, total, errors, local, cached, remote;
     uint64_t watchdog_queries,watchdog_errors;
     uint64_t rd0_replies[7], attempt_timeouts, rd0_attempt_timeouts;
     uint64_t ptr_errors, ai_errors, cached_ptr_errors, dnssec_refusals;
     uint64_t ai_attempted, ai_coalesced, ai_paused, ai_queued;
     uint64_t type_a, type_aaaa, type_other;
-    uint64_t paths[12],types[18];
-    uint64_t servfail, dnssec_joined, dnssec_repeats, dnssec_unclassified, dnssec_ede;
+    uint64_t paths[13],types[18];
+    uint64_t client_replies, servfail, dnssec_joined, dnssec_repeats, dnssec_unclassified, dnssec_ede;
     struct validation_server {
         char server[256];
         uint64_t secure, insecure, bogus, expired, missing, transport, deadline, recovered;
@@ -101,8 +102,9 @@ struct json_object *telemetry_event(const uint8_t *query, size_t query_size,
 void telemetry_watchdog(struct telemetry *,struct json_object *,const uint8_t *);
 void telemetry_record(struct telemetry *t, struct json_object *event);
 void telemetry_count_reply(struct telemetry *t, const struct dns_question *q,
-                           const char *path, const uint8_t *query, const uint8_t *answer, size_t size, double milliseconds, bool ai, const char *note, bool shared, bool delayed, bool local_refusal,
+                           const char *path, const uint8_t *query, const uint8_t *answer, size_t size, double milliseconds, bool ai, const char *note, bool shared, bool delayed, bool expired, bool local_refusal,
                            bool coalesced, unsigned group);
+void telemetry_counters(const struct telemetry *,struct json_object *);
 struct json_object *telemetry_snapshot(struct telemetry *t, int limit, int offset,
                                       const char *search, const char *path);
 void json_string(struct json_object *object, const char *key, const char *value);

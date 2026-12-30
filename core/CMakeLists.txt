@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-set(SMARTDNS_VERSION "0.12.1")
+set(SMARTDNS_VERSION "0.13.0")
 string(REGEX MATCH "^([0-9]+[.][0-9]+[.][0-9]+)(-test[.][1-9][0-9]*)?$" valid_version "${SMARTDNS_VERSION}")
 if(NOT valid_version)
     message(FATAL_ERROR "Invalid SmartDNS version: ${SMARTDNS_VERSION}")
@@ -31,9 +31,9 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/update_key.c
             ${CMAKE_CURRENT_SOURCE_DIR}/../packaging/update-public.pem
             ${CMAKE_CURRENT_BINARY_DIR}/update_key.c smartdns_update_public_key
     DEPENDS ../packaging/update-public.pem ../scripts/embed-certs.py)
-pkg_check_modules(QUIC REQUIRED IMPORTED_TARGET libngtcp2 libngtcp2_crypto_ossl)
-pkg_check_modules(HTTP2 REQUIRED IMPORTED_TARGET libnghttp2>=1.71)
-pkg_check_modules(HTTP3 REQUIRED IMPORTED_TARGET libnghttp3>=1.19)
+pkg_check_modules(QUIC REQUIRED IMPORTED_TARGET libngtcp2>=1.27.1 libngtcp2_crypto_ossl>=1.27.1)
+pkg_check_modules(HTTP2 REQUIRED IMPORTED_TARGET libnghttp2>=1.72)
+pkg_check_modules(HTTP3 REQUIRED IMPORTED_TARGET libnghttp3>=1.20)
 pkg_check_modules(JSON REQUIRED IMPORTED_TARGET json-c>=0.19)
 add_library(smartdns_telemetry src/telemetry.c)
 target_link_libraries(smartdns_telemetry PUBLIC smartdns_wire PkgConfig::JSON)
@@ -87,7 +87,18 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/embed-assets.py
             ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c ${SMARTDNS_VERSION}
     DEPENDS ${MANAGER_ASSET_INPUTS} ../manager/default.json ../scripts/embed-assets.py)
-target_sources(smartdns-core PRIVATE ../manager/src/util.c ../manager/src/rules.c
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/luci_view.c
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/embed-certs.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/../manager/luci/smartdns-manager.js
+            ${CMAKE_CURRENT_BINARY_DIR}/luci_view.c sdm_luci
+    DEPENDS ../manager/luci/smartdns-manager.js ../scripts/embed-certs.py)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/luci_proxy.c
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/embed-certs.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/../manager/luci/sdm.uc
+            ${CMAKE_CURRENT_BINARY_DIR}/luci_proxy.c sdm_proxy
+    DEPENDS ../manager/luci/sdm.uc ../scripts/embed-certs.py)
+add_library(luci_view OBJECT ${CMAKE_CURRENT_BINARY_DIR}/luci_view.c ${CMAKE_CURRENT_BINARY_DIR}/luci_proxy.c)
+target_sources(smartdns-core PRIVATE $<TARGET_OBJECTS:luci_view> ../manager/src/util.c ../manager/src/rules.c
     ../manager/src/net.c ../manager/src/operations.c ../manager/src/api.c
     ../manager/src/routes.c ../manager/src/server.c ../manager/src/priority.c ../manager/src/install_keenetic.c
     ../manager/src/install_openwrt.c
@@ -117,7 +128,7 @@ target_include_directories(test_dns_restore PRIVATE ../manager/include)
 target_compile_options(test_dns_restore PRIVATE -UNDEBUG)
 target_link_libraries(test_dns_restore PRIVATE smartdns_transport smartdns_telemetry)
 add_test(NAME dns_restore COMMAND test_dns_restore)
-add_executable(test_install_flow tests/test_install_flow.c tests/install_io.c ../manager/src/dns_restore.c)
+add_executable(test_install_flow $<TARGET_OBJECTS:luci_view> tests/test_install_flow.c tests/install_io.c ../manager/src/dns_restore.c)
 target_include_directories(test_install_flow PRIVATE ../manager/include)
 target_compile_options(test_install_flow PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
 target_link_options(test_install_flow PRIVATE -Wl,--gc-sections)

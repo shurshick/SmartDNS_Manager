@@ -30,7 +30,7 @@ files = {p.name: p.read_bytes() for p in web.iterdir() if p.is_file()}
 
 # Keep the development page directly usable. On the router, serve the tab
 # scripts in document order in one response, with explicit ASI boundaries.
-tab_script = re.compile(rb'<script src="/([a-z0-9-]+\.js)" defer data-tab></script>')
+tab_script = re.compile(rb'<script src="\./([a-z0-9-]+\.js)" defer data-tab></script>')
 tabs = [name.decode("ascii") for name in tab_script.findall(files["index.html"])]
 if not tabs or len(tabs) != len(set(tabs)):
     raise ValueError("Missing or duplicate panel tab scripts")

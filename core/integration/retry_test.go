@@ -481,8 +481,10 @@ func TestDoQTimeoutAndNetwork(t *testing.T) {
 				if err != nil || (!down && (len(r.Answer) != 1 || (i == 1 && elapsed > 900*time.Millisecond))) || (down && r.Rcode != dns.RcodeServerFailure) {
 					t.Fatalf("%v %v", r, err)
 				}
-				if down {
-					break
+				if down && i == 0 {
+					if snap := readNetwork(t, control); snap["network_incidents"] != float64(0) {
+						t.Fatal("one name triggered a mixed outage", snap["network_history"])
+					}
 				}
 			}
 			if !down {
@@ -806,6 +808,7 @@ func TestNormalPersistentOutage(t *testing.T) {
 }
 
 func TestNonrecursiveRefusal(t *testing.T) {
+	var rejected, unknown atomic.Int32
 	var fallback atomic.Int32
 	var truncated atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -814,6 +817,12 @@ func TestNonrecursiveRefusal(t *testing.T) {
 		if q.Unpack(b) != nil || len(q.Question) != 1 {
 			t.Error("bad request")
 			return
+		}
+		switch q.Question[0].Name {
+		case "errormissingdname.", "reserved.test.":
+			rejected.Add(1)
+		case "unknown-in.test.":
+			unknown.Add(1)
 		}
 		a := new(dns.Msg).SetReply(q)
 		if q.Truncated {
@@ -883,12 +892,42 @@ func TestNonrecursiveRefusal(t *testing.T) {
 		t.Fatalf("reserve reply: %v %v", a, err)
 	}
 	after := readNetwork(t, ctl)
-	if before["rd0_replies"].(map[string]any)["REFUSED"] != float64(1) ||
+	if before["client_replies"] != float64(5) || before["errors"] != float64(0) ||
+		before["rd0_replies"].(map[string]any)["REFUSED"] != float64(1) ||
 		after["rd0_replies"].(map[string]any)["NOERROR"] != float64(1) ||
 		after["attempt_timeouts"].(float64)-before["attempt_timeouts"].(float64) != 1 ||
 		after["rd0_attempt_timeouts"].(float64)-before["rd0_attempt_timeouts"].(float64) != 1 {
 		t.Fatalf("RD=0: %v, attempt timeouts: %v/%v", after["rd0_replies"], after["rd0_attempt_timeouts"], after["attempt_timeouts"])
 	}
+	t.Run("question_policy", func(t *testing.T) {
+		for _, net := range []string{"udp", "tcp"} {
+			for _, rd := range []bool{false, true} {
+				for _, typ := range []uint16{0, 41, 65535, 43338} {
+					q := new(dns.Msg).SetQuestion("reserved.test.", typ)
+					q.RecursionDesired = rd
+					want := dns.RcodeFormatError
+					if typ == 43338 {
+						q.Question[0].Name, q.Question[0].Qclass = "errormissingdname.", 57281
+						want = dns.RcodeRefused
+					}
+					a, _, err := (&dns.Client{Net: net}).Exchange(q, addr)
+					if err != nil || a.Rcode != want || a.RecursionDesired != rd || a.Id != q.Id {
+						t.Fatalf("%s RD=%v type=%d: %v %v", net, rd, typ, a, err)
+					}
+				}
+			}
+		}
+		snap := readNetwork(t, ctl)
+		if rejected.Load() != 0 || snap["paths"].(map[string]any)["client_query"] != float64(16) ||
+			snap["client_replies"].(float64)-after["client_replies"].(float64) != 16 || snap["errors"] != after["errors"] {
+			t.Fatalf("local rejection: upstream=%d paths=%v", rejected.Load(), snap["paths"])
+		}
+		q := new(dns.Msg).SetQuestion("unknown-in.test.", 43338)
+		q.RecursionDesired = false
+		if _, _, err := (&dns.Client{}).Exchange(q, addr); err != nil || unknown.Load() != 1 {
+			t.Fatalf("valid IN query: %v, upstream=%d", err, unknown.Load())
+		}
+	})
 	res, err := ctl.Get("http://localhost/journal")
 	if err != nil {
 		t.Fatal(err)

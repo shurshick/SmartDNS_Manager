@@ -78,7 +78,7 @@ static void *verify_loop(void *arg) {
         if (dns_now_ms()>=next) {
             next=dns_now_ms()+300000;
             struct upstream server;
-            if (root->upstream_count && !root->gateway_mode &&
+            if (root->dnssec_mode==PROFILE_VALIDATE && root->upstream_count && !root->gateway_mode &&
                 !upstream_init(&server,root->upstreams[0].url)) {
                 if (!profile_local_server(&server)) {
                     for (size_t i=0;i<(startup ? sizeof(names)/sizeof(*names) : 1u) && !stopping;i++)
@@ -109,7 +109,7 @@ static void *verify_loop(void *arg) {
         }
         pthread_mutex_unlock(&health_lock);
         struct upstream server;
-        if (job.until>dns_now_ms() && !stopping && !upstream_init(&server,job.url)) {
+        if (job.until>dns_now_ms() && !stopping && !group_upstream_init(&server,job.url)) {
             prime(root,&server,job.profile,job.revision,job.tld,job.until);
             upstream_free(&server);
         }

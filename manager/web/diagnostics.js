@@ -2,7 +2,7 @@
 function lateHistory(rows){
  const labels=['до 50','51–100','101–200','201–500','501–1000','свыше 1000'];
  return (rows||[]).map(r=>{
-  const type=({1:'A',28:'AAAA',12:'PTR'})[r.type]||'TYPE'+num(r.type);
+  const type=({1:'A',28:'AAAA',12:'PTR',43:'DS',48:'DNSKEY',65:'HTTPS'})[r.type]||'TYPE'+num(r.type);
   const bins=labels.map((label,i)=>label+' мс · '+num(r.bins[i])).join(' / ');
   return `<details><summary>${esc(r.server)} · ${type} · поздних ${num(r.late)} из ${num(r.observed)}</summary>
     <p>${bins}</p><p>Без метки сокета · ${num(r.estimated)}${r.reserve_ms?' · запас до '+ms(r.reserve_ms):''}</p></details>`;
@@ -21,13 +21,16 @@ function queueStats(p) {
 }
 
 function networkEvidence(e){
- const tcp={ok:'доступен',failed:'нет соединения',timeout:'тайм-аут',local_error:'локальная ошибка',pending:'проверка'};
+ const tcp={no_route:'нет маршрута или адреса',ok:'доступен',failed:'нет соединения',timeout:'тайм-аут',local_error:'локальная ошибка',pending:'проверка'};
  const reason={timeout:'тайм-аут',certificate:'ошибка сертификата',tls:'ошибка TLS',exchange:'ошибка обмена'};
  const phase={closed:'соединение закрыто',connected:'соединение установлено',reused:'повторное соединение'};
  const details=Object.entries(e.transports||{}).map(([name,v])=>
   esc(name)+' '+esc(v.host||'')+' · '+(reason[v.failure]||'ошибка')+' · '+(phase[v.phase]||'')+' · '+ms(v.ms)+(v.stage?' · '+esc(v.stage):'')+(v.openssl?' · OpenSSL '+esc(Number(v.openssl).toString(16)):'')+(v.errno?' · errno '+num(v.errno):''));
- if(e.tcp_cloudflare || e.tcp_google) details.push('TCP 443 · 1.1.1.1 — '+(tcp[e.tcp_cloudflare]||'нет данных')+' · 8.8.8.8 — '+(tcp[e.tcp_google]||'нет данных'));
- if(e.dns_cloudflare) details.push('DNS UDP 53 · 1.1.1.1 · example.com — '+(tcp[e.dns_cloudflare]||({invalid:'неверный ответ',dns_error:'ошибка DNS'})[e.dns_cloudflare]||'нет данных'));
+ for(const [family,suffix,cf,google] of [['IPv4','','1.1.1.1','8.8.8.8'],['IPv6','_v6','2606:4700:4700::1111','2001:4860:4860::8888']]){
+  const a=e['tcp_cloudflare'+suffix],b=e['tcp_google'+suffix],dns=e['dns_cloudflare'+suffix];
+  if(a||b) details.push(family+' · TCP 443 · '+cf+' — '+(tcp[a]||'нет данных')+' · '+google+' — '+(tcp[b]||'нет данных'));
+  if(dns) details.push(family+' · DNS UDP 53 · '+cf+' · example.com — '+(tcp[dns]||({invalid:'неверный ответ',dns_error:'ошибка DNS'})[dns]||'нет данных'));
+ }
  const misses={missing:'нет записи',expired:'истёк срок',type:'тип запроса',disabled:'кэш выключен',ineligible:'запись не подходит',unusable:'запись недоступна',not_timeout:'другая ошибка'};
  for(const [key,n] of Object.entries(e.stale_reasons||{})) details.push('Аварийный кэш · '+(misses[key]||esc(key))+' · '+num(n));
  if(e.active_probes!=null) details.push('Фоновых проверок при последнем тайм-ауте — '+num(e.active_probes)+(e.active_probes?' · старейшая занимала поток '+ms(e.oldest_probe_ms):''));
@@ -38,6 +41,17 @@ function networkEvidence(e){
  if(e.growth_us!=null) details.push('Последнее расширение пула — '+num(e.growth_us)+' мкс ('+num(Math.abs(e.growth_offset_ms))+' мс '+(e.growth_offset_ms<0?'до начала сбоя':'после начала сбоя')+')');
  return details.length?'<br>'+details.join('<br>'):'';
 }
+function failureLabel(e){
+ const ede=Number(e.upstream_ede);
+ if(ede>=15&&ede<=18)return 'Ограничение у DNS-сервера · EDE '+ede;
+ if(ede===22)return 'Авторитетные серверы недоступны · EDE 22';
+ if(ede===23)return 'Сетевая ошибка у DNS-сервера · EDE 23';
+ const why=e.reason||'';
+ if(e.client_reply&&clientReason(why))return clientReason(why);
+ if(why==='DNSSEC (cache)')return 'Повтор подтверждённого отказа DNSSEC';
+ if(/no DNSSEC records|no signatures|missing|no DNSKEY/i.test(why))return 'Нет доказательств DNSSEC · '+why;
+ return why||(e.ede?'EDE '+e.ede:'Причина не записана');
+}
 function dnssecStatistics(data){
  if(data.servfail==null)return '';
  const counts=(data.buckets||[]).filter(b=>b.dnssec_refusals).reverse();
@@ -47,7 +61,7 @@ function dnssecStatistics(data){
  const periods=counts.slice(0,16).map(b=>{
   const h=history.get(b.minute);
   const items=(h?.examples||[]).map(e=>`<li><strong>${esc(e.domain||'.')}</strong> · ${esc(e.type)} · ${esc(date(e.at))} · ×${num(e.count)}
-   <br><span class="mono">${esc(e.server||'—')}</span> · ${esc(e.reason|| (e.ede?'EDE '+e.ede:'Причина не записана'))}
+   <br><span class="mono">${esc(e.server||'—')}</span> · ${esc(failureLabel(e))}
    ${e.retry?`<br>Перепроверка · ${esc(e.retry)} · ${esc(e.result||'без ответа')}`:''}</li>`).join('');
   return `<details><summary>${esc(date(new Date(b.minute*60000).toISOString()))} · DNSSEC ${num(b.dnssec_refusals)} · таймауты ${num(b.attempt_timeouts||0)}</summary>
    <p>Запросов ${num(b.total)} · SERVFAIL ${num(b.servfail)}${h?` · первичных ${num(h.primary)} · повторов ${num(h.repeats)} · объединённых ${num(h.coalesced)}`:''}</p>
@@ -96,6 +110,14 @@ function diagnosticList(items){
 function diagnosticMetrics(items){
  return `<dl class="diag-values">${items.map(([name,value])=>`<div><dt>${name}</dt><dd>${value}</dd></div>`).join('')}</dl>`;
 }
+function prefetchReport(data){
+ if(data.cache_prefetch_saved==null)return '';
+ const used=data.cache_prefetch_used,unused=data.cache_prefetch_unused,closed=used+unused;
+ const rate=closed?(100*used/closed).toLocaleString('ru-RU',{maximumFractionDigits:1})+'%':'—';
+ return `<h3>Упреждающее обновление</h3>
+    ${diagnosticMetrics([['Доля использованных',rate],['Использовано',num(used)],['Без обращений',num(unused)],['Ждут запроса',num(data.cache_prefetch_pending)],['Сохранено',num(data.cache_prefetch_saved)],['Не сохранено',num(data.cache_prefetch_failed)]])}
+    <p class="muted">Первое попадание до истечения нового TTL засчитывается один раз. В «Без обращений» попадают записи, которые истекли или были удалены до первого попадания. Записи в ожидании и неудачные попытки в процент не входят.</p>`;
+}
 function diagnosticStatistics(data,view='all'){
  const show=key=>view==='all'||view===key;
  const errors=data.error_counts;
@@ -128,12 +150,13 @@ function diagnosticStatistics(data,view='all'){
     ${diagnosticMetrics([['Свежие ответы',num(data.cache_fresh)],['Устаревшие ответы',num(data.cache_stale)],['Общие ответы',num(data.shared_replies)],['Промахи',num(data.cache_misses)],['Из них с истёкшим TTL',num(data.cache_expired)],['Вытеснено записей',num(data.cache_evicted)]])}
     <h3>Фоновое обновление</h3>
     ${diagnosticMetrics([['Запущено',num(data.cache_refreshes)],['Из них до истечения TTL',num(data.cache_prefetch)],['Обновлено',num(data.cache_updated)],['В работе',num(data.cache_active)],['Без обновления',num(data.cache_failed)],['Записей в кэше',num(data.cache_entries)]])}
+    ${prefetchReport(data)}
     ${data.cache_eligible!=null?`<details><summary>Какие записи обновляются в фоне</summary>
       ${diagnosticMetrics([['Подходят для обновления',num(data.cache_eligible)],['С подсетью ECS',num(data.cache_with_ecs)],['С EDNS Padding',num(data.cache_with_padding)],['Повтор после TTL',num(data.cache_recurrent)]])}
-      <p class="muted">Одна запись может содержать и ECS, и Padding. Повторный запрос после истечения TTL даёт записи ещё один цикл обновления.</p>
+      <p class="muted">Одна запись может содержать и ECS, и Padding. После запроса с истёкшим TTL служба планирует одно обновление заранее. Для следующего достаточно одного нового обращения клиента.</p>
       <h3>Причины пропуска</h3>
       ${diagnosticMetrics([['Маршрут или DNSSEC',num(data.cache_skip_policy)],['Флаги запроса',num(data.cache_skip_flags)],['Параметры EDNS',num(data.cache_skip_edns)],['Тип запроса или ответ',num(data.cache_skip_answer)],['TTL меньше 5 с',num(data.cache_skip_ttl)],['Мало повторов до TTL',num(data.cache_skip_cold)]])}
-      <p class="muted">Первые пять причин учитываются при записи в кэш. Последняя показывает, сколько записей истекло без двух попаданий. При следующем запросе они ещё могут обновиться.</p>
+      <p class="muted">Первые пять причин учитываются при записи в кэш. Последняя показывает, сколько записей истекло без достаточного числа повторов. При следующем запросе они ещё могут обновиться.</p>
     </details>`:''}
     <p class="muted">Счётчики с запуска службы. Промах при первой проверке может закончиться общим ответом, если другой запрос уже выполняется.</p>
   </section>`:''}
@@ -150,7 +173,8 @@ function diagnosticStatistics(data,view='all'){
   </section>
   `:''}
   ${show('dnssec')?`<section class="panel diagnostic-network"><h2>Локальная проверка DNSSEC</h2>
-   ${diagnosticMetrics([['Отказы DNSSEC',num(data.dnssec_refusals)],['Подписей проверено',v?num(v.secure):'—'],['Зоны без подписи',v?num(v.insecure):'—'],['Переходы на резерв',v?num(v.fallback):'—']])}
+   ${v?.truncated_proofs?`<p class="note">С запуска службы сервер возвращал неполные данные DNSSEC. Не удалось получить ключи или записи DS · ${num(v.truncated_proofs)}. Если ошибка повторяется, добавьте резервный сервер в <a href="#profiles">профиль</a> или выберите «На DNS-сервере», если доверяете его проверке DNSSEC.</p>`:''}
+   ${diagnosticMetrics([['Отказы DNSSEC',num(data.dnssec_refusals)],['Повторно из кэша отказов',num(data.refusal_hits)],['Подписей проверено',v?num(v.secure):'—'],['Зоны без подписи',v?num(v.insecure):'—'],['Переходы на резерв',v?num(v.fallback):'—']])}
    ${data.servfail==null?'<p class="muted">Отказы DNSSEC учитываются отдельно от ошибок DNS.</p>':''}
    ${dnssecStatistics(data)}
    ${v?`<details><summary>Ошибки и ресурсы валидатора</summary>
@@ -170,7 +194,10 @@ function diagnosticStatistics(data,view='all'){
    </section>
    ${ai?`<section><h3>Ошибки DNS-AI</h3>${diagnosticList([['После обращения к DNS',ai.attempted],['Повторы общего запроса',ai.coalesced],['Пауза',ai.paused],['Истёк срок в очереди',ai.queued],...(ai.other?[['Прочие',ai.other]]:[])])}</section>`:''}</div>
    <details><summary>Как определяется массовый сбой</summary>
-   <p class="muted">Три разных хоста общего профиля не ответили по UDP и TCP за 10 секунд без успешного обмена. Проверка TCP 443 отдельно показывает доступность двух адресов. По ней одной нельзя определить причину сбоя.</p></details>
+   <p class="muted">За 10 секунд без успешного обмена не ответили три разных хоста общего профиля по UDP и TCP. Учитываются разные запрошенные имена или независимые проверки. Проверка TCP 443 отдельно показывает доступность двух адресов. По ней одной нельзя определить причину сбоя.</p></details>
+   ${data.client_replies!=null?`<p class="muted">Отдельно от ошибок DNS · ${num(data.client_replies)} ответов на неполные или неподдерживаемые запросы и отказов без рекурсии (RD=0).</p>`:''}
+   ${data.recent_errors?.length?`<details><summary>Последние ошибки DNS · ${num(data.recent_errors.length)}</summary>
+    ${data.recent_errors.map(e=>`<p style="overflow-wrap:anywhere"><strong>${esc(date(e.at))} · ${esc(e.rcode)}</strong> · ${esc(e.domain)} · ${esc(e.type==='OTHER'&&e.qtype!=null?'TYPE'+e.qtype:e.type)}${e.qclass!=null&&e.qclass!==1?' · CLASS'+num(e.qclass):''} · ${ms(e.ms)}${e.client_reply?' · Запрос клиента':''}<br>${esc(e.server||'—')} · ${esc(failureLabel(e))}${e.trace?'<br>'+esc(e.trace):''}</p>`).join('')}</details>`:''}
    ${data.error_peaks?.length?`<details><summary>Всплески ошибок · от 5 за минуту</summary>
     ${data.error_peaks.map(p=>`<p><strong>${esc(date(p.at))}</strong> · ${num(p.errors)} из ${num(p.total)} · DNS-AI ${num(p.dns_ai)} · PTR ${num(p.ptr)} · Остальные ${num(p.errors-p.ptr-p.dns_ai)}${
       p.independent!=null && p.coalesced!=null && p.max_group!=null

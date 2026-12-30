@@ -21,6 +21,8 @@ static inline const char *isolation_file(const struct manager *m) {
 int m_ndm_command(struct manager *, const char *, struct buffer *);
 #define SDM_PRIORITY_ENDPOINT "127.0.0.1:8853"
 void m_priority_status(J *);
+int m_registration_state(bool wrt);
+void m_registration_status(J *out,bool wrt,bool force);
 int m_priority_identity(char pin[45]);
 int m_priority_preflight(struct manager *);
 int m_priority_main(const char *);

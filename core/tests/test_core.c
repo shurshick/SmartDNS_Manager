@@ -62,6 +62,18 @@ static void shared_questions(void) {
 }
 
 int main(void) {
+    {
+        uint8_t packet[512];
+        size_t end=question(packet,"ede.test",1);
+        dns_put16(packet+10,1);
+        const uint8_t opt[]={0,0,41,4,208,0,0,0,0,0,12,0,15,0,2,0,23,0,15,0,2,0,22};
+        memcpy(packet+end,opt,sizeof(opt));
+        end+=sizeof(opt);
+        assert(dns_transport_ede(packet,end)==22);
+        packet[end-1]=17;
+        assert(dns_transport_ede(packet,end)==17);
+        assert(!dns_validation_ede(packet,end));
+    }
     shared_questions();
     char path[] = "/tmp/smartdns-c11-test-XXXXXX";
     int fd = mkstemp(path);
@@ -249,12 +261,12 @@ int main(void) {
         mixed[11]=1;
         memcpy(mixed+query_size,opt,sizeof(opt));
         assert(cache_store(&optcache,mixed,n,answer,pos+16,100,10)==1);
-        cache_allow_refresh(&optcache,mixed,n,false);
+        cache_allow_refresh(&optcache,mixed,n,0,0);
         dns_put16(mixed+query_size+3,4096);
         mixed[13]='c';
         struct dns_question q;
         assert(!dns_question(mixed,n,&q));
-        assert(cache_lookup(&optcache,&q,mixed,n,reply,&got,103,NULL,NULL));
+        assert(cache_lookup(&optcache,&q,mixed,n,reply,&got,103,NULL,NULL,NULL));
         assert(reply[13]=='c' && reply[1]==mixed[1]);
         mixed[n-4]=128;
         assert(!cache_get(&optcache,mixed,n,reply,&got,104));
@@ -265,18 +277,18 @@ int main(void) {
         uint8_t *work=NULL;
         size_t len=0;
         assert(!cache_take_refresh(&optcache,108,&work,&len));
-        assert(cache_lookup(&optcache,&q,mixed,n,reply,&got,108,NULL,NULL));
+        assert(cache_lookup(&optcache,&q,mixed,n,reply,&got,108,NULL,NULL,NULL));
         uint64_t id=cache_take_refresh(&optcache,108,&work,&len);
         assert(id && len==n && optcache.prefetch==1);
-        assert(cache_lookup(&optcache,&q,mixed,n,reply,&got,111,NULL,NULL));
+        assert(cache_lookup(&optcache,&q,mixed,n,reply,&got,111,NULL,NULL,NULL));
         assert(!dns_u32(reply+pos+6) && optcache.stale==1);
         assert(!cache_take_refresh(&optcache,111,&work,&len));
         cache_refresh_done(&optcache,work,len,id,111,false);
         free(work);
-        assert(cache_lookup(&optcache,&q,mixed,n,reply,&got,116,NULL,NULL));
+        assert(cache_lookup(&optcache,&q,mixed,n,reply,&got,116,NULL,NULL,NULL));
         id=cache_take_refresh(&optcache,116,&work,&len);
         assert(id && optcache.refreshes==2 && cache_refresh_current(&optcache,mixed,n,id));
-        assert(!cache_lookup(&optcache,&q,mixed,n,reply,&got,130,NULL,NULL));
+        assert(!cache_lookup(&optcache,&q,mixed,n,reply,&got,130,NULL,NULL,NULL));
         cache_clear(&optcache);
         assert(!cache_refresh_current(&optcache,mixed,n,id));
         cache_refresh_done(&optcache,work,len,id,131,false);
@@ -294,33 +306,64 @@ int main(void) {
         dns_put16(mixed+n+17,128-n-19);
         memset(mixed+n+19,0,128-n-19);
         assert(cache_store(&optcache,mixed,128,answer,pos+16,100,10)==1);
-        cache_allow_refresh(&optcache,mixed,128,false);
+        cache_allow_refresh(&optcache,mixed,128,0,0);
         assert(optcache.with_ecs==1 && optcache.with_padding==1);
         assert(!cache_take_refresh(&optcache,108,&work,&len));
         mixed[n+10]++;
-        assert(!cache_lookup(&optcache,&q,mixed,128,reply,&got,111,NULL,NULL));
+        assert(!cache_lookup(&optcache,&q,mixed,128,reply,&got,111,NULL,NULL,NULL));
         mixed[n+10]--;
-        assert(cache_lookup(&optcache,&q,mixed,128,reply,&got,111,NULL,NULL));
+        struct stale_info info={0};
+        assert(cache_lookup(&optcache,&q,mixed,128,reply,&got,111,NULL,NULL,&info));
+        assert(info.ttl==10 && info.age==1 && !info.hits && !strcmp(info.reason,"cold"));
         assert(!dns_u32(reply+pos+6));
         id=cache_take_refresh(&optcache,111,&work,&len);
         assert(id && len==128 && !memcmp(work,mixed,len) && optcache.skip_cold==1);
-        assert(cache_refresh_demand(&optcache,mixed,128,id));
+        assert(cache_refresh_credit(&optcache,mixed,128,id)==2);
         mixed[n+10]++;
         assert(!cache_refresh_current(&optcache,mixed,128,id));
         mixed[n+10]--;
         assert(cache_store(&optcache,mixed,128,answer,pos+16,111,10)==1);
-        cache_allow_refresh(&optcache,mixed,128,true);
+        cache_allow_refresh(&optcache,mixed,128,2,0);
         cache_refresh_done(&optcache,work,len,id,111,true);
         free(work);
         assert(!cache_take_refresh(&optcache,118,&work,&len));
         id=cache_take_refresh(&optcache,119,&work,&len);
         assert(id && optcache.prefetch==1 && optcache.recurrent==1);
-        assert(!cache_refresh_demand(&optcache,mixed,128,id));
-        assert(cache_store(&optcache,mixed,128,answer,pos+16,119,10)==1);
-        cache_allow_refresh(&optcache,mixed,128,false);
+        assert(cache_refresh_credit(&optcache,mixed,128,id)==1);
+        assert(cache_store_refresh(&optcache,mixed,128,answer,pos+16,119,10,id)==1);
+        cache_allow_refresh(&optcache,mixed,128,1,1900);
+        assert(optcache.prefetch_saved==1 && !optcache.prefetch_used);
         cache_refresh_done(&optcache,work,len,id,119,true);
         free(work);
-        assert(!cache_take_refresh(&optcache,128,&work,&len));
+        /* Half credit cannot refresh itself. One live hit and a slow
+         * exchange advance the next ten-second window from 2 s to 3 s. */
+        assert(!cache_take_refresh(&optcache,126,&work,&len));
+        assert(cache_lookup(&optcache,&q,mixed,128,reply,&got,126,NULL,NULL,NULL));
+        id=cache_take_refresh(&optcache,126,&work,&len);
+        assert(id && cache_refresh_credit(&optcache,mixed,128,id)==1);
+        assert(cache_lookup(&optcache,&q,mixed,128,reply,&got,129,NULL,NULL,&info));
+        assert(optcache.prefetch_used==1 && !optcache.prefetch_unused);
+        assert(info.hits==1 && info.lead==3 && !strcmp(info.reason,"running"));
+        cache_refresh_done(&optcache,work,len,id,129,false);
+        free(work);
+        assert(optcache.prefetch_failed==1);
+        for (int j=0;j<4;j++) {
+            time_t start=150+j*30;
+            assert(cache_store(&optcache,mixed,128,answer,pos+16,start,10)==1);
+            cache_allow_refresh(&optcache,mixed,128,2,0);
+            id=cache_take_refresh(&optcache,start+8,&work,&len);
+            assert(id);
+            if (!j) assert(cache_lookup(&optcache,&q,mixed,128,reply,&got,start+10,NULL,NULL,NULL));
+            assert(cache_store_refresh(&optcache,mixed,128,answer,pos+16,start+11,10,id)==1);
+            if (!j) for (int k=0;k<2;k++)
+                assert(cache_lookup(&optcache,&q,mixed,128,reply,&got,start+12,NULL,NULL,NULL));
+            cache_refresh_done(&optcache,work,len,id,start+12,true);
+            free(work);
+            if (j==1) assert(!cache_take_refresh(&optcache,start+21,&work,&len));
+            if (j==2) assert(cache_store(&optcache,mixed,128,answer,pos+16,start+13,10)==1);
+            if (j==3) cache_clear(&optcache);
+            assert(optcache.prefetch_used==2 && optcache.prefetch_unused==(unsigned)j);
+        }
         /* Reject cookies, unknown options, invalid scope, trailing subnet bits,
          * duplicate ECS, malformed lengths, DO, AD and CD. */
         const unsigned offsets[]={1,1,7,6,12,3,18};
@@ -330,21 +373,21 @@ int main(void) {
             uint8_t saved=mixed[k];
             mixed[k]=values[j];
             assert(cache_store(&optcache,mixed,128,answer,pos+16,130,10)==1);
-            cache_allow_refresh(&optcache,mixed,128,false);
+            cache_allow_refresh(&optcache,mixed,128,0,0);
             assert(optcache.skip_edns==j+1);
             mixed[k]=saved;
         }
         mixed[n-4]=128;
         assert(cache_store(&optcache,mixed,128,answer,pos+16,130,10)==1);
-        cache_allow_refresh(&optcache,mixed,128,false);
+        cache_allow_refresh(&optcache,mixed,128,0,0);
         assert(optcache.skip_edns==8);
         mixed[n-4]=0;
-        mixed[3]=16; cache_allow_refresh(&optcache,mixed,128,false);
-        mixed[3]=32; cache_allow_refresh(&optcache,mixed,128,false);
+        mixed[3]=16; cache_allow_refresh(&optcache,mixed,128,0,0);
+        mixed[3]=32; cache_allow_refresh(&optcache,mixed,128,0,0);
         assert(optcache.skip_flags==2);
         mixed[3]=0;
         assert(cache_store(&optcache,mixed,128,answer,pos+16,130,4)==1);
-        cache_allow_refresh(&optcache,mixed,128,false);
+        cache_allow_refresh(&optcache,mixed,128,0,0);
         assert(optcache.skip_ttl==1);
         cache_free(&optcache);
         /* A full answer table cannot prevent failure coalescing, and

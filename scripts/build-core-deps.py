@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import urllib.request
 
 SOURCES = {
@@ -16,12 +17,12 @@ SOURCES = {
                 "9a5d920d9bfbfda561a9e14fad286f3d76906d037c5a152c75c895539da5df04"),
     "openssl": ("3.5.10", "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
                 "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"),
-    "ngtcp2": ("1.26.0", "https://github.com/ngtcp2/ngtcp2/releases/download/v1.26.0/ngtcp2-1.26.0.tar.gz",
-               "85174d674e7f8fd911a827c6e483fd417b21b1f54d7853dac464cee446c8d35f"),
-    "nghttp2": ("1.71.0", "https://github.com/nghttp2/nghttp2/releases/download/v1.71.0/nghttp2-1.71.0.tar.gz",
-                "0cdd35ecec77919b4b7b245f87fe8d2216e3d62da854eb0838c594ff058042fc"),
-    "nghttp3": ("1.19.0", "https://github.com/ngtcp2/nghttp3/releases/download/v1.19.0/nghttp3-1.19.0.tar.gz",
-               "0dc9a55d38ca04c282524bfecdc5e31d393a4bb430200263dd06a87801a150af"),
+    "ngtcp2": ("1.27.1", "https://github.com/ngtcp2/ngtcp2/releases/download/v1.27.1/ngtcp2-1.27.1.tar.gz",
+               "dc5dce3e5ac1085af046f0d2f1fd8ef8a1e84d697fdad785893c334aba3ed9f8"),
+    "nghttp2": ("1.72.0", "https://github.com/nghttp2/nghttp2/releases/download/v1.72.0/nghttp2-1.72.0.tar.gz",
+                "443b05d6cae9ffe934257d350c6fb93a68d0a082503f09030a08f4b32d798dcd"),
+    "nghttp3": ("1.20.0", "https://github.com/ngtcp2/nghttp3/releases/download/v1.20.0/nghttp3-1.20.0.tar.gz",
+               "ecc01ef634268eddc7a6e817466aa919cb9b7695606ab2aaf5f19d67da38fdd7"),
     "json-c": ("0.19", "https://github.com/json-c/json-c/releases/download/json-c-0.19-20260627/json-c-0.19.tar.gz",
                "37ad0249902e301bd9052bf712e511fcc6acff4ecaad4b5900aad9ce564e26de"),
     "zig": ("0.12.1", "https://ziglang.org/download/0.12.1/zig-linux-x86_64-0.12.1.tar.xz",
@@ -43,7 +44,18 @@ def run(command, cwd=None, env=None, log=None):
     else:
         subprocess.run(command, cwd=cwd, env=env, check=True)
 
+JSON_PATCHES = {
+    "json-c-0.19-free-containers.patch": "42836633fce7fa4755ae7245fb302bc040d824be5f9ceaa8ed4510ce4fa2e46b",
+    "json-c-0.19-oom.patch": "5613f10da521334af8bb700e5bfdaeba527cb5b360dac723415c738995e8203a",
+}
+
 def source(root, name):
+    # Architecture builds share downloads and extracted trees.
+    with (root / f"{name}-extract.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return extract(root, name)
+
+def extract(root, name):
     version, url, expected = SOURCES[name]
     downloads = root / "downloads"
     downloads.mkdir(parents=True, exist_ok=True)
@@ -55,18 +67,22 @@ def source(root, name):
     if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
         raise RuntimeError(f"Dependency checksum mismatch: {archive}")
     directory = root / (f"zig-linux-x86_64-{version}" if name == "zig" else f"{name}-{version}")
-    if not directory.exists():
-        with tarfile.open(archive) as tar:
-            tar.extractall(root, filter="data")
+    patches = []
     if name == "json-c":
-        patch = pathlib.Path(__file__).resolve().parents[1] / "third_party/patches/json-c-0.19-free-containers.patch"
-        if hashlib.sha256(patch.read_bytes()).hexdigest() != "42836633fce7fa4755ae7245fb302bc040d824be5f9ceaa8ed4510ce4fa2e46b":
-            raise RuntimeError("json-c upstream fix checksum mismatch")
-        with (root / "json-c-patch.lock").open("w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            text = (directory / "json_object.c").read_text()
-            if "rc = _json_object_put_maybe_free(jso, 1);" not in text:
-                run(["patch", "-p1", "-i", str(patch)], cwd=directory)
+        for filename, digest in JSON_PATCHES.items():
+            patch = pathlib.Path(__file__).resolve().parents[1] / "third_party/patches" / filename
+            if hashlib.sha256(patch.read_bytes()).hexdigest() != digest:
+                raise RuntimeError(f"Dependency patch checksum mismatch: {patch}")
+            patches.append(patch)
+        directory = root / (directory.name + "-" + hashlib.sha256(str(JSON_PATCHES).encode()).hexdigest()[:16])
+    if not directory.exists():
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            with tarfile.open(archive) as tar:
+                tar.extractall(tmp, filter="data")
+            tree = pathlib.Path(tmp) / (f"{name}-{version}" if patches else directory.name)
+            for patch in patches:
+                run(["patch", "-p1", "--batch", "-i", str(patch)], cwd=tree)
+            tree.rename(directory)
     return directory
 
 def build_validator(root, target, prefix, triple, env, jobs):
@@ -99,6 +115,36 @@ def build_validator(root, target, prefix, triple, env, jobs):
     # Foreground workers are short-lived but their region pools persist
     # per context. Additional regions are allocated on demand.
     for file, old, new in [
+        # Concurrent first DNSSEC lookups can both enter libunbound's
+        # lazy arc4 lock setup. Use one process-lifetime POSIX mutex.
+        ("compat/arc4_lock.c", """static lock_quick_type arc4lock;
+static int arc4lockinit = 0;
+
+void _ARC4_LOCK(void)
+{
+	if(!arc4lockinit) {
+		arc4lockinit = 1;
+		lock_quick_init(&arc4lock);
+	}
+	lock_quick_lock(&arc4lock);
+}
+
+void _ARC4_UNLOCK(void)
+{
+	lock_quick_unlock(&arc4lock);
+}
+
+void _ARC4_LOCK_DESTROY(void)
+{
+	if(arc4lockinit) {
+		arc4lockinit = 0;
+		lock_quick_destroy(&arc4lock);
+	}
+}""", """#include <pthread.h>
+static pthread_mutex_t arc4lock = PTHREAD_MUTEX_INITIALIZER;
+void _ARC4_LOCK(void) { pthread_mutex_lock(&arc4lock); }
+void _ARC4_UNLOCK(void) { pthread_mutex_unlock(&arc4lock); }
+void _ARC4_LOCK_DESTROY(void) { }"""),
         ("util/alloc.c", "alloc->max_reg_blocks = 100;", "alloc->max_reg_blocks = 2;"),
         # Never turn a failed DS/DNSKEY fetch into a cached failure for
         # an entire zone. A bogus answer still fails this validation.
@@ -194,13 +240,16 @@ def build(root, architecture, jobs):
     build_validator(root, target, prefix, triple, env, jobs)
     for name in ("ngtcp2", "nghttp2", "nghttp3", "json-c"):
         src = source(root, name)
-        directory = target / name
-        archive_name = {"ngtcp2": "libngtcp2_crypto_ossl.a", "nghttp2": "libnghttp2.a", "nghttp3": "libnghttp3.a", "json-c": "libjson-c.a"}
-        marker = prefix / "lib" / archive_name[name]
-        fixed = prefix / "json-c-f291fa8.stamp"
-        lean_quic = prefix / "ngtcp2-nomempool.stamp"
-        if marker.exists() and (name != "json-c" or fixed.exists()) and (name != "ngtcp2" or lean_quic.exists()):
+        libraries = {"ngtcp2": ("ngtcp2", "ngtcp2_crypto_ossl"), "nghttp2": ("nghttp2",),
+                     "nghttp3": ("nghttp3",), "json-c": ("json-c",)}[name]
+        # Never reuse a previous version or its CMake cache after a recipe change.
+        digest = hashlib.sha256(pathlib.Path(__file__).read_bytes() + str(src).encode()).hexdigest()
+        directory = target / (name + "-" + digest[:16])
+        stamp = prefix / (name + ".stamp")
+        if (stamp.exists() and stamp.read_text() == digest and
+                all((prefix / "lib" / f"lib{lib}.a").is_file() for lib in libraries)):
             continue
+        stamp.unlink(missing_ok=True)
         args = ["cmake", "-S", str(src), "-B", str(directory), "-G", "Ninja",
                 "-DCMAKE_TOOLCHAIN_FILE=" + str(toolchain), "-DCMAKE_BUILD_TYPE=MinSizeRel",
                 "-DCMAKE_INSTALL_PREFIX=" + str(prefix), "-DCMAKE_INSTALL_LIBDIR=lib",
@@ -221,10 +270,7 @@ def build(root, architecture, jobs):
         run(args, env=env, log=target / f"{name}-config.log")
         run(["cmake", "--build", str(directory), "-j", str(jobs)], env=env, log=target / f"{name}-build.log")
         run(["cmake", "--install", str(directory)], env=env, log=target / f"{name}-install.log")
-        if name == "ngtcp2":
-            lean_quic.write_text("ngtcp2 NOMEMPOOL\n")
-        if name == "json-c":
-            fixed.write_text("json-c 0.19 + upstream f291fa8: release container free\n")
+        stamp.write_text(digest)
     print(f"{architecture}: dependencies ready at {prefix}", flush=True)
 
 if __name__ == "__main__":

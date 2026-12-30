@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "bootstrap.h"
 #include <signal.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -578,7 +579,7 @@ int m_ai_scan_main(int argc, char **argv) {
   size_t size;
   char *config = m_read(argv[3], 1 << 20, &size);
   char boot_text[16][320], cafile[4096] = "";
-  const char *boot_values[16] = {"1.1.1.1", "8.8.8.8", "[2606:4700:4700::1111]:53", "[2001:4860:4860::8888]:53"};
+  const char *boot_values[16] = {BOOT_DEFAULTS};
   struct bootstrap_servers boot = {boot_values, 0};
   if (config) {
     char *saved, *line = strtok_r(config, "\n", &saved);
