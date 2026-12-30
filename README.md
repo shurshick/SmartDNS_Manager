@@ -163,3 +163,13 @@ SmartDNS Manager предоставляется **«как есть», без г
 SmartDNS Manager развивается собственными силами автора, в свободное время и за счёт личных средств. И время, и бюджет ограничены, поэтому развитие идёт по мере возможностей. Раздел Issues отключён.
 
 [Обсуждения проекта на GitHub](https://github.com/shurshick/SmartDNS_Manager/discussions).
+
+## Поддержка проекта
+
+Мой кошелёк для пополнения 🪙 **USDT** в сети **The Open Network (TON)**
+
+```
+UQAg3DYvWpsX_A7G7-h_ng0fmuy4MIo-hRK4IkWPferYAxe4
+```
+
+Спасибо за поддержку!
