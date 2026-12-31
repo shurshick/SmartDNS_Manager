@@ -25,7 +25,6 @@ https://dns.bezmezhau.com/dns-query
 https://dns2.xrock.cc/dns-query
 https://dns.xrock.cc/dns-query
 https://dns.weavevpn.com/dns-query
-https://dns.webshiftvpn.ru/dns-query
 https://d.webshiftvpn.ru/dns-query
 https://dns.geohide.ru/dns-query
 https://geohide.ru/dns-query
