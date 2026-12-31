@@ -638,14 +638,14 @@
         {
           "protocol": "doh",
           "url": "https://dns.webshiftvpn.ru/dns-query",
-          "status": "unavailable",
+          "status": "confirmed",
           "services": [
             "chatgpt",
             "grok",
             "openrouter"
           ],
           "local_transport_ok": true,
-          "reachability": "unreachable"
+          "reachability": "reachable"
         },
         {
           "url": "https://d.webshiftvpn.ru/dns-query",
